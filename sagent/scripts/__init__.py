@@ -1,1 +1,1 @@
-"""Scripts that drive sagent from outside: benchmarks against other agents."""
+"""Scripts that run beside sagent: a benchmark, a wheel check, and session conversion."""

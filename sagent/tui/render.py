@@ -21,6 +21,7 @@ Typical usage example:
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
 from pathlib import PurePosixPath
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, assert_never
@@ -29,6 +30,27 @@ import logging
 import re
 import time
 
+from treekle import to_plain
+
+from sagent.journal.types import (
+    AgentMessage,
+    AgentSpawnResult,
+    AssistantMessage,
+    Cancelled,
+    EditResult,
+    Failed,
+    ModelIdle,
+    Outcome,
+    Splice,
+    Succeeded,
+    SystemMessage,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    WriteResult,
+    labeled_text,
+)
 from sagent.model.exceptions import (
     AuthError,
     ContextOverflowError,
@@ -41,25 +63,7 @@ from sagent.model.exceptions import (
 )
 from sagent.runtime import types
 from sagent.runtime.exceptions import UserFacingError, describe, local_time
-from sagent.session.types import (
-    AgentStatusResult,
-    AgentToAgentMessage,
-    AssistantMessage,
-    FileEditResult,
-    FileReadResult,
-    FileWriteResult,
-    ShellCommandResult,
-    Thinking,
-    ToolCall,
-    ToolResult,
-    UncategorizedToolResult,
-    UserMessage,
-    WebFetchResult,
-    WebSearchResults,
-)
 from sagent.tools.display import DisplaySpec, ToolDisplay
-from sagent.tui.diff import splice_diff, write_diff
-from sagent.tui.markdown import stable_boundary
 from sagent.tui.status import count, elapsed
 from sagent.tui.types import CommandOutput, Header, Printed
 
@@ -70,15 +74,27 @@ if TYPE_CHECKING:
 
     from treekle import PlainTree
 
+    from sagent.model.types import Response
     from sagent.tools.types import Tool
+    from sagent.tui.diff import splice_diff, write_diff
+    from sagent.tui.markdown import stable_boundary
     from sagent.tui.types import Printer, Record, Shown, Stream
+else:
+    from wrapt import lazy_import
+
+    # A headless agent reads ``error_text`` here and draws no scrollback: these bring
+    # ``markdown_it``, ``rich`` and ``pygments``, ~45 ms it would load for nothing.
+    splice_diff = lazy_import("sagent.tui.diff", "splice_diff")
+    write_diff = lazy_import("sagent.tui.diff", "write_diff")
+    stable_boundary = lazy_import("sagent.tui.markdown", "stable_boundary")
 
 
 __all__ = [
     "Scrollback",
+    "call_header",
     "error_text",
-    "header_of",
     "show_result",
+    "stamped",
     "suspended_text",
 ]
 
@@ -93,7 +109,6 @@ class Scrollback:
       printer: Where scrollback goes.
       tools: The agent's tools, whose summaries label calls and whose
         displays size results.
-      markers: What the runtime names the calls it answers itself.
       flush_chars: Held text past which it renders unfinished, as an unclosed
         fence would otherwise hold it all round.
       home: Where sagent was started; a call's path below it shows relative
@@ -106,14 +121,12 @@ class Scrollback:
         printer: Printer,
         *,
         tools: Mapping[str, Tool],
-        markers: types.Markers | None = None,
         flush_chars: int = 64 * 1024,
         home: Path | None = None,
     ) -> None:
         self.printer = printer
         self.tools = tools
         self.home = home
-        self.markers = markers if markers is not None else types.Markers()
         self.flush_chars = flush_chars
         self.shown = 0
         """Messages, replies, and results drawn: what a replay's footer counts."""
@@ -122,8 +135,10 @@ class Scrollback:
         # The calls not yet answered, as labelled, by key: a result printed below
         # anything else names its call again.
         self._calls: dict[str, Header] = {}
-        # Each detached call's number, by call id, in the order they detached.
-        self._jobs: dict[str, int] = {}
+        # Each detached call's job, ``Bash#12``, by key: its tool, and when it
+        # detached among the others.
+        self._jobs: dict[str, str] = {}
+        self._names: dict[str, str] = {}
         # A turn's calls, labelled once the stubs that follow the turn are in, so
         # a backgrounded call's ``[detached; #N]`` prints under its own label.
         self._held: list[Header] = []
@@ -137,7 +152,7 @@ class Scrollback:
             job = self._jobs.get(header.key)
             if job is not None:
                 self.printer.output(
-                    f"[detached; #{job}]",
+                    f"[detached; {job}]",
                     display=_NOTED,
                     header=header,
                 )
@@ -147,9 +162,9 @@ class Scrollback:
         if isinstance(record, ToolCall):
             return True
         return (
-            isinstance(record, ToolResult)
-            and record.stub == "pending"
-            and any(h.key == record.call_id for h in self._held)
+            isinstance(record, ToolMessage)
+            and record.state == "pending"
+            and any(h.key == _key(record.call_id) for h in self._held)
         )
 
     def __call__(self, event: types.RuntimeEvent) -> None:
@@ -158,30 +173,19 @@ class Scrollback:
             match event:
                 case (
                     UserMessage()
-                    | AgentToAgentMessage()
-                    | AgentStatusResult()
-                    | FileEditResult()
-                    | FileReadResult()
-                    | FileWriteResult()
-                    | ShellCommandResult()
-                    | UncategorizedToolResult()
-                    | WebFetchResult()
-                    | WebSearchResults()
-                    | types.ModelResponsePartial()
-                    | types.ModelResponseThinking()
-                    | types.ModelResponseComplete()
-                    | types.ModelResponseCancelled()
-                    | types.ModelResponseError()
-                    | types.ModelCallSuspended()
+                    | AgentMessage()
+                    | SystemMessage()
+                    | ToolMessage()
+                    | types.ModelResponseTextStreamed()
+                    | types.ModelResponseThinkingStreamed()
+                    | types.ModelResponseCompleted()
+                    | types.ModelResponseSuspended()
+                    | ModelIdle()
                     | types.LoginSwitched()
-                    | types.LoginsSpent()
-                    | types.CompactStarted()
-                    | types.CompactComplete()
-                    | types.CompactFailed()
-                    | types.DetachedResult()
+                    | types.SessionCompactStarted()
+                    | types.SessionCompactCompleted()
                     | types.ChildEvent()
-                    | types.ChildDoneEvent()
-                    | types.Skipped()
+                    | types.SessionContextUpdateCompleted()
                 ):
                     self.show(event)
                 # Whatever comes after a turn and its stubs, such as its calls
@@ -201,92 +205,109 @@ class Scrollback:
         p = self.printer
         if isinstance(
             given,
-            (types.ModelResponsePartial, types.ModelResponseThinking),
-        ) and not self._reaches(given.record):
+            (types.ModelResponseTextStreamed, types.ModelResponseThinkingStreamed),
+        ) and not self._reaches(given.response_record_index):
             return
         # A record or a turn's records say for themselves whether they print.
-        if not isinstance(
+        replied = isinstance(given, types.ModelResponseCompleted) and isinstance(
+            given.outcome,
+            Succeeded,
+        )
+        if not replied and not isinstance(
             given,
             (
-                types.ModelResponseComplete,
-                types.DetachedResult,
                 UserMessage,
-                AgentToAgentMessage,
+                AgentMessage,
                 AssistantMessage,
                 Thinking,
                 ToolCall,
-                ToolResult,
+                ToolMessage,
             ),
         ):
             self.show_held()
         match given:
-            case types.ModelResponsePartial(text=text):
+            case types.ModelResponseTextStreamed(text=text):
                 self._delta("reply", text)
-            case types.ModelResponseThinking(text=text):
+            case types.ModelResponseThinkingStreamed(text=text):
                 if p.show_thinking:
                     self._delta("thinking", text)
             # A child's work does not end the reply being streamed.
-            case types.ChildEvent(label=label, inner=inner):
+            case types.ChildEvent(label=label, event=inner):
                 self._child(label, inner)
-            case types.ChildDoneEvent():
-                p.note(
-                    f"[{given.label} done: {elapsed(given.elapsed)},"
-                    f" {count(given.tokens)} tokens, ${given.cost:.2f}]",
-                )
-            case types.ModelResponseComplete(response=response):
-                for index, record in enumerate(response.records):
-                    self._record(record, index=index)
-                self._end()
-            case types.ToolCallStarted(call=call):
-                self._record(call)
-            case types.DetachedResult(result=result):
-                self._record(result)
-            case types.ModelResponseCancelled():
-                self._end()
-                p.note("[interrupted]")
-            case types.ModelResponseError(exception=exception):
-                self._end()
-                p.error(error_text(exception))
-                p.halt(_halt_text(exception))
+            case types.ModelResponseCompleted(outcome=outcome):
+                self._replied(outcome)
+            case ModelIdle(outcome=outcome):
+                self._stopped(outcome)
             # What to do is said once; each failure after says only why.
-            case types.ModelCallSuspended(attempt=attempt):
+            case types.ModelResponseSuspended(failures_in_a_row=failures):
                 self._end()
-                p.error(suspended_text(given))
-                if attempt == 1:
+                if given.reset_at_by_login:
+                    p.note(logins_spent_text(given))
+                p.error(suspended_text(given), prose=True)
+                if failures == 1:
                     p.halt(
                         "agent waiting -- /account or /model to switch now,"
                         " or type to retry now",
                     )
-            case types.LoginSwitched() | types.LoginsSpent():
+            case types.LoginSwitched():
                 self._flush()
                 p.note(login_text(given))
-            case types.CompactStarted():
+            case types.SessionCompactStarted():
                 self._flush()
                 p.note("[compacting history…]")
-            case types.CompactComplete():
+            case types.SessionCompactCompleted(outcome=outcome):
                 self._flush()
-                p.note(_compacted(given))
-            case types.CompactFailed(exception=exception):
-                self._flush()
-                p.note(f"[compaction failed: {error_text(exception)}]")
-            case types.Skipped(text=text):
-                self._flush()
-                p.error(text)
-            case CommandOutput(text=text, tone=tone, command=command):
+                p.note(_compacted(outcome))
+            case types.SessionContextUpdateCompleted(
+                outcome=Succeeded(value=context),
+            ):
+                for path in context.skipped_instruction_files:
+                    self._flush()
+                    p.error(f"Skipping {path}: see the log for why.", prose=True)
+            case types.SessionContextUpdateCompleted():
+                pass
+            case CommandOutput(text=text, tone=tone, command=command, prose=prose):
                 self._flush()
                 said = f"[{command}] {text}" if command else text
-                {"line": p.line, "note": p.note, "error": p.error}[tone](said)
+                match tone:
+                    case "note":
+                        p.note(said, prose=prose)
+                    case "error":
+                        p.error(said, prose=prose)
+                    case "line":
+                        p.line(said)
+                    case _:
+                        assert_never(tone)
             case (
                 UserMessage()
-                | AgentToAgentMessage()
+                | AgentMessage()
+                | SystemMessage()
                 | AssistantMessage()
                 | Thinking()
                 | ToolCall()
-                | ToolResult()
+                | ToolMessage()
             ):
                 self._record(given)
             case _:
                 assert_never(given)
+
+    # A call that ends without a reply says nothing of its turn: a compaction
+    # cancels one, and a failure may be got past, and the turn goes on.
+    def _replied(self, outcome: Outcome[Response]) -> None:
+        """Print a model call's reply, record by record; end what streamed of it."""
+        if isinstance(outcome, Succeeded):
+            for index, record in enumerate(outcome.value.records):
+                self._record(record, index=index)
+        self._end()
+
+    def _stopped(self, outcome: Outcome[None]) -> None:
+        """Print how a turn that stopped short did: interrupted, or why it failed."""
+        p = self.printer
+        if isinstance(outcome, Cancelled):
+            p.note("[interrupted]")
+        elif isinstance(outcome, Failed):
+            p.error(error_text(outcome.exception), prose=True)
+            p.halt(_halt_text(outcome.exception))
 
     def _record(self, record: Record, *, index: int | None = None) -> None:
         """Print one record: a live turn's, at ``index``, or a replayed journal's."""
@@ -295,71 +316,102 @@ class Scrollback:
         if not self._holds(record):
             self.show_held()
         match record:
-            case UserMessage(content=content):
-                if _delivers(content or ""):
-                    return
+            case UserMessage():
+                labeled = labeled_text(record)
                 self._flush()
-                p.user(content or "")
+                p.user(labeled)
                 self.shown += 1
             # What the user sent by ``/send`` shows as that command does.
-            case AgentToAgentMessage(sender="user", content=content):
+            case AgentMessage(sender="user", content=content):
                 self._flush()
                 p.note(f"[/send] user→me: {content or ''}")
                 self.shown += 1
-            case AgentToAgentMessage(sender=sender, content=content):
+            case AgentMessage(sender=sender, content=content):
                 self._flush()
                 p.agent(sender or "agent", recipient=None, text=content or "")
                 self.shown += 1
+            # A note that drives the model shows, so the user sees why it spoke;
+            # one that only informs it, as a reminder does, stays out of the way.
+            case SystemMessage(subtype="nudge", content=str() as content):
+                self._flush()
+                p.note(content)
+            case SystemMessage():
+                pass
+            # A streamed record printed as it streamed; what it still holds prints
+            # before the next row or at the turn's end, as anything held does.
             case Thinking(content=content):
-                if index in streamed:
-                    self._close("thinking")
-                elif p.show_thinking and (content or "").strip():
+                text = content or ""
+                if index not in streamed and p.show_thinking and text.strip():
                     self._flush()
-                    p.thinking(content or "", opens=True, closes=True)
+                    p.thinking(text, opens=True, closes=True)
             case AssistantMessage(content=content):
                 text = (content or "").rstrip("\n")
-                if index in streamed:
-                    self._close("reply")
-                elif text.strip():
+                if index not in streamed and text.strip():
                     self._flush()
                     p.markdown(text)
                 self.shown += bool(text.strip())
-            case ToolCall(call_id=call_id):
-                # A delivery draws only its result, under the call it answers.
-                if call_id.endswith(self.markers.arrival):
-                    return
+            case ToolCall():
                 self._flush()
-                header = header_of(record, tools=self.tools, home=self.home)
+                header = call_header(record, tools=self.tools, home=self.home)
                 self._held.append(header)
-                self._calls[call_id] = header
-            case ToolResult():
+                self._calls[header.key] = header
+                self._names[header.key] = record.name
+            case ToolMessage():
                 self._flush()
-                call_id = record.call_id.removesuffix(self.markers.arrival)
-                header = self._calls.get(call_id)
+                header = self._calls.get(_key(record.call_id))
+                # News of a call this scrollback never labelled shows, so the user
+                # sees why the model spoke.
+                if header is None and record.state == "pending":
+                    p.note(record.text())
+                    return
                 if header is None:
                     self._orphaned(record)
+                    return
+                # A detached call's later news shows under its label, named by its
+                # number, as BackgroundTask names it.
+                if record.state == "pending" and header.key in self._jobs:
+                    head, _, news = record.text().partition("\n")
+                    name = self._names[header.key]
+                    head = head.replace(
+                        f"{name} {record.call_id} ",
+                        f"{self._job(header)} ",
+                        1,
+                    )
+                    p.output(head, display=_NOTED, header=header)
+                    p.output(news, display=header.display, header=header)
                     return
                 # A detached call is numbered under its label; its result, when it
                 # lands, is shown under the label again with the same number. A
                 # held call's number prints when its label does.
-                if record.stub == "pending":
-                    job = self._jobs.setdefault(call_id, len(self._jobs) + 1)
+                if record.state == "pending":
+                    job = self._job(header)
                     self.shown += 1
                     if not self._held:
-                        p.output(
-                            f"[detached; #{job}]",
-                            display=_NOTED,
-                            header=header,
-                        )
+                        p.output(f"[detached; {job}]", display=_NOTED, header=header)
                     return
-                self._calls.pop(call_id, None)
-                job = self._jobs.get(call_id)
-                if job is not None and record.stub is None:
-                    p.output(f"[undetached; #{job}]", display=_NOTED, header=header)
+                del self._calls[header.key]
+                job = self._jobs.get(header.key)
+                if job is not None and record.state != "cancelled":
+                    p.output(f"[undetached; {job}]", display=_NOTED, header=header)
                 show_result(p, record, header=header)
                 self.shown += 1
+                # A spawn another harness logged names no child, and says nothing of
+                # what it used; a watcher just started has used nothing yet.
+                if (
+                    isinstance(spawned := record.result, AgentSpawnResult)
+                    and spawned.agent_id is not None
+                    and spawned.state != "running"
+                ):
+                    p.note(_spawn_done(spawned))
             case _:
                 assert_never(record)
+
+    def _job(self, header: Header) -> str:
+        """Return the call's job, ``Bash#12``, numbering it if it has none."""
+        return self._jobs.setdefault(
+            header.key,
+            f"{self._names[header.key]}#{len(self._jobs) + 1}",
+        )
 
     # A child's work shows in brief, each line led by its label: its calls, what it
     # says, and what fails. Its results show only when they fail.
@@ -367,16 +419,19 @@ class Scrollback:
         """Print one event of the child ``label``."""
         p = self.printer
         while isinstance(event, types.ChildEvent):
-            label, event = event.label, event.inner
-        if isinstance(event, types.ModelResponseComplete):
-            for record in event.response.records:
+            label, event = event.label, event.event
+        ended = (
+            event.outcome if isinstance(event, types.ModelResponseCompleted) else None
+        )
+        if isinstance(ended, Succeeded):
+            for record in ended.value.records:
                 if (
                     isinstance(record, AssistantMessage)
-                    and (record.content or "").strip()
+                    and (text := record.content or "").strip()
                 ):
-                    p.note(record.content or "", lead=f"{label}: ", prose=True)
+                    p.note(text, lead=f"{label}: ", prose=True)
                 elif isinstance(record, ToolCall):
-                    header = header_of(
+                    header = call_header(
                         record,
                         tools=self.tools,
                         home=self.home,
@@ -384,28 +439,34 @@ class Scrollback:
                     )
                     self._calls[header.key] = header
                     p.call(header)
-        elif isinstance(event, ToolResult) and event.stub != "pending":
-            call_id = event.call_id.removesuffix(self.markers.arrival)
-            header = self._calls.pop(_key(call_id, label), None)
+        elif isinstance(event, ToolMessage) and event.state != "pending":
+            header = self._calls.get(_key(event.call_id, label))
             if header is None:
                 self._orphaned(event, agent=label)
-            elif event.is_error is True:
+                return
+            del self._calls[header.key]
+            if event.is_error:
                 p.failed(f"{label}: {_without_reminders(event.text())}", header=header)
-        elif isinstance(event, types.ModelResponseError):
-            p.error(f"{label}: {error_text(event.exception)}")
-        elif isinstance(event, types.ModelCallSuspended):
-            p.error(f"{label}: {suspended_text(event)}")
-        elif isinstance(event, (types.LoginSwitched, types.LoginsSpent)):
+        elif isinstance(event, ModelIdle) and isinstance(
+            event.outcome,
+            Failed,
+        ):
+            p.error(f"{label}: {error_text(event.outcome.exception)}", prose=True)
+        elif isinstance(event, types.ModelResponseSuspended):
+            if event.reset_at_by_login:
+                p.note(logins_spent_text(event), lead=f"{label}: ")
+            p.error(f"{label}: {suspended_text(event)}", prose=True)
+        elif isinstance(event, types.LoginSwitched):
             p.note(login_text(event), lead=f"{label}: ")
-        elif isinstance(event, AgentToAgentMessage):
+        elif isinstance(event, AgentMessage):
             p.agent(event.sender or "agent", recipient=label, text=event.content or "")
 
-    # The runtime hides a result with no call from the model
-    # (``Runtime._repair_history_record_orphans``); under the call printed last it
-    # would read as that call's. Only its failure shows, at the indent.
-    def _orphaned(self, result: ToolResult, *, agent: str = "") -> None:
+    # The runtime hides a result with no call from the model (``Tape.repair``); under
+    # the call printed last it would read as that call's. Only its failure shows, at
+    # the indent.
+    def _orphaned(self, result: ToolMessage, *, agent: str = "") -> None:
         """Print a result whose call this scrollback never saw: a failure, at the indent."""
-        if result.is_error is not True:
+        if not result.is_error:
             return
         text = _without_reminders(result.text())
         self.printer.error(f"{agent}: {text}" if agent else text)
@@ -430,19 +491,20 @@ class Scrollback:
         streamed, opened = printed.streamed, printed.opened
         # Until it says something a stream is not open: a closing record that
         # is blank prints nothing, so a blank stream must not either.
+        # The other stream closed above, so a stream that opens is the only one open.
         if stream not in opened and held.strip():
-            streamed |= {printed.last}
-            opened |= {stream}
+            streamed = streamed | {printed.last}
+            opened = frozenset({stream})
             if stream == "thinking":
                 self.printer.thinking("", opens=True, closes=False)
         if stream in opened:
             cut = stable_boundary(held)
             # Past the cap, give up on a block boundary but keep whole lines,
             # unless a fence is open: splitting it would print code as prose.
-            if cut <= 0 and len(held) > self.flush_chars:
+            if not cut and len(held) > self.flush_chars:
                 fenced = sum(ln.lstrip().startswith("```") for ln in held.split("\n"))
                 cut = len(held) if fenced % 2 else held.rfind("\n") + 1 or len(held)
-            if cut > 0:
+            if cut:
                 self._block(stream, held[:cut])
                 held = held[cut:]
         self._printed = replace(
@@ -452,10 +514,10 @@ class Scrollback:
             opened=opened,
         )
 
-    def _block(self, stream: Stream, text: str) -> None:
-        """Print a finished block of ``stream``."""
+    def _block(self, stream: Stream, text: str, *, closes: bool = False) -> None:
+        """Print a finished block of ``stream``; one that ``closes`` ends its reasoning."""
         if stream == "thinking":
-            self.printer.thinking(text, opens=False, closes=False)
+            self.printer.thinking(text, opens=False, closes=closes)
         # Never blank: a cut falls where a block starts, after another block.
         elif done := text.rstrip("\n"):
             self.printer.markdown(done)
@@ -475,10 +537,7 @@ class Scrollback:
         )
         if stream not in printed.opened:
             return
-        if stream == "thinking":
-            self.printer.thinking(held, opens=False, closes=True)
-        else:
-            self._block(stream, held)
+        self._block(stream, held, closes=True)
 
     def _flush(self) -> None:
         """Print whatever either stream holds."""
@@ -491,7 +550,7 @@ class Scrollback:
         self._printed = Printed()
 
 
-def header_of(
+def call_header(
     call: ToolCall,
     *,
     tools: Mapping[str, Tool],
@@ -520,17 +579,53 @@ def header_of(
     )
 
 
+def stamped(
+    call: ToolCall,
+    *,
+    tools: Mapping[str, Tool],
+    home: Path | None = None,
+) -> ToolCall:
+    """Return ``call`` carrying its label and its tool's display, as a journal keeps it.
+
+    A reader with no tools, such as a web view of the journal, labels a call by
+    ``extra["$summary"]`` and sizes its result by ``extra["$display"]``, what
+    ``call_header`` gives here. A call of a tool not in ``tools`` is returned as it is:
+    its name is its label.
+
+    Args:
+      call: The call.
+      tools: The agent's tools.
+      home: Where sagent was started; a path below it is kept relative to it.
+
+    Returns:
+      call: ``call``, its ``extra`` holding both.
+
+    """
+    tool = tools.get(call.name)
+    if tool is None:
+        return call
+    return replace(
+        call,
+        extra={
+            **call.extra,
+            "$summary": _label(call, tools=tools, home=home),
+            "$display": to_plain(tool.display, target=ToolDisplay),
+        },
+    )
+
+
 def show_result(
     printer: Printer,
-    result: ToolResult,
+    result: ToolMessage,
     *,
     header: Header,
 ) -> None:
-    """Print a result by its fields: an error always, an edit or a write as a diff.
+    """Print a tool call's record: an error in full, an edit or a write as a diff.
 
-    A ``pending`` stub prints nothing: the real result prints when it lands. A
-    write's diff keeps the lines its call's display keeps of an output; any
-    other result prints what that display keeps of its text.
+    A failed call prints its whole text. A ``pending`` record prints nothing:
+    the real record prints when it arrives. A write's diff is cut to the lines
+    its call's display keeps of an output. Any other record, including a
+    command that exited nonzero, prints the part of its text that display keeps.
 
     Args:
       printer: Where it goes.
@@ -540,26 +635,29 @@ def show_result(
     """
     display = header.display
     text = _without_reminders(result.text())
-    if result.is_error is True:
+    if result.is_error:
         printer.failed(text, header=header)
         return
-    if result.stub == "pending":
+    if result.state == "pending":
         return
-    match result:
-        case FileEditResult(path=path, edits=edits) if edits:
-            printer.diff(splice_diff(result), path=path or "", header=header)
-        case FileWriteResult(path=path, content=content) if content not in (
-            None,
-            "",
-        ) and display.output.lines != (0, 0):
-            printer.diff(
-                write_diff(result),
-                path=path or "",
-                lines=display.output.lines,
-                header=header,
-            )
-        case _:
-            printer.output(text, display=display, header=header)
+    tool_result = result.result
+    edits = [item for item in result.stdout if isinstance(item, Splice)]
+    if isinstance(tool_result, EditResult) and edits:
+        printer.diff(splice_diff(edits), path=tool_result.path or "", header=header)
+    elif (
+        isinstance(tool_result, WriteResult)
+        and tool_result.content is not None
+        and tool_result.content != ""
+        and display.output.lines != (0, 0)
+    ):
+        printer.diff(
+            write_diff(tool_result.content),
+            path=tool_result.path or "",
+            lines=display.output.lines,
+            header=header,
+        )
+    else:
+        printer.output(text, display=display, header=header)
 
 
 def error_text(error: BaseException) -> str:
@@ -574,11 +672,14 @@ def error_text(error: BaseException) -> str:
 
     """
     if isinstance(error, RateLimitedError) and error.retry_after_sec > 0:
-        return f"{_why(error)}. Resets {_when(time.time() + error.retry_after_sec)}."
+        resets = datetime.fromtimestamp(
+            time.time() + error.retry_after_sec,
+        ).astimezone()
+        return f"{_why(error)}. Resets {_when(resets)}."
     return str(error) if isinstance(error, UserFacingError) else describe(error)
 
 
-def suspended_text(event: types.ModelCallSuspended) -> str:
+def suspended_text(event: types.ModelResponseSuspended) -> str:
     """Return why the model call waits, and until when.
 
     Args:
@@ -588,59 +689,75 @@ def suspended_text(event: types.ModelCallSuspended) -> str:
       text: Such as ``Weekly limit reached. Resumes Sat Oct 31 06:00:00 (1d 22h 3m 5s).``
 
     """
-    return f"{_why(event.exception)}. Resumes {_when(event.until)}."
+    return f"{_why(event.exception)}. Resumes {_when(event.retry_at)}."
 
 
-def login_text(event: types.LoginSwitched | types.LoginsSpent) -> str:
+def logins_spent_text(event: types.ModelResponseSuspended) -> str:
+    """Return that every login of the provider is spent, and when each resets.
+
+    Args:
+      event: A suspension whose ``reset_at_by_login`` is not empty.
+
+    Returns:
+      text: Such as ``[no anthropic login has quota: default Sat Oct 31 ...]``.
+
+    """
+    resets = ", ".join(f"{a} {_when(at)}" for a, at in event.reset_at_by_login.items())
+    return f"[no {event.provider} login has quota: {resets}]"
+
+
+def login_text(event: types.LoginSwitched) -> str:
     """Return what a login switch says: why it left a login, and which signs in now.
 
     Args:
-      event: The switch, or the news that every login is spent.
+      event: The switch.
 
     Returns:
       text: Such as ``[default spent (5-hour, resets ...); now on personal]``.
 
     """
-    if isinstance(event, types.LoginsSpent):
-        resets = ", ".join(f"{a} {_when(until)}" for a, until in event.resets)
-        return f"[no {event.provider} login has quota: {resets}]"
-    if not event.window:
-        where = "first in order" if event.now == event.first else "first with quota"
-        return f"[on {event.now}, {where}]"
-    if not event.until:
-        return f"[{event.was} {event.window}; now on {event.now}]"
+    if not event.spent_window:
+        where = (
+            "first in order"
+            if event.to_login == event.first_login_in_order
+            else "first with quota"
+        )
+        return f"[on {event.to_login}, {where}]"
+    if event.spent_window_resets_at is None:
+        return f"[{event.from_login} {event.spent_window}; now on {event.to_login}]"
     return (
-        f"[{event.was} spent ({event.window}, resets {_when(event.until)});"
-        f" now on {event.now}]"
+        f"[{event.from_login} spent ({event.spent_window}, resets"
+        f" {_when(event.spent_window_resets_at)}); now on {event.to_login}]"
     )
 
 
 # The date, as ``date`` prints it, stays true however late the line is read; the
 # wait reads as the status line's countdown does.
-def _when(at: float) -> str:
+def _when(at: datetime) -> str:
     """Return ``at`` as ``Sat Oct 31 06:00:00 (1d 22h 3m 5s)``."""
-    return f"{local_time(at)} ({elapsed(max(0.0, at - time.time()))})"
+    return f"{local_time(at)} ({elapsed(max(0.0, at.timestamp() - time.time()))})"
 
 
-# The runtime tapes this before a detached call's result, to give the model a turn
-# boundary (``Runtime._append_detached_arrival``), and never publishes it: drawn on
-# replay, it would show a message no live session showed.
-def _delivers(text: str) -> bool:
-    """Return whether ``text`` is the runtime's note that a detached call finished."""
-    return re.fullmatch(r"\[detached tool .+ completed\]", text) is not None
-
-
-def _compacted(event: types.CompactComplete) -> str:
-    """Return the note for a finished compaction."""
-    if not event.fallback_reason:
+def _compacted(outcome: Outcome[types.SessionCompacted]) -> str:
+    """Return the note for a compaction that ended."""
+    match outcome:
+        case Cancelled():
+            return "[compaction cancelled]"
+        case Failed(exception=exception):
+            return f"[compaction failed: {error_text(exception)}]"
+        case Succeeded(value=did):
+            pass
+        case _:
+            assert_never(outcome)
+    if not did.summary_fallback_reason:
         return (
-            f"[compaction complete: ~{event.token_before} →"
-            f" ~{event.token_after} tokens, {event.payload_entries} entries]"
+            f"[compaction complete: ~{did.masked_tokens} →"
+            f" ~{did.replacement_tokens} tokens, {did.replacement_entries} entries]"
         )
-    entry = "entry" if event.preserved_tail_count == 1 else "entries"
+    entry = "entry" if did.entries_kept_verbatim == 1 else "entries"
     return (
-        f"[compaction fallback: {event.fallback_reason}; preserved"
-        f" {event.preserved_tail_count} tail {entry}]"
+        f"[compaction fallback: {did.summary_fallback_reason}; preserved"
+        f" {did.entries_kept_verbatim} tail {entry}]"
     )
 
 
@@ -678,7 +795,7 @@ def _without_reminders(text: str) -> str:
 _NOTED: Final = ToolDisplay(output=DisplaySpec(lines=None))
 
 
-def _key(call_id: str, agent: str) -> str:
+def _key(call_id: str, agent: str = "") -> str:
     """Return the key a call's label prints under; a child's names the child."""
     return f"{agent}: {call_id}" if agent else call_id
 
@@ -724,3 +841,12 @@ def _why(error: RetryableError) -> str:
     if isinstance(error, DisconnectedError):
         return "Disconnected"
     return "Service unavailable"
+
+
+def _spawn_done(spawned: AgentSpawnResult) -> str:
+    """Return what a spawned child used: ``[c done: 1m 5s, 12K tokens, $0.43]``."""
+    spend = 0.0 if spawned.spend is None else spawned.spend.total
+    return (
+        f"[{spawned.agent_id} done: {elapsed(spawned.duration_sec or 0.0)},"
+        f" {count(spawned.tokens or 0)} tokens, ${spend:.2f}]"
+    )

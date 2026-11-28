@@ -19,14 +19,22 @@ from sagent.model.exceptions import UnknownModelError
 from sagent.model.scripted import ScriptedProvider
 from sagent.providers.catalog import ModelCatalog
 from sagent.providers.login import Logins
-from sagent.providers.table import ModelTable, ModelTags
+from sagent.providers.table import ModelTable, ModelTags, tag_words
 from sagent.settings.harvest import harvest
+from sagent.tui.settings import model as model_settings
 from sagent.tui.settings.model import AgentModel
 
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from sagent.providers.types import ProviderFactory
     from sagent.settings.types import Setting
+
+
+@pytest.fixture(autouse=True)
+def working_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
 
 
 def _windowed(model_id: str, window: int) -> ModelCapability:
@@ -36,7 +44,7 @@ def _windowed(model_id: str, window: int) -> ModelCapability:
         model_id=model_id,
         limits=ModelLimits(max_request_tokens=window),
         prices=prices,
-        default=ModelSettings(context_size=prices["auto", "fullcontext"]),
+        default=ModelSettings(context_size=prices["fullcontext"]),
     )
 
 
@@ -58,10 +66,11 @@ _WIDE = ModelCapability(
     service_tier=frozenset({"auto", "priority"}),
     cache_ttl_sec=frozenset({300.0, 3600.0}),
     manage_context_server_side=frozenset({False, True}),
+    compaction=frozenset({"bespoke", "provider"}),
     default=ModelSettings(
         thinking_effort="high",
         cache_ttl_sec=300.0,
-        context_size=_WIDE_PRICES["auto", "fullcontext"],
+        context_size=_WIDE_PRICES["fullcontext"],
     ),
 )
 
@@ -121,8 +130,122 @@ def test_the_model_exports_each_choice_under_it_for_the_command_line() -> None:
         "model.service_tier",
         "model.cache_ttl_sec",
         "model.manage_context_server_side",
+        "model.compaction",
     ]
     assert all(s.cli and s.value is not None for s in settings)
+
+
+def test_each_setting_says_how_it_is_typed_and_what_it_is() -> None:
+    owner, _, _ = _model()
+    assert [
+        (".".join(s.name), s.usage, s.help_short)
+        for s in harvest([(("model",), owner)])
+    ] == [
+        (
+            "model",
+            "[ACCOUNT@][PROVIDER/]MODEL[+TAG...]",
+            "the model, by name, family, or role, with any tags",
+        ),
+        (
+            "model.provider",
+            "NAME",
+            "the provider serving this model, else the model in its role there",
+        ),
+        (
+            "model.provider.account",
+            "NAME",
+            "the login providers sign in as; default: each one's own",
+        ),
+        (
+            "model.context",
+            "SIZE",
+            "how much the context may fill before it is compacted",
+        ),
+        (
+            "model.thinking",
+            "AXIS=VALUE ...",
+            "the reasoning's effort, budget, and output at once",
+        ),
+        ("model.thinking.effort", "VALUE", "how hard the model reasons"),
+        ("model.thinking.budget", "VALUE", "how its reasoning budget is set"),
+        ("model.thinking.output", "VALUE", "what of its reasoning comes back"),
+        ("model.service_tier", "VALUE", "the serving tier: speed against price"),
+        ("model.cache_ttl_sec", "VALUE", "how long the prompt cache lives"),
+        (
+            "model.manage_context_server_side",
+            "VALUE",
+            "whether the server rolls the history",
+        ),
+        (
+            "model.compaction",
+            "VALUE",
+            "who summarizes a full context: sagent, or the provider",
+        ),
+    ]
+
+
+def test_the_model_s_help_names_every_tag_a_line_reads() -> None:
+    """The words come from the table that reads them, so neither can drift."""
+    owner, _, _ = _model()
+    words = {kind: ", ".join(listed) for kind, listed in tag_words().items()}
+    assert _setting(owner, "model").help_long == (
+        "  ACCOUNT@   the login to sign in as\n"
+        "  PROVIDER/  the provider; default: this one, else the first that serves it\n"
+        "  MODEL      a name, a family (neon), or a role (default, best, everyday,"
+        " utility)\n"
+        "  +TAG       any of, in any order:\n"
+        f"    size     {words['size']}, or a count (258k)\n"
+        f"    effort   {words['effort']}\n"
+        f"    tier     {words['tier']}\n"
+        "  What the line leaves out is kept from the model before."
+    )
+    for kind_words in tag_words().values():
+        for word in kind_words:
+            tags = ModelTags.parse(f"opus+{word}")
+            assert tags.model == "opus", word
+    assert "default" in tag_words()["tier"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_switch_keeps_the_account_chosen_before() -> None:
+    owner, _, catalog = _model()
+    assert await _apply(owner, "model.provider.account", "work") == "work"
+    with pytest.raises(UnknownModelError):
+        await _apply(owner, "model", "home@vendor/nope")
+    assert catalog.account == "work"
+    with pytest.raises(UnknownModelError):
+        await _apply(owner, "model", "vendor/nope")
+    assert catalog.account == "work"
+    with pytest.raises(ValueError, match="is not a name"):
+        await _apply(owner, "model.provider.account", "../x")
+    assert catalog.account == "work"
+    assert await _apply(owner, "model.provider.account", "default") == "default"
+
+
+@pytest.mark.asyncio
+async def test_each_thinking_axis_is_set_by_its_name() -> None:
+    owner, agent, _ = _model()
+    said = await _apply(owner, "model.thinking", "output=text")
+    assert said == "effort=high budget=none output=text"
+    assert agent.model.settings.thinking_output == "text"
+    with pytest.raises(ValueError, match=r"^effort: "):
+        await _apply(owner, "model.thinking", "effort==high")
+
+
+@pytest.mark.asyncio
+async def test_a_model_switched_back_to_has_its_choices_again() -> None:
+    owner, agent, _ = _model()
+    await _apply(owner, "model.thinking.effort", "low")
+    await _apply(owner, "model", "narrow")
+    await _apply(owner, "model", "wide")
+    assert agent.model.settings.thinking_effort == "low"
+
+
+def test_an_unordered_axis_has_no_closest_value() -> None:
+    capability = _WIDE
+    assert model_settings._closest(capability, "service_tier", "high") is None
+    assert model_settings._closest(capability, "service_tier", "5") is None
+    assert model_settings._closest(capability, "cache_ttl_sec", "1000") == 300.0
 
 
 def test_each_setting_shows_its_value_and_what_it_may_take() -> None:
@@ -132,7 +255,7 @@ def test_each_setting_shows_its_value_and_what_it_may_take() -> None:
         for s in harvest([(("model",), owner)])
     }
     assert shown == {
-        "model": ("vendor/wide-1.0+fullcontext+highthink", ()),
+        "model": ("vendor/wide-1.0+fullcontext+highthink", ("wide-1.0", "narrow-1.0")),
         "model.provider": ("vendor", ("vendor", "other")),
         "model.provider.account": ("default", ("default",)),
         "model.context": ("1m (default)", ("default", "smallcontext", "fullcontext")),
@@ -148,6 +271,10 @@ def test_each_setting_shows_its_value_and_what_it_may_take() -> None:
         "model.manage_context_server_side": (
             "false (default)",
             ("default", "false", "true"),
+        ),
+        "model.compaction": (
+            "bespoke (default)",
+            ("default", "bespoke", "provider"),
         ),
     }
 
@@ -213,15 +340,13 @@ async def test_a_model_refused_leaves_the_model_and_account_as_they_were() -> No
 
 
 @pytest.mark.asyncio
-async def test_provider_keeps_the_model_or_is_refused() -> None:
+async def test_provider_keeps_the_model_or_takes_its_role_there() -> None:
     owner, agent, _ = _model("narrow")
     await _apply(owner, "model.provider", "vendor")
     assert agent.model.capability.model_id == "narrow-1.0"
-    owner, agent, _ = _model()
-    before = agent.model
-    with pytest.raises(UnknownModelError, match=r"Unknown model 'wide-1\.0'"):
-        await _apply(owner, "model.provider", "other")
-    assert agent.model is before
+    # ``other`` lacks ``narrow``, the vendor's default, so serves its own.
+    await _apply(owner, "model.provider", "other")
+    assert agent.model.capability.model_id == "other-1.0"
 
 
 @pytest.mark.asyncio
@@ -322,6 +447,24 @@ async def test_an_inherited_thinking_takes_the_closest_on_each_axis() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_effort_too_high_for_thinking_off_turns_thinking_on() -> None:
+    capped = replace(
+        _WIDE,
+        thinking_off_max_effort="high",
+        default=replace(_WIDE.default, thinking_budget="auto"),
+    )
+    owner = _owner(capped)
+    await _apply(owner, "model.thinking.budget", "none")
+    assert await _apply(owner, "model.thinking.effort", "max") == "max"
+    assert _value(owner, "model.thinking") == "effort=max budget=auto output=none"
+    await _apply(owner, "model.thinking", "effort=high budget=none")
+    said = await _inherit(owner, "model.thinking.effort", "max")
+    assert (said, _value(owner, "model.thinking.budget")) == ("max", "auto (default)")
+    with pytest.raises(ValueError, match="allowed: thinking_effort up to 'high'"):
+        await _apply(owner, "model.thinking", "effort=max budget=none")
+
+
+@pytest.mark.asyncio
 async def test_a_model_without_reasoning_inherits_none() -> None:
     owner, _, _ = _model("narrow")
     assert (await _inherit(owner, "model.thinking.effort", "max")).startswith("none")
@@ -381,6 +524,10 @@ async def test_an_account_whose_provider_lacks_the_model_changes_nothing() -> No
         await _apply(owner, "model.provider.account", "spare")
 
     assert (catalog.account, agent.model) == (None, before)
+    await _apply(owner, "model.provider.account", "work")
+    with pytest.raises(ValueError, match="wide"):
+        await _apply(owner, "model.provider.account", "spare")
+    assert catalog.account == "work"
 
 
 @pytest.mark.asyncio
@@ -424,11 +571,13 @@ async def test_an_axis_takes_only_what_the_model_offers() -> None:
     assert await _apply(owner, "model.cache_ttl_sec", "3600") == "3600"
     assert await _apply(owner, "model.manage_context_server_side", "true") == "true"
     assert await _apply(owner, "model.service_tier", "priority") == "priority"
+    assert await _apply(owner, "model.compaction", "provider") == "provider"
     settings = agent.model.settings
-    assert (settings.cache_ttl_sec, settings.manage_context_server_side) == (
-        3600.0,
-        True,
-    )
+    assert (
+        settings.cache_ttl_sec,
+        settings.manage_context_server_side,
+        settings.compaction,
+    ) == (3600.0, True, "provider")
     message = "'xhigh' is not one of: none, low, high, max"
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         await _apply(owner, "model.thinking.effort", "xhigh")

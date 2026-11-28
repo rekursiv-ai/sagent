@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, override
+from unittest.mock import AsyncMock
 
 import asyncio
 import io
@@ -17,47 +18,65 @@ import tempfile
 import time
 
 from PIL import Image
-from treekle import PlainTree, from_plain, json_dumps, json_loads
+from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
 
-import httpx2
 import pytest
 import pytest_asyncio
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    Attachment,
+    ContextClear,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    TokenUsage,
+    ToolCall,
+    ToolMessage,
+    UncategorizedToolResult,
+    UserMessage,
+)
 from sagent.model.exceptions import (
+    AuthError,
     ContextOverflowError,
     DisconnectedError,
     RateLimitedError,
 )
 from sagent.model.types import Request, Response, TextChunk
-from sagent.providers.anthropic import login, wire
+from sagent.providers import cli_login
+from sagent.providers.anthropic import cli, wire
 from sagent.providers.anthropic.cli import AnthropicCLI, AnthropicCLIModel
+from sagent.providers.login import Logins
 from sagent.providers.resources import SharedResources
+from sagent.providers.testing import refuse_browsers
 from sagent.providers.types import HasLogin
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AnyToolResult,
-    AssistantMessage,
-    Attachment,
-    ContextClear,
-    SystemMessage,
-    Thinking,
-    ToolCall,
-    TurnContext,
-    UncategorizedToolResult,
-    UserMessage,
-)
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import Tool
+from sagent.tools.types import (
+    Tool,
+    ToolOutput,
+    ToolStreamingResult,
+    whole_output,
+)
 from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
     from asyncio.subprocess import Process
-    from collections.abc import AsyncIterator, Callable, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Sequence
 
+    import httpx2
+
+    from sagent.journal.types import SessionRecord
+    from sagent.model.capability import ModelSettingName
     from sagent.providers.types import ProcessPool, ToolMount
-    from sagent.session.types import SessionRecord
     from sagent.tools.types import ToolContext
+
+
+@pytest.fixture(autouse=True)
+def no_real_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a test that opens the user's browser, as a sign-in not headless would."""
+    refuse_browsers(monkeypatch, cli_login)
 
 
 # Answers each line it reads with the next scripted turn, numbered across every
@@ -172,17 +191,32 @@ async def test_claude_starts_without_other_accounts_and_without_telemetry(
 
 
 @pytest.mark.asyncio
-async def test_a_named_login_reaches_claude_as_a_token(
+async def test_claude_keeps_the_login_sagent_keeps_whatever_this_process_says(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/elsewhere")
+    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "/elsewhere")
+    env = await AnthropicCLI().environment()
+    assert "CLAUDE_CONFIG_DIR" not in env
+    assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
+
+
+@pytest.mark.asyncio
+async def test_a_named_login_is_claude_s_own_in_its_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """``claude`` renews it there, so a renewal never restarts it."""
     _keep_logins_in(tmp_path, monkeypatch)
-    oauth = {"accessToken": "at-work", "expiresAt": 10**15}
-    (tmp_path / ".credentials-work.json").write_text(
-        json_dumps({"claudeAiOauth": oauth}),
-    )
-    env = await AnthropicCLI(account="work").environment()
-    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == oauth["accessToken"]
+    cli = AnthropicCLI(account="work")
+    path = cli.logins.path("work")
+    path.parent.mkdir()
+    path.write_text(json_dumps({"claudeAiOauth": {"accessToken": "at-1"}}))
+    env = await cli.environment()
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".claude-work")
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+    path.write_text(json_dumps({"claudeAiOauth": {"accessToken": "at-2"}}))
+    assert await cli.environment() == env
 
 
 def test_its_accounts_are_the_logins_saved_beside_claude_s(
@@ -190,17 +224,18 @@ def test_its_accounts_are_the_logins_saved_beside_claude_s(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _keep_logins_in(tmp_path, monkeypatch)
-    for name in (".credentials.json", ".credentials-work.json"):
-        (tmp_path / name).write_text("{}")
+    for name in (".claude", ".claude-work"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / ".credentials.json").write_text("{}")
     assert AnthropicCLI().logins.accounts() == ("work",)
 
 
-def _keep_logins_in(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Make ``claude``'s default login, and so every account's, live in ``folder``."""
+def _keep_logins_in(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``claude``'s default login, and so every account's, live in ``home``."""
     monkeypatch.setattr(
-        login.ClaudeLogin,
-        "default_path",
-        staticmethod(lambda: folder / ".credentials.json"),
+        AnthropicCLI,
+        "default_login_path",
+        staticmethod(lambda: home / ".claude" / ".credentials.json"),
     )
 
 
@@ -209,7 +244,7 @@ async def test_a_turn_starts_claude_with_our_tools_only(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script(_said("Hello"))
+    claude.script(_reply_output("Hello"))
     model = _model(shared)
     request = Request(
         system=("Be terse.", "Be kind."),
@@ -281,7 +316,7 @@ async def test_a_new_user_line_reaches_the_running_claude(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script(_said("Hello"), _said("Again"))
+    claude.script(_reply_output("Hello"), _reply_output("Again"))
     model = _model(shared)
     first = Request(records=(UserMessage(content="hi"),))
     response = _response(await _stream(model, first))
@@ -290,11 +325,11 @@ async def test_a_new_user_line_reaches_the_running_claude(
             *first.records,
             *response.records,
             UserMessage(content="more"),
-            AgentToAgentMessage(sender="lead", content="ping"),
-            AgentToAgentMessage(content="unsigned"),
-            AgentToAgentMessage(),
+            AgentMessage(sender="lead", content="ping"),
+            AgentMessage(content="unsigned"),
+            AgentMessage(),
             UserMessage(),
-            TurnContext(),
+            SessionContext(),
         ),
     )
     events = await _stream(model, second)
@@ -308,7 +343,7 @@ async def test_a_tool_call_is_held_until_its_result_is_answered(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script((*_calls("toolu_1", "Echo", {"text": "x"}), *_said("Done")))
+    claude.script((*_calls("toolu_1", "Echo", {"text": "x"}), *_reply_output("Done")))
     model = _model(shared)
     first = Request(records=(UserMessage(content="echo x"),), tools=(_Echo(),))
     response = _response(await _stream(model, first))
@@ -316,7 +351,12 @@ async def test_a_tool_call_is_held_until_its_result_is_answered(
     # The model calls our tool under the MCP server's name.
     assert response.records == (call,)
     assert response.stop_reason == "tool_use"
-    result = UncategorizedToolResult(call_id="toolu_1", content="x")
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=("x",),
+        result=UncategorizedToolResult(),
+    )
     second = Request(records=(*first.records, call, result), tools=(_Echo(),))
     events = await _stream(model, second)
     assert _response(events).records == (AssistantMessage(content="Done"),)
@@ -335,17 +375,22 @@ async def test_notes_that_came_with_tool_results_reach_the_next_line_once(
         (
             *_calls("toolu_1", "Echo", {}),
             *_calls("toolu_2", "Echo", {}),
-            *_said("Done"),
+            *_reply_output("Done"),
         ),
-        _said("Noted"),
-        _said("Again"),
+        _reply_output("Noted"),
+        _reply_output("Again"),
     )
     model = _model(shared)
     records: tuple[SessionRecord, ...] = (UserMessage(content="go"),)
     records += _response(await _stream(model, Request(records=records))).records
     for call_id, note in (("toolu_1", "One changed."), ("toolu_2", "Two changed.")):
         records += (
-            UncategorizedToolResult(call_id=call_id, content="ok"),
+            ToolMessage(
+                call_id=call_id,
+                state="done",
+                stdout=("ok",),
+                result=UncategorizedToolResult(),
+            ),
             SystemMessage(content=note),
         )
         records += _response(await _stream(model, Request(records=records))).records
@@ -368,13 +413,21 @@ async def test_a_tool_results_images_are_shrunk_before_answering(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script((*_calls("toolu_1", "Echo", {}), *_said("Seen")))
+    claude.script((*_calls("toolu_1", "Echo", {}), *_reply_output("Seen")))
     model = _model(shared)
     first = Request(records=(UserMessage(content="look"),))
     (call,) = _response(await _stream(model, first)).records
     wide = Attachment(mime_descriptor="image/png", data=_png(2_600, 1))
     pdf = Attachment(mime_descriptor="application/pdf", data=b"%PDF-1.4")
-    result = UncategorizedToolResult(call_id="toolu_1", attachments=(wide, pdf))
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=(
+            wide,
+            pdf,
+        ),
+        result=UncategorizedToolResult(),
+    )
     await _stream(model, Request(records=(*first.records, call, result)))
     ((_, answered),) = shared.server.mounted.answered
     shrunk, kept = answered.attachments
@@ -394,7 +447,7 @@ async def test_a_change_the_process_cannot_hear_starts_a_fresh_claude(
     monkeypatch: pytest.MonkeyPatch,
     change: str,
 ) -> None:
-    claude.script(_said("Hello"), _said("Again"))
+    claude.script(_reply_output("Hello"), _reply_output("Again"))
     model = _model(shared)
     tools = (_Echo(),)
     first = Request(system=("S",), records=(UserMessage(content="hi"),), tools=tools)
@@ -458,7 +511,7 @@ async def test_results_for_only_some_held_calls_start_a_fresh_claude(
         ),
         {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}},
     )
-    claude.script(two_calls, _said("Recovered"))
+    claude.script(two_calls, _reply_output("Recovered"))
     model = _model(shared)
     first = Request(records=(UserMessage(content="go"),))
     calls = _response(await _stream(model, first)).records
@@ -466,7 +519,12 @@ async def test_results_for_only_some_held_calls_start_a_fresh_claude(
         "toolu_1",
         "toolu_2",
     ]
-    result = UncategorizedToolResult(call_id="toolu_1", content="one")
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=("one",),
+        result=UncategorizedToolResult(),
+    )
     await _stream(model, Request(records=(*first.records, *calls, result)))
     assert shared.server.mounted.answered == []
     assert len(claude.processes()) == 2
@@ -477,7 +535,9 @@ async def test_a_stream_event_with_no_event_is_skipped(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script([{"type": "stream_event"}, {"type": "system"}, *_said("Hello")])
+    claude.script(
+        [{"type": "stream_event"}, {"type": "system"}, *_reply_output("Hello")],
+    )
     events = await _stream(
         _model(shared),
         Request(records=(UserMessage(content="hi"),)),
@@ -490,12 +550,17 @@ async def test_a_call_that_never_reached_the_mount_starts_a_fresh_claude(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script(_calls("toolu_1", "Echo", {"text": "x"}), _said("Recovered"))
+    claude.script(_calls("toolu_1", "Echo", {"text": "x"}), _reply_output("Recovered"))
     shared.server.mounted.unanswerable = True
     model = _model(shared)
     first = Request(records=(UserMessage(content="echo x"),))
     (call,) = _response(await _stream(model, first)).records
-    result = UncategorizedToolResult(call_id="toolu_1", content="x")
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=("x",),
+        result=UncategorizedToolResult(),
+    )
     events = await _stream(model, Request(records=(*first.records, call, result)))
     assert _response(events).records == (AssistantMessage(content="Recovered"),)
     started = claude.processes()
@@ -514,18 +579,27 @@ async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script(_said("Hello"))
+    claude.script(_reply_output("Hello"))
     records = (
         ContextClear(
             summary="We fixed the bug.",
             history=(UserMessage(content="a"),),
         ),
         ContextClear(history=(AssistantMessage(content="b"),)),
-        AgentToAgentMessage(sender="lead", content="status?"),
-        AgentToAgentMessage(content="unsigned"),
+        # Messages that say nothing add no line.
+        AssistantMessage(content=""),
+        AgentMessage(sender="lead", content=""),
+        AgentMessage(
+            sender="lead",
+            content="status?",
+            attachments=(
+                Attachment(mime_descriptor="application/pdf", data=b"%PDF-1.4"),
+            ),
+        ),
+        AgentMessage(content="unsigned"),
         SystemMessage(content="Saved."),
         SystemMessage(content=None),
-        TurnContext(cwd="/work"),
+        SessionContext(cwd=Path("/work")),
         Thinking(content="hidden", encrypted="sig"),
         UserMessage(content="", attachments=(_png_attachment(),)),
         UserMessage(content="q"),
@@ -533,14 +607,15 @@ async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
     await _stream(_model(shared), Request(records=records))
     ((_, said),) = claude.processes()
     (content,) = said
-    assert [block["type"] for block in content] == ["text", "image"]
+    # What each line attaches follows the words, in the lines' order.
+    assert [block["type"] for block in content] == ["text", "document", "image"]
     assert content[0]["text"] == "\n\n".join(
         [
             "Summary of the conversation so far:\nWe fixed the bug.",
             "User: a",
             "Assistant: b",
-            "Agent lead: status?",
-            "Agent: unsigned",
+            "User: [from lead]: status?",
+            "User: unsigned",
             "<system-reminder>\nSaved.\n</system-reminder>",
             "<system-reminder>\nWorking directory: /work\n</system-reminder>",
             "User: q",
@@ -661,6 +736,118 @@ async def test_a_throttle_while_the_window_allows_waits_no_reset(
     assert (raised.value.retry_after_sec, raised.value.limit) == (0.0, "")
 
 
+@pytest.mark.parametrize(
+    ("info", "headers"),
+    [
+        (
+            {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": 7},
+            {
+                "anthropic-ratelimit-unified-status": "rejected",
+                "anthropic-ratelimit-unified-representative-claim": "seven_day",
+                "anthropic-ratelimit-unified-reset": "7",
+            },
+        ),
+        (
+            {},
+            {
+                "anthropic-ratelimit-unified-status": "",
+                "anthropic-ratelimit-unified-representative-claim": "",
+            },
+        ),
+    ],
+    ids=["spent", "silent"],
+)
+def test_a_rate_limit_event_reads_as_the_api_s_headers(
+    info: dict[str, object],
+    headers: dict[str, str],
+) -> None:
+    """Spelled as the API sends them, so ``wire`` reads both alike."""
+    event: dict[str, object] = {"type": "rate_limit_event", "rate_limit_info": info}
+    assert cli._unified_headers(event) == headers
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_event_that_says_nothing_says_no_window(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    claude.script([{"type": "rate_limit_event"}, _SPENT])
+    with pytest.raises(RateLimitedError) as raised:
+        await _stream(_model(shared), Request(records=(UserMessage(content="hi"),)))
+    assert raised.value.limit == ""
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_is_not_an_object_is_an_error(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    (claude.dir / "turn.0").write_text("[1]\n")
+    with pytest.raises(ReadError):
+        await _stream(_model(shared), Request(records=(UserMessage(content="hi"),)))
+
+
+@pytest.mark.asyncio
+async def test_claude_quiet_for_ten_minutes_has_dropped_the_turn(
+    claude: _Stub,
+    shared: _Resources,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claude.script(_reply_output("Hello"))
+    real = asyncio.wait_for
+    waits: list[float | None] = []
+
+    async def recorded[T](awaitable: Awaitable[T], **limits: float | None) -> T:
+        waits.append(limits["timeout"])
+        return await real(awaitable, **limits)
+
+    monkeypatch.setattr(asyncio, "wait_for", recorded)
+    await _stream(_model(shared), Request(records=(UserMessage(content="hi"),)))
+    assert waits
+    assert set(waits) == {600.0}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [UserMessage, AgentMessage],
+    ids=["a person's", "another agent's"],
+)
+@pytest.mark.asyncio
+async def test_a_new_lines_images_and_pdfs_reach_the_running_claude(
+    claude: _Stub,
+    shared: _Resources,
+    line: type[UserMessage | AgentMessage],
+) -> None:
+    claude.script(_reply_output("Hello"), _reply_output("A dot"))
+    model = _model(shared)
+    first = Request(records=(UserMessage(content="hi"),))
+    reply = _response(await _stream(model, first)).records
+    pdf = Attachment(mime_descriptor="application/pdf", data=b"%PDF-1.4")
+    seen = line(content="see", attachments=(_png_attachment(), pdf))
+    await _stream(model, Request(records=(*first.records, *reply, seen)))
+    ((_, said),) = claude.processes()
+    assert [block["type"] for block in said[1]] == ["text", "image", "document"]
+
+
+def test_a_model_that_takes_no_effort_is_told_none(shared: _Resources) -> None:
+    sonnet = _model(shared, name="sonnet-4.5")
+    assert sonnet.settings.thinking_effort == "none"
+    assert "--effort" not in sonnet.command(Request(), url="http://127.0.0.1:9/m")
+    opus = _model(shared)
+    command = opus.command(Request(), url="http://127.0.0.1:9/m")
+    assert command[command.index("--effort") + 1] == opus.settings.thinking_effort
+
+
+@pytest.mark.asyncio
+async def test_count_takes_records_that_attach_nothing() -> None:
+    model = AnthropicCLI()["opus"]
+    said = Request(records=(UserMessage(content="hi"),))
+    answered = Request(
+        records=(*said.records, TokenUsage(), AssistantMessage(content="hello")),
+    )
+    assert await model.count(answered) > await model.count(said)
+
+
 @pytest.mark.asyncio
 async def test_a_spent_window_with_no_reset_is_still_named(
     claude: _Stub,
@@ -674,6 +861,45 @@ async def test_a_spent_window_with_no_reset_is_still_named(
     with pytest.raises(RateLimitedError) as raised:
         await _stream(_model(shared), Request(records=(UserMessage(content="hi"),)))
     assert (raised.value.retry_after_sec, raised.value.limit) == (0.0, "5-hour")
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_through_claude_holds_the_login_for_every_caller(
+    claude: _Stub,
+    shared: _Resources,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The CLI bills the subscription's login: its 429 holds that model there too."""
+    monkeypatch.setattr(time, "time", lambda: 1_793_285_478.0)
+    claude.script(
+        [
+            _rate_limit_event("rejected", resets_at=1_793_451_600, kind="seven_day"),
+            _SPENT,
+        ],
+    )
+    with pytest.raises(RateLimitedError):
+        await _stream(_model(shared), Request(records=(UserMessage(content="hi"),)))
+    model = _model(shared).capability.model_id
+    held = shared.gate.states()[f"claude@default/{model}"]
+    assert held.held_until == 1_793_451_600.0
+
+
+@pytest.mark.asyncio
+async def test_a_quota_recheck_reaches_claude_despite_an_old_hold(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    claude.script(_reply_output("restored"))
+    model = _model(shared)
+    key = f"claude@default/{model.capability.model_id}"
+    shared.gate.hold(key, until=time.time() + 432_000.0)
+    request = Request(records=(UserMessage(content="hi"),))
+    with pytest.raises(RateLimitedError, match="cooling down"):
+        await _stream(model, request)
+    response = _response(await _stream(model, replace(request, recheck_quota=True)))
+    assert response.records == (AssistantMessage(content="restored"),)
+    assert shared.gate.states()[key].held_until == 0.0
+    await model.aclose()
 
 
 @pytest.mark.asyncio
@@ -703,7 +929,7 @@ async def test_a_failed_turn_leaves_the_next_to_a_fresh_claude(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script([{"type": "result", "is_error": True}], _said("Hello"))
+    claude.script([{"type": "result", "is_error": True}], _reply_output("Hello"))
     model = _model(shared)
     request = Request(records=(UserMessage(content="hi"),))
     with pytest.raises(RuntimeError):
@@ -717,7 +943,7 @@ async def test_closing_the_model_stops_claude_and_unmounts(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script(_said("Hello"))
+    claude.script(_reply_output("Hello"))
     model = _model(shared)
     await _stream(model, Request(records=(UserMessage(content="hi"),)))
     (pid,) = claude.pids()
@@ -737,7 +963,7 @@ async def test_a_request_with_no_new_line_starts_a_fresh_claude(
     with_reply: bool,
 ) -> None:
     """A claude that already answered has nothing to answer anew."""
-    claude.script(_said("Hello"), _said("Hello again"))
+    claude.script(_reply_output("Hello"), _reply_output("Hello again"))
     model = _model(shared)
     first = Request(records=(UserMessage(content="hi"),))
     reply = _response(await _stream(model, first)).records
@@ -787,48 +1013,64 @@ async def test_a_provider_closes_only_resources_it_made() -> None:
         assert not client.is_closed
 
 
-@pytest.mark.asyncio
-async def test_login_signs_claude_in_to_the_named_account(
+def test_the_default_login_is_the_file_claude_keeps_in_home(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(login, "_browser_code", _answered)
-    grant = {"access_token": "at-new", "refresh_token": "rt", "expires_in": 3600}
-    replies = {
-        "https://platform.claude.com/v1/oauth/token": httpx2.Response(
-            200,
-            content=json_dumps(grant).encode(),
-        ),
-        "https://api.anthropic.com/api/oauth/profile": httpx2.Response(500),
-    }
-    client = httpx2.AsyncClient(
-        transport=httpx2.MockTransport(lambda request: replies[str(request.url)]),
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert AnthropicCLI.default_login_path() == (
+        tmp_path / ".claude" / ".credentials.json"
     )
-    _keep_logins_in(tmp_path, monkeypatch)
-    async with _Resources(http=client) as resources:
-        cli = AnthropicCLI(resources=resources, account="work")
-        await cli.login()
-        env = await cli.environment()
-    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == grant["access_token"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("headless", [True, False])
-async def test_login_passes_headless_to_the_sign_in(
+@pytest.mark.parametrize(
+    ("given", "headless"),
+    [({"headless": True}, True), ({"headless": False}, False), ({}, False)],
+    ids=["headless", "browser", "default"],
+)
+async def test_login_is_claude_s_own_sign_in_to_the_named_account(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    given: dict[str, bool],
     headless: bool,
 ) -> None:
-    seen: list[bool] = []
-
-    async def sign_in(self: object, *, headless: bool = False) -> None:
-        del self
-        seen.append(headless)
-
-    monkeypatch.setattr(login.ClaudeLogin, "sign_in", sign_in)
+    """``claude`` opens its own browser, at its own loopback server, unless headless."""
+    signed_in = AsyncMock()
+    added = AsyncMock()
+    monkeypatch.setattr(cli, "cli_sign_in", signed_in)
+    monkeypatch.setattr(Logins, "added", added)
     _keep_logins_in(tmp_path, monkeypatch)
-    await AnthropicCLI(account="c").login(headless=headless)
-    assert seen == [headless]
+    provider = AnthropicCLI(account="work")
+    await provider.login(**given)
+    env = await provider.environment()
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".claude-work")
+    signed_in.assert_awaited_once_with(
+        "claude",
+        "auth",
+        "login",
+        "--claudeai",
+        env=env | ({"BROWSER": "true"} if headless else {}),
+        browser=False,
+        grace_sec=1.0,
+    )
+    added.assert_awaited_once_with("work")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_login_adds_no_account(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refused = AuthError("claude sign-in failed: no")
+    added = AsyncMock()
+    monkeypatch.setattr(cli, "cli_sign_in", AsyncMock(side_effect=refused))
+    monkeypatch.setattr(Logins, "added", added)
+    _keep_logins_in(tmp_path, monkeypatch)
+    with pytest.raises(AuthError) as raised:
+        await AnthropicCLI(account="work").login()
+    assert raised.value is refused
+    added.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -856,33 +1098,116 @@ async def test_count_bills_an_image_by_its_pixels_not_its_bytes() -> None:
     assert added == model.attachment_tokens(picture) == 300 * 300 // 750
 
 
-def test_the_cli_offers_the_effort_it_passes_and_the_rest_as_claude_has_them() -> None:
-    """``claude`` takes ``--effort`` and a display; its thinking and tier are its own.
+@pytest.mark.asyncio
+async def test_count_bills_a_tool_results_image_by_its_pixels_not_its_bytes() -> None:
+    model = AnthropicCLI()["opus"]
+    picture = Attachment(mime_descriptor="image/png", data=_png(300, 300))
+    added = await model.count(_answered("seen", picture)) - await model.count(
+        _answered("seen"),
+    )
+    assert added == model.attachment_tokens(picture) == 300 * 300 // 750
 
-    As ``claude`` 2.1.309 sent opus-5.5, captured on 2026-10-29: adaptive
-    thinking, its display omitted, no tier. Asked, it shows the summary
-    (``--thinking-display summarized``, 2.1.312), which a session keeps.
+
+def _answered(*stdout: str | Attachment) -> Request:
+    """Return a request whose one tool call was answered with ``stdout``."""
+    call = ToolCall(call_id="toolu_1", name="Read", arguments={})
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=stdout,
+        result=UncategorizedToolResult(),
+    )
+    return Request(records=(UserMessage(content="look"), call, result))
+
+
+@pytest.mark.parametrize(
+    ("model", "budgets"),
+    [
+        ("opus", {"auto"}),
+        ("opus-5.0", {"none", "auto"}),
+        ("opus-4.6", {"none", "auto", "fixed"}),
+    ],
+)
+def test_the_cli_offers_what_claude_takes_and_no_tier(
+    model: str,
+    budgets: set[str],
+) -> None:
+    """``claude`` takes effort, a thinking budget, a display, and a cache lifetime.
+
+    Its tier and its context are its own. Unasked, on the subscription, it wrote
+    every token of a measured call to the one-hour cache (2.1.309, 2026-11-16).
     """
-    row = AnthropicCLI.models()["opus"]
-    assert row.thinking_effort == {"low", "medium", "high", "xhigh", "max"}
-    assert row.thinking_budget == {"auto"}
+    row = AnthropicCLI.models()[model]
+    assert row.thinking_budget == budgets
     assert row.thinking_output == {"none", "text"}
     assert row.default.thinking_output == "text"
     assert row.manage_context_server_side == {True}
     assert row.service_tier == {"auto"}
+    assert row.cache_ttl_sec == {300.0, 3600.0}
+    assert row.default.cache_ttl_sec == 3600.0
     assert AnthropicCLI().usage == ()
     assert AnthropicCLI().name == "anthropic-cli"
     assert isinstance(AnthropicCLI(), HasLogin)
     assert list(AnthropicCLI()) == list(AnthropicCLI.models())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "changed", "told"),
+    [
+        ("opus", (), {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"}),
+        ("opus", (("cache_ttl_sec", 300.0),), {"CLAUDE_CODE_PROMPT_CACHE_TTL": "5m"}),
+        (
+            "opus-5.0",
+            (("thinking_budget", "none"),),
+            {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h", "CLAUDE_CODE_DISABLE_THINKING": "1"},
+        ),
+        (
+            "opus-4.6",
+            (("thinking_budget", "fixed"),),
+            {
+                "CLAUDE_CODE_PROMPT_CACHE_TTL": "1h",
+                "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+                "MAX_THINKING_TOKENS": "64000",
+            },
+        ),
+        (
+            "sonnet-4.5",
+            (),
+            {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h", "MAX_THINKING_TOKENS": "32000"},
+        ),
+    ],
+    ids=["auto", "5m", "no-thinking", "fixed-over-adaptive", "fixed"],
+)
+async def test_claude_is_told_the_budget_and_cache_lifetime_chosen(
+    model: str,
+    changed: tuple[tuple[ModelSettingName, object], ...],
+    told: dict[str, str],
+) -> None:
+    """As the API is asked them: half the reply room for a fixed budget."""
+    chosen = AnthropicCLI()[model]
+    settings = chosen.settings
+    for name, value in changed:
+        settings = settings.with_value(name, value)
+    chosen.settings = settings
+    env = await chosen.environment()
+    knobs = (
+        "CLAUDE_CODE_PROMPT_CACHE_TTL",
+        "CLAUDE_CODE_DISABLE_THINKING",
+        "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+        "MAX_THINKING_TOKENS",
+    )
+    assert {key: env[key] for key in knobs if key in env} == told
+    assert env["DISABLE_AUTO_COMPACT"] == "1"
+
+
 def test_the_cli_model_takes_offered_settings_and_refuses_the_rest() -> None:
     model = AnthropicCLI()["opus"]
     model.settings = replace(model.settings, thinking_effort="max")
     assert model.settings.thinking_effort == "max"
-    with pytest.raises(ValueError, match="thinking_budget='none' is not offered"):
-        model.settings = replace(model.settings, thinking_budget="none")
-    assert model.settings.thinking_budget == "auto"
+    with pytest.raises(ValueError, match="thinking_output='redacted' is not offered"):
+        model.settings = replace(model.settings, thinking_output="redacted")
+    assert model.settings.thinking_output == "text"
 
 
 @dataclass(slots=True, kw_only=True)
@@ -899,23 +1224,23 @@ class _Stub:
 
     def pids(self) -> list[int]:
         """Return each stub spoken to, in the order it was first spoken to."""
-        return list(dict.fromkeys(pid for pid, _ in self._said()))
+        return list(dict.fromkeys(pid for pid, _ in self._user_turns()))
 
     def processes(self) -> list[tuple[list[str], list[list[dict[str, object]]]]]:
         """Return each stub's arguments and the content of each line it read."""
-        said = self._said()
+        turns = self._user_turns()
         return [
             (
                 (self.dir / f"argv.{pid}").read_text().split("\0")[:-1],
-                [content for speaker, content in said if speaker == pid],
+                [content for speaker, content in turns if speaker == pid],
             )
             for pid in self.pids()
         ]
 
-    def _said(self) -> list[tuple[int, list[dict[str, object]]]]:
+    def _user_turns(self) -> list[tuple[int, list[dict[str, object]]]]:
         path = self.dir / "said"
         lines = path.read_text().splitlines() if path.exists() else []
-        said: list[tuple[int, list[dict[str, object]]]] = []
+        turns: list[tuple[int, list[dict[str, object]]]] = []
         for line in lines:
             pid, _, raw = line.partition(" ")
             message = json_loads(raw, dict[str, object])
@@ -923,8 +1248,8 @@ class _Stub:
             body = from_plain(message["message"], dict[str, object])
             assert body["role"] == "user"
             content = from_plain(body["content"], list[dict[str, object]])
-            said.append((int(pid), content))
-        return said
+            turns.append((int(pid), content))
+        return turns
 
 
 @dataclass(slots=True, kw_only=True)
@@ -932,9 +1257,11 @@ class _Mount:
     """Where the stub's tool calls would wait; it answers them all at once."""
 
     url: str = "http://127.0.0.1:9/mount-token"
-    offered: list[tuple[Tool, ...]] = field(default_factory=list[tuple["Tool", ...]])
-    answered: list[tuple[ToolCall, AnyToolResult]] = field(
-        default_factory=list[tuple[ToolCall, "AnyToolResult"]],
+    offered: list[tuple[Tool, ...]] = field(
+        default_factory=list[tuple["Tool", ...]],
+    )
+    answered: list[tuple[ToolCall, ToolMessage]] = field(
+        default_factory=list[tuple[ToolCall, ToolMessage]],
     )
     unanswerable: bool = False
     """Whether every call is one the CLI never made, as for a tool it lacks."""
@@ -947,7 +1274,7 @@ class _Mount:
     async def called(self) -> ToolCall:
         raise AssertionError("The claude transport reads its calls from its output.")
 
-    async def answer(self, call: ToolCall, result: AnyToolResult) -> None:
+    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
         if self.unanswerable:
             raise TimeoutError
         self.answered.append((call, result))
@@ -980,6 +1307,7 @@ class _Resources(AsyncResource):
         pool: ProcessPool | None = None,
     ) -> None:
         self._shared = SharedResources()
+        self.gate = self._shared.gate
         self._client = http
         self._pool = pool
         self.server = _ToolServer()
@@ -1053,20 +1381,30 @@ class _Echo:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context
-        return UncategorizedToolResult(call_id="", content=str(arguments.get("text")))
+        return ToolOutput(
+            stdout=(str(arguments.get("text")),),
+            result=UncategorizedToolResult(),
+        )
 
 
 def _streamed(*events: Mapping[str, object]) -> list[dict[str, object]]:
     return [{"type": "stream_event", "event": dict(event)} for event in events]
 
 
-def _said(text: str) -> list[dict[str, object]]:
+def _reply_output(text: str) -> list[dict[str, object]]:
     """Return the output of a turn in which the model says ``text``."""
     return [
         *_streamed(
@@ -1124,17 +1462,6 @@ def _calls(
     )
 
 
-async def _answered(
-    challenge: str,
-    state: str,
-    *,
-    show: Callable[[str], object],
-) -> tuple[str, str]:
-    """Stand in for the browser: it brings back a code at once."""
-    del challenge, state, show
-    return "the-code", "http://localhost:1/callback"
-
-
 def _read(path: Path) -> str:
     return path.read_text()
 
@@ -1147,6 +1474,17 @@ def _png(width: int, height: int) -> bytes:
     out = io.BytesIO()
     Image.new("RGB", (width, height), "red").save(out, format="PNG")
     return out.getvalue()
+
+
+def test_a_person_who_is_not_the_session_s_user_is_named_as_an_agent_is() -> None:
+    bob = UserMessage(sender="bob", content="hi")
+
+    assert cli._prompt_line(bob) == "[from user bob]: hi"
+    # A fresh process hears the line as a running one does: one label, one way.
+    assert cli._transcript((bob, UserMessage(content="mine"))) == [
+        "User: [from user bob]: hi",
+        "User: mine",
+    ]
 
 
 def _png_attachment() -> Attachment:

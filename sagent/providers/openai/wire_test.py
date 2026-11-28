@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import base64
@@ -13,6 +14,19 @@ from PIL import Image
 
 import pytest
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    Attachment,
+    ContextClear,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    TokenUsage,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 from sagent.model.capability import ModelLimits
 from sagent.model.exceptions import (
     AuthError,
@@ -26,20 +40,12 @@ from sagent.model.exceptions import (
 from sagent.model.types import Request
 from sagent.providers.openai import wire
 from sagent.providers.types import UsageWindow
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AssistantMessage,
-    Attachment,
-    ContextClear,
-    SystemMessage,
-    TokenUsage,
-    TurnContext,
-    UserMessage,
-)
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from sagent.model.capability import ThinkingEffort
 
 
 @pytest.fixture
@@ -58,6 +64,38 @@ def _png(width: int, height: int) -> bytes:
 async def _lines(*lines: str) -> AsyncIterator[str]:
     for line in lines:
         yield line
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "astra-6.2",
+        "sol-6.2",
+        "astra-6.0",
+        "sol-6.1",
+        "terra-6.1",
+        "sol-6.0",
+        "luna-6.0",
+        "sol-5.6",
+        "gpt-5.6",
+        "terra-5.6",
+        "luna-5.6",
+    ],
+)
+def test_gpt_5_6_on_reasons_over_every_turn(model_id: str) -> None:
+    assert wire.gpt_6(model_id)
+    assert not wire.gpt_6(model_id.upper())
+
+
+@pytest.mark.parametrize(
+    ("effort", "named"),
+    [("min", "minimal"), ("low", "low"), ("max", "max")],
+)
+def test_an_effort_is_sent_as_openai_names_it(
+    effort: ThinkingEffort,
+    named: str,
+) -> None:
+    assert wire.effort(effort) == named
 
 
 @pytest.mark.asyncio
@@ -100,6 +138,86 @@ def test_flatten_replaces_each_clear_with_its_summary_and_history() -> None:
     ]
 
 
+def test_what_is_said_while_calls_wait_follows_their_results() -> None:
+    held, late, early, nudge = (
+        UserMessage(content="held"),
+        UserMessage(content="late"),
+        UserMessage(content="early"),
+        SystemMessage(content="nudge", subtype="nudge"),
+    )
+    records = [
+        early,
+        ToolCall(call_id="a", name="Read"),
+        Thinking(content="hm"),
+        ToolCall(call_id="b", name="Read"),
+        held,
+        ToolMessage(call_id="a", state="done"),
+        TokenUsage(),
+        ToolMessage(call_id="b", state="done"),
+        nudge,
+        AssistantMessage(content="again"),
+        ToolCall(call_id="c", name="Read"),
+        late,
+    ]
+    assert list(wire.results_first(records)) == [
+        early,
+        records[1],
+        records[2],
+        records[3],
+        records[5],
+        records[6],
+        records[7],
+        held,
+        nudge,
+        records[9],
+        records[10],
+        late,
+    ]
+
+
+def test_a_turn_waits_for_each_of_its_calls_and_no_answered_one() -> None:
+    held, later = UserMessage(content="held"), UserMessage(content="later")
+    records = [
+        ToolCall(call_id="a", name="Read"),
+        Thinking(content="hm"),
+        ToolCall(call_id="b", name="Read"),
+        held,
+        ToolMessage(call_id="b", state="done"),
+        later,
+        ToolMessage(call_id="a", state="done"),
+    ]
+    assert list(wire.results_first(records)) == [
+        *records[:3],
+        *records[4::2],
+        held,
+        later,
+    ]
+
+
+def test_what_waited_is_said_once_its_turn_s_results_end_or_a_result_follows() -> None:
+    held, said = UserMessage(content="held"), UserMessage(content="said")
+    ended = [
+        ToolCall(call_id="a", name="Read"),
+        held,
+        ToolMessage(call_id="a", state="done"),
+        AssistantMessage(content="next"),
+    ]
+    assert list(wire.results_first(ended)) == [ended[0], ended[2], held, ended[3]]
+    stray = ToolMessage(call_id="z", state="done")
+    answered = [ToolCall(call_id="a", name="Read"), held, ended[2], said, stray]
+    assert list(wire.results_first(answered)) == [ended[0], ended[2], held, said, stray]
+
+
+def test_a_new_turn_says_what_waited_on_calls_it_never_answered() -> None:
+    held = UserMessage(content="held")
+    records = [
+        ToolCall(call_id="a", name="Read"),
+        held,
+        AssistantMessage(content="next"),
+    ]
+    assert list(wire.results_first(records)) == [records[0], held, records[2]]
+
+
 def test_user_content_is_what_each_record_says_on_the_users_side() -> None:
     image = Attachment(mime_descriptor="image/png", data=b"x")
     assert wire.user_content(UserMessage(content="hi", attachments=(image,))) == (
@@ -107,21 +225,29 @@ def test_user_content_is_what_each_record_says_on_the_users_side() -> None:
         (image,),
     )
     assert wire.user_content(UserMessage()) == ("", ())
+    # A person other than the session's user is named, as another agent is.
     assert wire.user_content(
-        AgentToAgentMessage(content="done", sender="worker", attachments=(image,)),
+        UserMessage(content="hi", sender="bob", attachments=(image,)),
+    ) == ("[from user bob]: hi", (image,))
+    assert wire.user_content(
+        AgentMessage(content="done", sender="worker", attachments=(image,)),
     ) == ("[from worker]: done", (image,))
-    assert wire.user_content(AgentToAgentMessage(content="anon")) == ("anon", ())
+    assert wire.user_content(AgentMessage(content="anon")) == ("anon", ())
+    assert wire.user_content(AgentMessage(sender="worker")) == (
+        "[from worker]: ",
+        (),
+    )
     assert wire.user_content(SystemMessage(content="note")) == (
         "<system-reminder>\nnote\n</system-reminder>",
         (),
     )
-    assert wire.user_content(TurnContext(cwd="/w")) == (
+    assert wire.user_content(SessionContext(cwd=Path("/w"))) == (
         "<system-reminder>\nWorking directory: /w\n</system-reminder>",
         (),
     )
     for unsaid in (
         SystemMessage(content=""),
-        TurnContext(),
+        SessionContext(),
         AssistantMessage(content="mine"),
         TokenUsage(),
     ):
@@ -152,7 +278,7 @@ def test_cache_key_is_one_uuid_per_conversation() -> None:
     later = Request(
         system=("Be terse.",),
         records=(
-            TurnContext(cwd="/w"),
+            SessionContext(cwd=Path("/w")),
             UserMessage(content="fix it"),
             AssistantMessage(content="done"),
             UserMessage(content="again"),
@@ -171,6 +297,14 @@ def test_cache_key_is_one_uuid_per_conversation() -> None:
     assert (
         wire.cache_key(Request(system=("Be brief.",), records=opening.records)) != key
     )
+
+
+def test_a_cache_key_stays_what_servers_already_cached_under() -> None:
+    """A changed derivation would miss every cache warmed before it."""
+    opening = Request(system=("Be terse.",), records=(UserMessage(content="fix it"),))
+    assert wire.cache_key(opening) == "f5f0d197-6e7e-4635-8212-2bf150e8ee15"
+    unsaid = Request(system=("Be terse.", "Be kind."), records=())
+    assert wire.cache_key(unsaid) == "6d37463b-2987-499a-9561-9cd41b761bf5"
 
 
 def _error(message: str, *, code: str = "", kind: str = "") -> dict[str, object]:
@@ -263,6 +397,66 @@ def test_every_spelling_of_a_limit_names_its_kind(
     assert type(wire.to_exception(400, body=_error(message))) is expected
 
 
+@pytest.mark.parametrize("tokens", [33_551, 36_121, 32_886])
+@pytest.mark.parametrize("structured", [True, False])
+def test_llama_context_rejections_keep_the_overflow_recovery_path(
+    tokens: int,
+    structured: bool,
+) -> None:
+    message = (
+        f"request ({tokens} tokens) exceeds the available context size"
+        " (32768 tokens), try increasing it"
+    )
+    body = _error(message, code="400") if structured else message
+
+    error = wire.to_exception(400, body=body)
+
+    assert type(error) is ContextOverflowError
+    assert str(error) == message
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The available context size field is unknown",
+        "The available context size exceeds the schema's maximum",
+        (
+            "Invalid tool name: request (33551 tokens) exceeds the available"
+            " context size (32768 tokens)"
+        ),
+    ],
+)
+def test_schema_errors_mentioning_context_size_are_not_overflows(message: str) -> None:
+    assert type(wire.to_exception(400, body=_error(message))) is RuntimeError
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Context input rejected",
+        (
+            "input (33551 tokens) is larger than the max context size (32768 tokens)."
+            " skipping"
+        ),
+    ],
+)
+def test_llama_structured_overflow_kind_does_not_depend_on_its_message(
+    message: str,
+) -> None:
+    body = {
+        "error": {
+            "code": 400,
+            "type": "exceed_context_size_error",
+            "message": message,
+        },
+    }
+
+    error = wire.to_exception(400, body=body)
+
+    assert type(error) is ContextOverflowError
+    assert str(error) == message
+
+
 @pytest.mark.parametrize(
     ("status", "message", "code"),
     [
@@ -315,6 +509,14 @@ def test_an_unrecognized_error_names_the_status_code_and_message() -> None:
         ({}, {"resets_in_seconds": 259_200}, 259_200.0),
         ({}, {"resets_at": 10}, 0.0),
         ({}, {}, 0.0),
+        # Neither is a wait: the first is no number, the second no finite one.
+        ({}, {"resets_in_seconds": None}, 0.0),
+        ({}, {"resets_in_seconds": True}, 0.0),
+        ({}, {"resets_in_seconds": False, "resets_at": True}, 0.0),
+        ({"retry-after": "inf"}, {}, 0.0),
+        ({}, {"resets_in_seconds": "nan", "resets_at": 1_030}, 30.0),
+        ({"x-ratelimit-reset-tokens": "0.5"}, {}, 0.5),
+        ({"x-ratelimit-reset-tokens": "-3"}, {}, 0.0),
     ],
 )
 def test_a_rate_limit_carries_the_advised_wait(
@@ -328,6 +530,69 @@ def test_a_rate_limit_carries_the_advised_wait(
     error = wire.to_exception(429, body=body, headers=headers)
     assert isinstance(error, RateLimitedError)
     assert error.retry_after_sec == wait_sec
+
+
+@pytest.mark.parametrize(
+    ("minutes", "limit"),
+    [("1440", "daily"), ("2880", "2-day"), ("90", "90-minute"), ("120", "2-hour")],
+)
+def test_a_spent_window_of_any_span_is_named(minutes: str, limit: str) -> None:
+    headers = {
+        "x-codex-primary-window-minutes": minutes,
+        "x-codex-primary-used-percent": "100",
+    }
+    error = wire.to_exception(429, body="limit", headers=headers)
+    assert isinstance(error, RateLimitedError)
+    assert error.limit == limit
+
+
+def test_a_ramp_too_fast_is_a_short_hold_not_a_spent_window() -> None:
+    # ``slow_down`` comes inside the per-minute limits; read as a spent window it
+    # would move the agent off an account that is fine in seconds.
+    body = {
+        "error": {
+            "message": "Your request rate increased too quickly.",
+            "type": "rate_limit_error",
+            "code": "slow_down",
+        },
+    }
+    error = wire.to_exception(429, body=body, headers={"retry-after": "3"})
+    assert isinstance(error, RateLimitedError)
+    assert (error.retry_after_sec, error.limit) == (3.0, "")
+
+
+def test_a_model_overload_is_no_rate_limit() -> None:
+    body = {
+        "error": {
+            "message": "The model is overloaded.",
+            "type": "service_unavailable_error",
+            "code": "server_is_overloaded",
+        },
+    }
+    error = wire.to_exception(503, body=body, headers={"retry-after": "2"})
+    assert isinstance(error, OverloadedError)
+
+
+@pytest.mark.parametrize("resource", ["requests", "tokens"])
+def test_an_api_keys_spent_window_names_no_login_limit(resource: str) -> None:
+    """Only a ChatGPT login's windows have a span to name."""
+    headers = {f"x-ratelimit-remaining-{resource}": "0"}
+    error = wire.to_exception(429, body="slow", headers=headers)
+    assert isinstance(error, RateLimitedError)
+    assert (error.limit, error.retry_after_sec) == ("", 0.0)
+
+
+def test_a_spent_window_without_a_reset_counts_as_resetting_first() -> None:
+    headers = {
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-primary-used-percent": "100",
+        "x-codex-secondary-window-minutes": "10080",
+        "x-codex-secondary-used-percent": "100",
+        "x-codex-secondary-reset-at": "0.5",
+    }
+    error = wire.to_exception(429, body="limit", headers=headers)
+    assert isinstance(error, RateLimitedError)
+    assert error.limit == "weekly"
 
 
 @pytest.mark.parametrize(
@@ -416,6 +681,31 @@ def test_rate_limits_are_an_api_keys_request_and_token_windows(now: float) -> No
     assert wire.rate_limits({}) == ()
 
 
+@pytest.mark.parametrize(
+    ("limit", "remaining", "expected"),
+    [
+        (None, "5", UsageWindow(label="tokens")),
+        (None, "0", UsageWindow(label="tokens", blocked=True)),
+        ("0", "0", UsageWindow(label="tokens", blocked=True)),
+        ("1", "0", UsageWindow(label="tokens", utilization=1.0, blocked=True)),
+        ("2", "1", UsageWindow(label="tokens", utilization=0.5)),
+        ("100", "-50", UsageWindow(label="tokens", utilization=1.0, blocked=True)),
+        ("100", "150", UsageWindow(label="tokens", utilization=0.0)),
+    ],
+    ids=["no-limit", "no-limit-spent", "zero", "one", "one-left", "over", "under"],
+)
+def test_an_api_keys_window_is_read_from_what_it_reports(
+    limit: str | None,
+    remaining: str,
+    expected: UsageWindow,
+) -> None:
+    """A window without a reset has none; utilization is clamped to [0, 1]."""
+    headers = {"x-ratelimit-remaining-tokens": remaining}
+    if limit is not None:
+        headers["x-ratelimit-limit-tokens"] = limit
+    assert wire.rate_limits(headers) == (expected,)
+
+
 def test_rate_limits_are_a_chatgpt_logins_windows_by_span(now: float) -> None:
     headers = {
         "x-codex-primary-window-minutes": "10080",
@@ -434,6 +724,15 @@ def test_rate_limits_are_a_chatgpt_logins_windows_by_span(now: float) -> None:
         "x-codex-secondary-window-minutes": "0",
     }
     assert wire.rate_limits(odd) == (UsageWindow(label="90m"),)
+    # A window with no span is skipped, not the end of the windows.
+    later = {
+        "x-codex-primary-window-minutes": "0",
+        "x-codex-secondary-window-minutes": "1",
+        "x-codex-secondary-used-percent": "150",
+    }
+    assert wire.rate_limits(later) == (
+        UsageWindow(label="1m", utilization=1.0, blocked=True),
+    )
 
 
 if __name__ == "__main__":

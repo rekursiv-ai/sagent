@@ -10,12 +10,12 @@ from treekle import json_dumps, json_loads
 import httpx2
 import pytest
 
+from sagent.journal.types import AssistantMessage, UserMessage
 from sagent.model.types import Request, Response
 from sagent.providers.openai import responses
 from sagent.providers.openai.api import OpenAI
 from sagent.providers.openai.sub import OpenAISub
 from sagent.providers.resources import SharedResources
-from sagent.session.types import AssistantMessage, UserMessage
 from sagent.tools.read import Read
 
 
@@ -33,12 +33,40 @@ _REQUEST = Request(
 @pytest.fixture(autouse=True)
 def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
 
 def _sse(*events: dict[str, object]) -> bytes:
     return "".join(
         f"event: {e['type']}\ndata: {json_dumps(e)}\n\n" for e in events
     ).encode()
+
+
+@pytest.mark.parametrize(
+    ("provider", "model_id", "ttl"),
+    [
+        (OpenAI, "sol-6.1", 1800.0),
+        (OpenAI, "gpt-4.1", 1800.0),
+        (OpenAI, "gpt-omni-4.0", 300.0),
+        (OpenAI, "gpt-omni-mini-4.0", 300.0),
+        (OpenAISub, "sol-6.1", 3600.0),
+    ],
+)
+def test_the_cache_lives_as_long_as_the_provider_keeps_it(
+    provider: type[OpenAI | OpenAISub],
+    model_id: str,
+    ttl: float,
+) -> None:
+    row = provider.models()[model_id]
+    assert row.cache_ttl_sec == {ttl}
+    assert row.default.cache_ttl_sec == ttl
+
+
+# Measured on the API alone (Chat Completions and Responses): two adjacent user turns
+# count 4 tokens more than the same text in one. The ChatGPT endpoint is not measured.
+def test_only_the_api_is_known_to_keep_adjacent_user_turns_apart() -> None:
+    assert OpenAI.models()["sol-6.1"].keeps_user_turns_apart
+    assert not OpenAISub.models()["sol-6.1"].keeps_user_turns_apart
 
 
 def test_the_provider_serves_openais_models_by_any_name() -> None:
@@ -49,6 +77,16 @@ def test_the_provider_serves_openais_models_by_any_name() -> None:
     # The API offers every window and tier the model has.
     assert openai["sol-6.0+smallcontext"].settings.context_size.tokens == 272_000
     assert "flex" in openai["sol-6.0"].capability.service_tier
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_is_the_base_url_given_else_openai_base_url_else_openais(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert await OpenAI().endpoint() == "https://api.openai.com/v1"
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://gateway/v1")
+    assert await OpenAI().endpoint() == "http://gateway/v1"
+    assert await OpenAI(base_url="http://box/v1").endpoint() == "http://box/v1"
 
 
 def test_a_model_that_cannot_reason_is_sent_the_sampling_temperature() -> None:
@@ -168,7 +206,8 @@ class _Served(SharedResources):
         ("sol-6.0", "medium"),
         ("luna-6.0", "medium"),
         ("sol-5.6", "low"),
-        ("gpt-5.6", "medium"),
+        # ``gpt-5.6`` is OpenAI's alias for GPT-5.6 Sol.
+        ("gpt-5.6", "low"),
         ("luna-5.6", "medium"),
         ("terra-5.6", "medium"),
         ("gpt-5.5", "medium"),
@@ -206,6 +245,69 @@ def test_a_1m_window_takes_input_only_up_to_the_room_its_reply_needs() -> None:
             921_000,
             1_050_000,
         ), model
+
+
+def _granted(token: str) -> httpx2.Response:
+    answer = json_dumps({"access_token": token, "expires_in": 300}).encode()
+    return httpx2.Response(200, content=answer)
+
+
+@pytest.fixture
+def workload_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.setenv("OPENAI_IDENTITY_TOKEN_COMMAND", "/bin/echo aws-jwt")
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "idp_x")
+    monkeypatch.setenv("OPENAI_SERVICE_ACCOUNT_ID", "user-x")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_with_no_key_the_identity_command_supplies_a_bearer_token() -> None:
+    server = _Server(replies=[_granted("short-lived")])
+    async with _Served(server) as shared:
+        headers = await OpenAI(resources=shared).credentials()
+
+    assert headers == {"authorization": "Bearer short-lived"}
+    (sent,) = server.requests
+    assert str(sent.url) == "https://auth.openai.com/oauth/token"
+    assert json_loads(sent.content, dict[str, object]) == {
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "subject_token": "aws-jwt",
+        "identity_provider_id": "idp_x",
+        "service_account_id": "user-x",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_a_stored_key_wins_over_the_identity_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    server = _Server(replies=[])
+    async with _Served(server) as shared:
+        headers = await OpenAI(resources=shared).credentials()
+
+    assert headers == {"authorization": "Bearer sk-openai"}
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_a_401_renews_a_workload_identity_token() -> None:
+    server = _Server(replies=[_granted("old"), _granted("new")])
+    async with _Served(server) as shared:
+        openai = OpenAI(resources=shared)
+        await openai.credentials()
+
+        assert await openai.reauthenticate()
+        assert await openai.credentials() == {"authorization": "Bearer new"}
+
+
+@pytest.mark.asyncio
+async def test_a_401_cannot_renew_a_stored_key() -> None:
+    assert not await OpenAI().reauthenticate()
 
 
 if __name__ == "__main__":

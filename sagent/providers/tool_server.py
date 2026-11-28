@@ -27,7 +27,7 @@ import uuid
 
 from treekle import PlainTree, immutable
 
-from sagent.session.types import ToolCall
+from sagent.journal.types import ToolCall
 from sagent.types import AsyncResource
 
 
@@ -44,8 +44,8 @@ if TYPE_CHECKING:
     import mcp.types as mcp_types
     import uvicorn
 
+    from sagent.journal.types import ToolMessage
     from sagent.providers.types import ToolMount
-    from sagent.session.types import AnyToolResult
     from sagent.tools.types import Tool
 else:
     from wrapt import lazy_import
@@ -111,7 +111,7 @@ class McpMount:
             held = self._unreported.pop(0)
         return ToolCall(call_id=held.call_id, name=held.name, arguments=held.arguments)
 
-    async def answer(self, call: ToolCall, result: AnyToolResult) -> None:
+    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
         """Complete the waiting call that ``call`` describes with ``result``.
 
         A CLI's call carries no id, so it is matched by name and arguments.
@@ -273,7 +273,7 @@ class McpToolServer(AsyncResource):
             interface="asgi3",
             # Upgrades are answered as plain HTTP: the handler takes no
             # WebSocket scope.
-            ws="none",
+            ws="none",  # pragma: no mutate -- uvicorn reads ``"none"`` as ``None``.
             # Quiet, and unconfigured: the caller's logging is the caller's.
             log_level=logging.CRITICAL,
             log_config=None,
@@ -305,7 +305,7 @@ class McpToolServer(AsyncResource):
             ready.set()
             await self._stop.wait()
 
-    def _mount_of(self, ctx: ServerRequestContext[object]) -> McpMount | None:
+    def _request_mount(self, ctx: ServerRequestContext[object]) -> McpMount | None:
         request = ctx.request
         # Streamable HTTP hands every handler the HTTP request it came in.
         assert isinstance(request, Request)
@@ -317,7 +317,7 @@ class McpToolServer(AsyncResource):
         params: mcp_types.PaginatedRequestParams | None,
     ) -> mcp_types.ListToolsResult:
         del params
-        mount = self._mount_of(ctx)
+        mount = self._request_mount(ctx)
         return (
             mount.listed() if mount is not None else mcp_types.ListToolsResult(tools=[])
         )
@@ -327,7 +327,7 @@ class McpToolServer(AsyncResource):
         ctx: ServerRequestContext[object],
         params: mcp_types.CallToolRequestParams,
     ) -> mcp_types.CallToolResult:
-        mount = self._mount_of(ctx)
+        mount = self._request_mount(ctx)
         if mount is None:
             text = "No tools are offered at this URL."
             return mcp_types.CallToolResult(
@@ -347,7 +347,7 @@ class _Held:
     reply: asyncio.Future[mcp_types.CallToolResult]
 
 
-def _reply(result: AnyToolResult) -> mcp_types.CallToolResult:
+def _reply(result: ToolMessage) -> mcp_types.CallToolResult:
     """Return ``result`` as an MCP ``tools/call`` reply, with its images."""
     blocks: list[mcp_types.ContentBlock] = [
         mcp_types.TextContent(text=result.text()),
@@ -360,7 +360,7 @@ def _reply(result: AnyToolResult) -> mcp_types.CallToolResult:
         for attachment in result.attachments
         if attachment.mime_descriptor.startswith("image/")
     )
-    return mcp_types.CallToolResult(content=blocks, is_error=result.is_error is True)
+    return mcp_types.CallToolResult(content=blocks, is_error=result.is_error)
 
 
 class _Listener(Protocol):

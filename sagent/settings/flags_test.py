@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import re
 import shlex
@@ -11,6 +11,10 @@ import pytest
 
 from sagent.settings.exceptions import HelpRequestedError, SettingError
 from sagent.settings.flags import ActionParser, flags
+
+
+if TYPE_CHECKING:
+    import argparse
 
 
 _STATIC = frozenset({"--resume", "--tools", "--name", "--headless", "-h", "--help"})
@@ -105,6 +109,34 @@ def test_an_actions_help_is_returned_not_printed_or_exited(
     assert capsys.readouterr() == ("", "")
 
 
+def test_an_actions_help_and_usage_hold_no_color_codes_on_a_color_terminal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The TUI prints them as text, where an escape code shows as ``^[[32m``."""
+    monkeypatch.setenv("PYTHON_COLORS", "1")
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    setting = _parser().setting(_ran, name=("add",), help_short="add")
+    assert "\x1b" not in setting.usage
+    assert "\x1b" not in setting.help_long
+    assert setting.usage.startswith("[-h] [-e ENV]")
+
+
+def test_an_actions_help_is_the_same_whatever_terminal_built_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A setting's help is sent and kept as is; the reader's screen wraps it."""
+    helps: list[str] = []
+    for columns in ("40", "400"):
+        monkeypatch.setenv("COLUMNS", columns)
+        parser = _parser()
+        parser.add_argument("--long", help=" ".join(["word"] * 20))
+        helps.append(parser.setting(_ran, name=("add",), help_short="add").help_long)
+    assert helps[0] == helps[1]
+    assert max(map(len, helps[0].splitlines())) <= 80
+    usage = parser.setting(_ran, name=("add",), help_short="add").usage
+    assert usage == "[-h] [-e ENV] [--long LONG] name target [args ...]"
+
+
 def test_printing_an_actions_help_raises_rather_than_prints(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -118,6 +150,8 @@ def test_printing_an_actions_help_raises_rather_than_prints(
     [
         ("", "the following arguments are required: name, target"),
         ("srv x --nope", "unrecognized arguments: --nope"),
+        # No abbreviation: ``--en`` is no ``--env``.
+        ("srv x --en A=1", "unrecognized arguments: --en;"),
         ("srv 'unclosed", "No closing quotation"),
     ],
 )
@@ -135,10 +169,68 @@ def test_an_exit_argparse_asks_for_raises_instead() -> None:
         _parser().exit()
 
 
+async def _added(parsed: argparse.Namespace) -> str:
+    added = cast(_Added, parsed)
+    return f"added {added.name} -> {added.target}"
+
+
+@pytest.mark.asyncio
+async def test_an_actions_setting_runs_on_what_it_parsed_or_returns_its_help() -> None:
+    parser = _parser()
+
+    setting = parser.setting(_added, name=("add",), help_short="add an MCP server")
+
+    assert (setting.name, setting.help_short, setting.cli) == (
+        ("add",),
+        "add an MCP server",
+        True,
+    )
+    assert setting.help_long == parser.format_help()
+    assert setting.usage == "[-h] [-e ENV] name target [args ...]"
+    assert setting.flags == {"-h", "--help", "-e", "--env"}
+    assert await setting.apply("srv npx") == "added srv -> npx"
+    assert await setting.apply("--help") == parser.format_help()
+
+
 def test_a_help_word_after_the_separator_is_an_argument() -> None:
     read = _parser().read("srv -- npx --help")
     assert read is not None
     assert cast(_Added, read).args == ["--help"]
+
+
+@pytest.mark.asyncio
+async def test_an_action_setting_exports_its_parser_and_runs_only_without_help() -> (
+    None
+):
+    parser = _parser()
+    seen: list[_Added] = []
+
+    async def run(parsed: object) -> str:
+        seen.append(cast(_Added, parsed))
+        return f"added {seen[-1].name}"
+
+    setting = parser.setting(run, name=("add",), help_short="add a server")
+    assert setting.name == ("add",)
+    assert setting.help_short == "add a server"
+    assert setting.help_long == parser.format_help()
+    assert setting.usage == "[-h] [-e ENV] name target [args ...]"
+    assert setting.cli is True
+    assert setting.flags == frozenset({"-h", "--help", "-e", "--env"})
+    assert await setting.apply("--help") == parser.format_help()
+    assert seen == []
+    assert await setting.apply("srv -e A=1 -- npx pkg") == "added srv"
+    (parsed,) = seen
+    assert (parsed.name, parsed.target, parsed.args, parsed.env) == (
+        "srv",
+        "npx",
+        ["pkg"],
+        ["A=1"],
+    )
+
+
+async def _ran(parsed: argparse.Namespace) -> str:
+    del parsed
+    return ""
 
 
 if __name__ == "__main__":

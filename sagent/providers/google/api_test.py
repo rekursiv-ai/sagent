@@ -4,14 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import date
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, override
+
+import asyncio
 
 from treekle import ReadError, json_dumps, json_loads
 
 import httpx2
 import pytest
 
+from sagent.journal.types import (
+    AssistantMessage,
+    Attachment,
+    Succeeded,
+    UserMessage,
+)
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
     AuthError,
@@ -26,13 +33,21 @@ from sagent.providers.google import api, wire
 from sagent.providers.google.api import Google
 from sagent.providers.google.cli import GoogleCLI
 from sagent.providers.resources import SharedResources
-from sagent.session.types import AssistantMessage, Attachment, UserMessage
+from sagent.providers.table import ModelTable
+from sagent.providers.testing import paused_backoff
+from sagent.runtime.runtime import Runtime
+from sagent.runtime.types import (
+    ModelResponseCompleted,
+    ModelResponseTextStreamed,
+    SessionQuit,
+)
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 
     from sagent.model.capability import ModelCapability
+    from sagent.runtime.types import RuntimeEvent
 
 
 _REQUEST = Request(system=("Be terse.",), records=(UserMessage(content="hi"),))
@@ -43,18 +58,13 @@ _BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GOOGLE_API_KEY", "AIza-test")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GEMINI_BASE_URL", raising=False)
 
 
 @pytest.fixture
 def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record each backoff instead of waiting it out."""
-    waits: list[float] = []
-
-    async def sleep(delay_sec: float) -> None:
-        waits.append(delay_sec)
-
-    monkeypatch.setattr(api, "asyncio", SimpleNamespace(sleep=sleep))
-    return waits
+    return paused_backoff(monkeypatch)
 
 
 @pytest.mark.asyncio
@@ -71,6 +81,39 @@ async def test_the_key_is_googles_variable_else_geminis(
     monkeypatch.setenv("GOOGLE_API_KEY", google)
     monkeypatch.setenv("GEMINI_API_KEY", gemini)
     assert await Google().credentials() == {"x-goog-api-key": key}
+
+
+def test_each_key_and_endpoint_of_each_model_is_paced_apart(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini limits each key's project; its key names the account, as a digest."""
+    key = Google().gate_key("gemini-pro")
+    who, _, model = key.removeprefix("google@").partition("/")
+    assert (len(who), model) == (16, "gemini-pro")
+    assert "AIza" not in key
+    assert Google().gate_key("gemini-flash") != key
+    assert Google(api_key="AIza-other").gate_key("gemini-pro") != key
+    assert Google(base_url="https://proxy.example").gate_key("gemini-pro") != key
+    assert Google(api_key="AIza-test").gate_key("gemini-pro") == key
+    monkeypatch.delenv("GOOGLE_API_KEY")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-test")
+    assert Google().gate_key("gemini-pro") == key
+
+
+def test_the_endpoint_is_the_base_url_given_else_google_gemini_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Google().endpoint("countTokens", model="m") == f"{_BASE}/m:countTokens"
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "http://gateway/v1beta")
+    assert (
+        Google().endpoint("countTokens", model="m")
+        == "http://gateway/v1beta/models/m:countTokens"
+    )
+    # Only the trailing slash is dropped, never a path's last letter.
+    assert (
+        Google(base_url="https://gateway.test/X/").endpoint("countTokens", model="m")
+        == "https://gateway.test/X/models/m:countTokens"
+    )
 
 
 @pytest.mark.asyncio
@@ -109,6 +152,56 @@ async def test_stream_posts_the_request_and_yields_text_then_the_response() -> N
         "end_turn",
         TokenCount(request=7, response=2),
     )
+
+
+@pytest.mark.asyncio
+async def test_a_looping_stream_closes_before_the_runtime_sends_queued_input() -> None:
+    tail = _LoopingBody()
+    server = _Server(replies=[httpx2.Response(200, stream=tail), _ok("Next.")])
+    async with _Served(server) as shared, asyncio.TaskGroup() as tasks:
+        runtime = Runtime(model=Google(resources=shared)["gemini-neon-4.0"])
+        seen: list[RuntimeEvent] = []
+        runtime.observers.append(seen.append)
+        queued = UserMessage(content="Follow up")
+        held = asyncio.Event()
+        runtime.observers.append(
+            lambda _: held.set() if runtime.pending_mid_stream() == (queued,) else None,
+        )
+        runtime.push(UserMessage(content="First"))
+        tasks.create_task(runtime.run_forever())
+        try:
+            async with asyncio.timeout(2):
+                await tail.waiting.wait()
+                answered = runtime.submit(queued)
+                await held.wait()
+                tail.go.set()
+                outcome = await answered
+        finally:
+            runtime.push(SessionQuit())
+    assert isinstance(outcome, Succeeded)
+    assert tail.closed
+    assert not tail.read_past_cutoff
+    first, second = [e.outcome for e in seen if isinstance(e, ModelResponseCompleted)]
+    assert isinstance(first, Succeeded)
+    assert isinstance(second, Succeeded)
+    assert first.value.stop_reason == "max_tokens"
+    assert first.value.records == (AssistantMessage(content="Valid prefix."),)
+    assert [e.text for e in seen if isinstance(e, ModelResponseTextStreamed)] == [
+        "Valid prefix.",
+        "Next.",
+    ]
+    assert [
+        r for r in runtime.request().records if isinstance(r, AssistantMessage)
+    ] == [
+        AssistantMessage(content="Valid prefix."),
+        AssistantMessage(content="Next."),
+    ]
+    _, follow_up = server.requests
+    assert _body(follow_up)["contents"] == [
+        {"role": "user", "parts": [{"text": "First"}]},
+        {"role": "model", "parts": [{"text": "Valid prefix."}]},
+        {"role": "user", "parts": [{"text": "Follow up"}]},
+    ]
 
 
 @pytest.mark.asyncio
@@ -151,6 +244,29 @@ async def test_a_long_advised_wait_is_left_to_the_caller(slept: list[float]) -> 
         with pytest.raises(RateLimitedError) as raised:
             await _stream(Google(resources=shared)["gemini-flash"].stream(_REQUEST))
     assert raised.value.retry_after_sec == 31.0
+    assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_a_quota_recheck_reaches_google_after_an_external_reset(
+    slept: list[float],
+) -> None:
+    server = _Server(
+        replies=[
+            _failed(429, "RESOURCE_EXHAUSTED", headers={"retry-after": "432000"}),
+            _ok("restored"),
+            _ok("next"),
+        ],
+    )
+    async with _Served(server) as shared:
+        model = Google(resources=shared)["gemini-flash"]
+        with pytest.raises(RateLimitedError):
+            await _stream(model.stream(_REQUEST))
+        with pytest.raises(RateLimitedError, match="cooling down"):
+            await _stream(model.stream(_REQUEST))
+        await _stream(model.stream(replace(_REQUEST, recheck_quota=True)))
+        await _stream(model.stream(_REQUEST))
+    assert len(server.requests) == 3
     assert slept == []
 
 
@@ -317,6 +433,8 @@ async def test_the_envelope_is_asked_for_the_model_streamed_to() -> None:
         provider = _Enveloping(resources=shared)
         await _stream(provider["gemini-flash"].stream(_REQUEST))
     assert provider.wrapped_models == ["gemini-3.8-flash"]
+    # A subscription's envelope names the session the request belongs to.
+    assert provider.wrapped_requests == [_REQUEST]
     assert _body(server.requests[0])["wrapped"] is True
 
 
@@ -373,12 +491,15 @@ def test_the_provider_lists_its_models_and_resolves_roles() -> None:
 
 
 def test_the_api_serves_google_s_current_models_under_their_ids() -> None:
-    """As ai.google.dev's pricing and deprecations pages list them on 2026-10-27.
+    """As ai.google.dev's pricing and deprecations pages list them on 2026-11-18.
 
     ``gemini-3.7-flash`` and ``gemini-3.5-flash`` only route to 3.8 and 3.6 now.
     """
     served = {name: Google.models()[name].wire_model_id for name in Google.models()}
     assert served == {
+        "gemini-neon-4.0": "gemini-4-neon",
+        "gemini-hydrogen-4.0": "gemini-4-hydrogen",
+        "gemini-carbon-4.0": "gemini-4-carbon",
         "gemini-argon-4.0": "gemini-4-argon",
         "gemini-pro-3.1": "gemini-3.1-pro-preview",
         "gemini-pro-2.5": "gemini-2.5-pro",
@@ -467,6 +588,29 @@ async def _broken(head: bytes) -> AsyncIterator[bytes]:
     raise httpx2.ReadError("Connection reset by peer")
 
 
+class _LoopingBody(httpx2.AsyncByteStream):
+    """A Neon reply with a control run split across SSE frames."""
+
+    def __init__(self) -> None:
+        self.waiting = asyncio.Event()
+        self.go = asyncio.Event()
+        self.closed = False
+        self.read_past_cutoff = False
+
+    @override
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield _sse(_event("Valid prefix." + "\r" * 80)).replace(b"\n", b"\r\n")
+        self.waiting.set()
+        await self.go.wait()
+        yield _sse(_event("\r" * 64_527)).replace(b"\n", b"\r\n")
+        self.read_past_cutoff = True
+        yield _sse(_event("", finish="MAX_TOKENS"))
+
+    @override
+    async def aclose(self) -> None:
+        self.closed = True
+
+
 async def _stream(
     events: AsyncIterator[TextChunk | Response],
 ) -> list[TextChunk | Response]:
@@ -550,11 +694,12 @@ class _Renewing(Google):
 
 
 class _Enveloping(Google):
-    """A provider that wraps each body, remembering the model it was for."""
+    """A provider that wraps each body, remembering the model and request it was for."""
 
     def __init__(self, *, resources: SharedResources) -> None:
         super().__init__(resources=resources)
         self.wrapped_models: list[str] = []
+        self.wrapped_requests: list[Request] = []
 
     @override
     async def envelope(
@@ -564,8 +709,8 @@ class _Enveloping(Google):
         model: str,
         request: Request,
     ) -> Mapping[str, object]:
-        del request
         self.wrapped_models.append(model)
+        self.wrapped_requests.append(request)
         return {**body, "wrapped": True}
 
 
@@ -579,7 +724,7 @@ class _Dropping(Google):
         *,
         model: str,
         request: Request,
-    ) -> AsyncIterator[dict[str, object]]:
+    ) -> AsyncGenerator[dict[str, object]]:
         del body, model, request
         yield _event("so far")
         raise DisconnectedError("flaky", retry_after_sec=7.0)
@@ -634,6 +779,36 @@ def test_an_attachment_is_billed_by_the_vendor_s_formula() -> None:
         attached,
         limits=model.capability.limits,
     )
+
+
+@pytest.mark.asyncio
+async def test_explicit_catalog_credentials_and_endpoint_reach_the_transport() -> None:
+    row = replace(
+        Google.models()["default"],
+        model_id="custom-1.0",
+        wire_model_id="deployed",
+    )
+    table = ModelTable(rows=(row,), roles={"default": row.model_id})
+    server = _Server(replies=[_ok("Hi")])
+    async with _Served(server) as shared:
+        provider = Google(
+            resources=shared,
+            api_key="given",
+            base_url="https://gateway.test/v1/",
+            models=table,
+        )
+        assert list(provider) == ["custom-1.0"]
+        assert provider["default"].capability is row
+        assert provider["deployed"].provider is provider
+        await _stream(provider["default"].stream(_REQUEST))
+    (sent,) = server.requests
+    assert (
+        str(sent.url)
+        == "https://gateway.test/v1/models/deployed:streamGenerateContent?alt=sse"
+    )
+    assert sent.headers["x-goog-api-key"] == "given"
+    assert "custom-1.0" not in Google.models()
+    assert list(Google()) == list(Google.models())
 
 
 if __name__ == "__main__":

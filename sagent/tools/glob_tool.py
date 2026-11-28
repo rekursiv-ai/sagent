@@ -5,19 +5,20 @@ and returns absolute paths of files only.
 
 Typical usage example:
 
-  result = await Glob().call(context, {"pattern": "**/*.py", "sort": "mtime_desc"})
+  result = await settled(Glob().call(context, {"pattern": "**/*.py", "sort": "mtime_desc"}))
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib.resources import files
 from typing import TYPE_CHECKING, Annotated
 
 import asyncio
 
-from sagent.lib.files.glob import GlobError, glob
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import GlobResult
+from sagent.lib.files.glob import GlobError, glob, in_path_order, streamed_paths
 from sagent.tools.command_analyzer import (
     Invocation,
     bounding_sink,
@@ -27,11 +28,22 @@ from sagent.tools.command_analyzer import (
 )
 from sagent.tools.display import ToolDisplay
 from sagent.tools.list import Sort, ls_row, sort_paths
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    Stream,
+    ThreadWriter,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+    write_fitting,
+)
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     from treekle import PlainTree
 
@@ -55,8 +67,9 @@ class Glob:
         path: Annotated[str, "Directory to search in. Defaults to the cwd."] = "."
         sort: Annotated[
             Sort,
-            "Result ordering. Default 'name'; 'mtime_desc' is newest first.",
-        ] = "name"
+            "Result ordering. Default 'none': as found, each path as soon as found."
+            " 'name' is by path; 'mtime_desc' is newest first.",
+        ] = "none"
         long: Annotated[
             bool,
             "Prefix each match with size and mtime, like ``ls -l``.",
@@ -76,7 +89,7 @@ class Glob:
     description = (files(__package__) / "assets" / "glob.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
 
@@ -149,11 +162,11 @@ class Glob:
             arguments["max_results"] = count
         return arguments
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[GlobResult, str, str]:
         """Find files under ``path`` matching ``pattern``.
 
         An absolute ``pattern`` ignores ``path``.
@@ -163,33 +176,99 @@ class Glob:
           arguments: What the model passed, as ``Glob.Arguments``.
 
         Returns:
-          result: One absolute path per line, with a note to resume when cut.
+          streaming_result: One absolute path per line, each its own item, with a
+            note to resume when cut.
 
         """
-        return await asyncio.to_thread(_glob, context, parse(arguments, Glob.Arguments))
+        stdout = Stream[str]()
+        return whole_output(self._run(context, arguments, stdout), stdout=stdout)
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+        stdout: Stream[str],
+    ) -> ToolOutput[GlobResult, str, str]:
+        a = parse(arguments, Glob.Arguments)
+        result = GlobResult(pattern=a.pattern, path=a.path)
+        root = context.path(a.path or ".")
+        try:
+            if a.sort != "none":
+                page = await asyncio.to_thread(_sorted_page, context, a, root)
+                return ToolOutput(stdout=tuple(page), result=result)
+            found, whole = await asyncio.to_thread(
+                _stream,
+                context,
+                a,
+                root,
+                ThreadWriter(stdout, asyncio.get_running_loop()),
+            )
+        except GlobError as e:
+            return ToolOutput(stderr=(str(e),), result=replace(result, exit_code=1))
+        if not found:
+            return ToolOutput(stdout=("(no matches)",), result=result)
+        # Every path written, as found, is the answer when nothing is left to page.
+        if (
+            whole
+            and not a.offset
+            and (not a.max_results or len(found) <= a.max_results)
+        ):
+            return ToolOutput(result=result)
+        # A page is of one order every walk shares, so ``offset`` resumes it.
+        page = await asyncio.to_thread(_page, context, a, in_path_order(found))
+        return ToolOutput(result=result, shown="".join(page))
 
 
-def _glob(context: ToolContext, a: Glob.Arguments) -> UncategorizedToolResult:
-    """Find the files ``a`` asks for."""
-    try:
-        matches = glob(context.path(a.path or "."), a.pattern)
-    except GlobError as e:
-        return UncategorizedToolResult(call_id="", content=str(e), is_error=True)
-    if not matches:
-        return UncategorizedToolResult(call_id="", content="(no matches)")
-    sort_paths(matches, a.sort)
-    end = a.offset + a.max_results if a.max_results else None
-    # ``absolute``, not ``resolve``: a link is listed under its own path.
-    rows = (
-        (ls_row(p, name=str(p.absolute())) if a.long else str(p.absolute())) + "\n"
-        for p in matches[a.offset : end]
+def _sorted_page(context: ToolContext, a: Glob.Arguments, root: Path) -> list[str]:
+    """Return the page of matches ``a`` asks for, sorted as it says."""
+    found = glob(root, a.pattern)
+    # ``glob`` sorts by path, which is ``name`` here.
+    if a.sort == "name_desc":
+        found.reverse()
+    elif a.sort != "name":
+        sort_paths(found, a.sort)
+    return _page(context, a, found)
+
+
+def _stream(
+    context: ToolContext,
+    a: Glob.Arguments,
+    root: Path,
+    writer: ThreadWriter[str],
+) -> tuple[list[Path], bool]:
+    """Write each match as found while it fits; return them all, and whether all fit."""
+    return write_fitting(
+        context,
+        streamed_paths(root, a.pattern),
+        partial(_row, a=a),
+        writer,
     )
-    note = f"\n... ({len(matches):,} more; pass offset={len(matches)} to continue)"
-    body, kept = context.fit(rows, reserve=len(note))
-    body = body.rstrip("\n") or "(no matches in this window)"
-    if a.offset + kept < len(matches):
-        body += (
-            f"\n... ({len(matches) - a.offset - kept:,} more;"
-            f" pass offset={a.offset + kept} to continue)"
-        )
-    return UncategorizedToolResult(call_id="", content=body)
+
+
+def _page(context: ToolContext, a: Glob.Arguments, matches: list[Path]) -> list[str]:
+    """Return the window of ``matches`` ``a`` asks for that fits, a unit a path, and the note."""
+    end = a.offset + a.max_results if a.max_results else None
+    window = matches[a.offset : end]
+    if not window:
+        # Past the last match, saying none matched would be false.
+        return ["(no matches in this window)" if matches else "(no matches)"]
+    total = len(matches)
+    # Each row after the first brings the newline before it, so the text ends on
+    # none; room is left for the longest note the cut could need.
+    units = (_row(p, a) if i == 0 else f"\n{_row(p, a)}" for i, p in enumerate(window))
+    page = list(context.fitting(units, reserve=len(_more(total, offset=total))))
+    if a.offset + len(page) < total:
+        page.append(_more(total - a.offset - len(page), offset=a.offset + len(page)))
+    return page
+
+
+def _row(path: Path, a: Glob.Arguments) -> str:
+    """Return ``path`` as a row: absolute, with its size and time under ``long``."""
+    # ``absolute``, not ``resolve``: a link is listed under its own path.
+    name = str(path.absolute())
+    return ls_row(path, name=name) if a.long else name
+
+
+def _more(entries: int, *, offset: int) -> str:
+    """Return the note saying ``entries`` were cut, and where to resume."""
+    return f"\n... ({entries:,} more; pass offset={offset} to continue)"

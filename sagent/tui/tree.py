@@ -25,7 +25,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 import asyncio
-import time
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.formatted_text import FormattedText
@@ -35,6 +34,7 @@ from prompt_toolkit.layout.controls import FormattedTextControl
 
 from sagent.tui.prompt import repaint_on_change
 from sagent.tui.status import elapsed
+from sagent.tui.theme import load_theme
 
 
 if TYPE_CHECKING:
@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from prompt_toolkit.key_binding import KeyPressEvent
 
     from sagent.agent.types import Agent
+    from sagent.tui.theme import Theme
 
 
 __all__ = [
@@ -89,24 +90,24 @@ class Row:
     """The job's call; ``""`` on an agent's row."""
 
 
-def rows(team: Lineage, *, focused: str, now: float | None = None) -> list[Row]:
+def rows(team: Lineage, *, focused: str) -> list[Row]:
     """Return the tree's rows: each root, then what is under it, depth first.
 
     Args:
       team: The agents.
       focused: The agent the screen shows; its row is marked ``●``.
-      now: The epoch time jobs are timed to; the clock's when omitted.
 
     Returns:
       rows: An agent's row, its jobs' rows, then its children's, in join order.
 
     """
-    at = time.time() if now is None else now
     under: dict[str | None, list[str]] = {}
     for label in team:
         under.setdefault(team.parent(label), []).append(label)
     out: list[Row] = []
-    _walk(team, under, None, lead="", top=True, focused=focused, now=at, out=out)
+    # pragma: no mutate start -- a root draws no branch, so its lead is never read.
+    _walk(team, under, None, lead="", focused=focused, out=out)
+    # pragma: no mutate end
     return out
 
 
@@ -122,16 +123,15 @@ def render(shown: list[Row], *, cursor: int, note: str = "") -> FormattedText:
       text: One line per row, then a blank line and the key help.
 
     """
-    width = max((len(r.branch) + len(r.text) for r in shown), default=0)
-    width = min(max(width, 32), 72)
+    width = min(max([32, *(len(r.branch) + len(r.text) for r in shown)]), 72)
     out: list[tuple[str, str]] = []
     for i, row in enumerate(shown):
         head = f"{row.branch}{row.text}"
         head = head if len(head) <= width else f"{head[: width - 1]}…"
         line = f" {head:<{width}}  {row.state:<9} {row.detail:>8} "
-        out.extend([("reverse" if i == cursor else "", line), ("", "\n")])
+        out.extend([("class:tree.selected" if i == cursor else "", line), ("", "\n")])
     keys = "↑↓ move · Enter focus · Del stop · → back"
-    out.append(("fg:ansibrightblack", f"\n {keys}{f' · {note}' if note else ''}\n"))
+    out.append(("class:tree.help", f"\n {keys}{f' · {note}' if note else ''}\n"))
     return FormattedText(out)
 
 
@@ -141,16 +141,18 @@ async def pick(
     focused: str,
     stop: Callable[[str], str],
     cancel: Callable[[str, str], str],
-    interval_sec: float = 0.2,
+    theme: Theme | None = None,
 ) -> str | None:
     """Show the tree full screen until a row is picked or the user goes back.
+
+    A changed tree is redrawn as ``repaint_on_change`` polls it.
 
     Args:
       team: The agents.
       focused: The agent the screen shows; the cursor starts on it.
       stop: Called with an agent's label on Delete; returns what to say.
       cancel: Called with a job's agent and call id on Delete; returns what to say.
-      interval_sec: How often a changed tree is redrawn.
+      theme: Semantic styles; the original appearance when omitted.
 
     Returns:
       label: The agent picked with Enter; ``None`` for Right or Ctrl+C.
@@ -159,15 +161,14 @@ async def pick(
     screen = _Screen(team=team, focused=focused, stop=stop, cancel=cancel)
     app: Application[str | None] = Application(
         layout=Layout(
-            Window(
-                FormattedTextControl(screen.text, focusable=True, show_cursor=False),
-            ),
+            Window(FormattedTextControl(screen.text), always_hide_cursor=True),
         ),
         key_bindings=screen.keys(),
         full_screen=True,
+        style=(theme or load_theme()).prompt_style(),
     )
     redraw = asyncio.create_task(
-        repaint_on_change(app.invalidate, screen.text, interval_sec),
+        repaint_on_change(app.invalidate, screen.text),
     )
     try:
         return await app.run_async()
@@ -191,7 +192,7 @@ class _Screen:
         self.cursor = next(
             (
                 i
-                for i, r in enumerate(rows(self.team, focused=self.focused))
+                for i, r in enumerate(self._rows())
                 if r.label == self.focused and not r.call_id
             ),
             0,
@@ -204,8 +205,8 @@ class _Screen:
           text: The rows, the cursor's reversed, then the key help.
 
         """
-        shown = rows(self.team, focused=self.focused)
-        self.cursor = min(self.cursor, max(len(shown) - 1, 0))
+        shown = self._rows()
+        self.cursor = max(min(self.cursor, len(shown) - 1), 0)
         return render(shown, cursor=self.cursor, note=self.note)
 
     def keys(self) -> KeyBindings:
@@ -226,9 +227,12 @@ class _Screen:
 
     # An agent may leave while the cursor sits past it; the cursor falls back a row.
     def _row(self) -> Row | None:
-        shown = rows(self.team, focused=self.focused)
+        shown = self._rows()
         self.cursor = min(self.cursor, len(shown) - 1)
         return shown[self.cursor] if shown else None
+
+    def _rows(self) -> list[Row]:
+        return rows(self.team, focused=self.focused)
 
     def _up(self, event: KeyPressEvent) -> None:
         del event
@@ -236,10 +240,7 @@ class _Screen:
 
     def _down(self, event: KeyPressEvent) -> None:
         del event
-        self.cursor = min(
-            self.cursor + 1,
-            len(rows(self.team, focused=self.focused)) - 1,
-        )
+        self.cursor = min(self.cursor + 1, len(self._rows()) - 1)
 
     def _enter(self, event: KeyPressEvent) -> None:
         row = self._row()
@@ -265,17 +266,16 @@ def _walk(
     parent: str | None,
     *,
     lead: str,
-    top: bool,
     focused: str,
-    now: float,
     out: list[Row],
 ) -> None:
     """Add each child of ``parent`` to ``out``: its row, its jobs, then its children."""
     labels = under.get(parent, [])
     for n, label in enumerate(labels):
         last = n == len(labels) - 1
-        branch = "" if top else lead + ("└─ " if last else "├─ ")
-        below = "" if top else lead + ("   " if last else "│  ")
+        # A root draws no branch, so its children's start at the margin.
+        branch = "" if parent is None else lead + ("└─ " if last else "├─ ")
+        below = "" if parent is None else lead + ("   " if last else "│  ")
         agent = team[label]
         jobs = [
             (call_id, job)
@@ -287,23 +287,22 @@ def _walk(
                 label=label,
                 branch=branch,
                 text=f"{'● ' if label == focused else ''}{label}",
-                state="busy" if _busy(agent) else "idle",
+                state="busy" if agent.runtime.at_work else "idle",
                 detail=f"${agent.spend_usd:.2f}",
             ),
         )
-        children = under.get(label, [])
         for k, (call_id, job) in enumerate(jobs):
-            twig = "└─ " if k == len(jobs) - 1 and not children else "├─ "
+            leaf = "└─ " if k == len(jobs) - 1 and label not in under else "├─ "
             tool = agent.tools.get(job.call.name)
             out.append(
                 Row(
                     label=label,
-                    branch=below + twig,
+                    branch=below + leaf,
                     text=tool.summary(job.call.arguments)
                     if tool is not None
                     else job.call.name,
-                    state=job.state,
-                    detail=elapsed(max(now - job.started, 0.0)),
+                    state=job.status,
+                    detail=elapsed(max(job.elapsed_sec, 0.0)),
                     call_id=call_id,
                 ),
             )
@@ -312,13 +311,7 @@ def _walk(
             under,
             label,
             lead=below,
-            top=False,
             focused=focused,
-            now=now,
             out=out,
         )
 
-
-def _busy(agent: Agent) -> bool:
-    """Return whether ``agent`` is calling its model, compacting, or running tools."""
-    return agent.runtime.is_busy

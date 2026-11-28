@@ -2,7 +2,7 @@
 
 Typical usage example:
 
-  result = await Write().call(context, {"file_path": "notes.md", "content": "hi"})
+  result = await settled(Write().call(context, {"file_path": "notes.md", "content": "hi"}))
 """
 
 from __future__ import annotations
@@ -12,12 +12,21 @@ from importlib.resources import files
 from typing import TYPE_CHECKING, Annotated
 
 import asyncio
+import hashlib
 import os
 import uuid
 
-from sagent.session.types import FileWriteResult, UncategorizedToolResult
+from sagent.journal.types import WriteResult
+from sagent.lib.userdirs import state_dir
+from sagent.providers.login import file_lock
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import parse, schema_of
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -31,6 +40,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Write",
+    "file_lock_path",
     "write_file",
 ]
 
@@ -50,7 +60,7 @@ class Write:
     description = (files(__package__) / "assets" / "write.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
 
@@ -66,11 +76,11 @@ class Write:
         """Return the file, so calls on one file run in order."""
         return str(context.path(str(arguments.get("file_path", ""))).resolve())
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> FileWriteResult | UncategorizedToolResult:
+    ) -> ToolStreamingResult[WriteResult, str, str]:
         """Write ``content`` to ``file_path``, keeping an existing file's mode.
 
         An existing file must have been read first, and not changed since, so
@@ -82,16 +92,37 @@ class Write:
             ``content``.
 
         Returns:
-          result: What was written, or why not.
+          streaming_result: What was written, or why not.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[WriteResult, str, str]:
         a = parse(arguments, Write.Arguments)
-        return await asyncio.to_thread(
-            _write,
-            context,
-            context.path(a.file_path),
-            a.content,
-        )
+        path = context.path(a.file_path)
+        async with file_lock(file_lock_path(path)):
+            return await asyncio.to_thread(_write, context, path, a.content)
+
+
+def file_lock_path(path: Path) -> Path:
+    """Return the lock an agent holds on ``path`` while it checks, then writes it.
+
+    Held, no other agent's write lands between the check that the file is as the
+    agent saw it and the write, to be written over unseen.
+
+    Args:
+      path: The file, by any name; every name of one file is one lock.
+
+    Returns:
+      lock: A lock file in the user's state directory, never beside ``path``.
+
+    """
+    digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:32]
+    return state_dir() / "rekursiv-ai" / "sagent" / "file-locks" / f"{digest}.lock"
 
 
 def write_file(path: Path, data: bytes) -> None:
@@ -135,21 +166,28 @@ def _write(
     context: ToolContext,
     path: Path,
     content: str,
-) -> FileWriteResult | UncategorizedToolResult:
+) -> ToolOutput[WriteResult, str, str]:
     """Write ``content`` to ``path`` if the model has seen what it replaces."""
     if path.is_dir():
-        return _error(f"{path} is a directory, not a file.")
+        return ToolOutput(
+            stderr=(f"{path} is a directory, not a file.",),
+            result=WriteResult(exit_code=1),
+        )
     if path.exists() and path not in context.files:
-        return _error(f"{path} exists and has not been read. Read it first.")
+        return ToolOutput(
+            stderr=(f"{path} exists and has not been read. Read it first.",),
+            result=WriteResult(exit_code=1),
+        )
     if context.files.changed(path):
-        return _error(
-            f"{path} changed since it was read, by the user, a linter, or"
-            " another agent. Read it again before writing it.",
+        return ToolOutput(
+            stderr=(
+                f"{path} changed since it was read, by the user, a linter, or another agent. Read it again before writing it.",
+            ),
+            result=WriteResult(exit_code=1),
         )
     write_file(path, content.encode())
     context.files.saw(path)
-    return FileWriteResult(call_id="", path=str(path), content=content)
-
-
-def _error(message: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=message, is_error=True)
+    return ToolOutput(
+        stdout=(f"Wrote {path}.",),
+        result=WriteResult(path=str(path), content=content),
+    )

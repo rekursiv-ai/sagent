@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
+from urllib.parse import urlparse
 
 import asyncio
 import base64
@@ -22,22 +23,45 @@ import httpx2
 import mcp.types as mcp_types
 import pytest
 
-from sagent.providers import tool_server
-from sagent.providers.tool_server import McpMount, McpToolServer
-from sagent.session.types import (
+from sagent.journal.types import (
     Attachment,
-    ShellCommandResult,
+    BashResult,
     ToolCall,
+    ToolMessage,
     UncategorizedToolResult,
 )
+from sagent.providers import tool_server
+from sagent.providers.testing import send
+from sagent.providers.tool_server import McpMount, McpToolServer
 from sagent.tools.display import ToolDisplay
+from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
-    from sagent.session.types import AnyToolResult
     from sagent.tools.types import ToolContext
+
+
+@pytest.mark.asyncio
+async def test_a_websocket_upgrade_is_answered_as_plain_http() -> None:
+    """The handler takes no WebSocket scope, so an upgrade is never accepted."""
+    async with McpToolServer() as server:
+        mount = await server.mount()
+        url = urlparse(mount.url)
+        assert url.port is not None
+        status = await send(
+            url.port,
+            (
+                f"GET {url.path} HTTP/1.1\r\nhost: localhost\r\n"
+                "connection: Upgrade\r\nupgrade: websocket\r\n"
+                "sec-websocket-version: 13\r\n"
+                "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+            ).encode(),
+        )
+
+    # The MCP handler refuses a GET that does not accept an event stream.
+    assert status == 406
 
 
 @pytest.mark.asyncio
@@ -55,8 +79,24 @@ async def test_held_calls_are_reported_once_each_oldest_first() -> None:
     assert a.call_id != b.call_id
     assert len(a.call_id) == 32
     assert isinstance(a.arguments, MappingProxyType)
-    await mount.answer(a, UncategorizedToolResult(call_id=a.call_id, content="A"))
-    await mount.answer(b, UncategorizedToolResult(call_id=b.call_id, content="B"))
+    await mount.answer(
+        a,
+        ToolMessage(
+            call_id=a.call_id,
+            state="done",
+            stdout=("A",),
+            result=UncategorizedToolResult(),
+        ),
+    )
+    await mount.answer(
+        b,
+        ToolMessage(
+            call_id=b.call_id,
+            state="done",
+            stdout=("B",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     assert _texts(await first) == ["A"]
     assert _texts(await second) == ["B"]
 
@@ -70,7 +110,15 @@ async def test_called_waits_for_a_call() -> None:
     holding = asyncio.ensure_future(mount.hold("Echo", arguments={}))
     call = await waiting
     assert call.name == "Echo"
-    await mount.answer(call, UncategorizedToolResult(call_id="", content="x"))
+    await mount.answer(
+        call,
+        ToolMessage(
+            call_id="",
+            state="done",
+            stdout=("x",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     await holding
 
 
@@ -81,12 +129,28 @@ async def test_an_answered_call_is_never_reported() -> None:
     await asyncio.sleep(0)
     # The caller knew of the call from the CLI's own output.
     known = ToolCall(call_id="c", name="Echo", arguments={"k": 1})
-    await mount.answer(known, UncategorizedToolResult(call_id="c", content="r"))
+    await mount.answer(
+        known,
+        ToolMessage(
+            call_id="c",
+            state="done",
+            stdout=("r",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     assert _texts(await holding) == ["r"]
     later = asyncio.ensure_future(mount.hold("Echo", arguments={"k": 2}))
     reported = await mount.called()
     assert dict(reported.arguments) == {"k": 2}
-    await mount.answer(reported, UncategorizedToolResult(call_id="", content="s"))
+    await mount.answer(
+        reported,
+        ToolMessage(
+            call_id="",
+            state="done",
+            stdout=("s",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     await later
 
 
@@ -98,7 +162,15 @@ async def test_an_answer_matches_its_call_by_name_and_arguments() -> None:
     mine = asyncio.ensure_future(mount.hold("Echo", arguments={"k": 1}))
     await asyncio.sleep(0)
     call = ToolCall(call_id="c", name="Echo", arguments={"k": 1})
-    await mount.answer(call, UncategorizedToolResult(call_id="c", content="mine"))
+    await mount.answer(
+        call,
+        ToolMessage(
+            call_id="c",
+            state="done",
+            stdout=("mine",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     assert _texts(await mine) == ["mine"]
     assert not other_name.done()
     assert not other_args.done()
@@ -113,7 +185,15 @@ async def test_an_answer_waits_for_its_call_to_arrive() -> None:
     mount = McpMount("http://x/1")
     call = ToolCall(call_id="c", name="Echo", arguments={})
     answering = asyncio.ensure_future(
-        mount.answer(call, UncategorizedToolResult(call_id="c", content="late")),
+        mount.answer(
+            call,
+            ToolMessage(
+                call_id="c",
+                state="done",
+                stdout=("late",),
+                result=UncategorizedToolResult(),
+            ),
+        ),
     )
     await asyncio.sleep(0)
     assert not answering.done()
@@ -130,7 +210,10 @@ async def test_an_answer_to_a_call_never_made_times_out(
     mount = McpMount("http://x/1")
     call = ToolCall(call_id="c", name="Echo", arguments={})
     with pytest.raises(TimeoutError):
-        await mount.answer(call, UncategorizedToolResult(call_id="c"))
+        await mount.answer(
+            call,
+            ToolMessage(call_id="c", state="done", result=UncategorizedToolResult()),
+        )
 
 
 def test_an_answer_waits_a_minute_by_default() -> None:
@@ -146,11 +229,26 @@ async def test_an_answer_to_a_call_the_cli_gave_up_on_is_dropped() -> None:
     with pytest.raises(asyncio.CancelledError):
         await holding
     call = ToolCall(call_id="c", name="Echo", arguments={})
-    await mount.answer(call, UncategorizedToolResult(call_id="c", content="x"))
+    await mount.answer(
+        call,
+        ToolMessage(
+            call_id="c",
+            state="done",
+            stdout=("x",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     # Answered, it waits no more: a second answer finds nothing to answer.
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.01):
-            await mount.answer(call, UncategorizedToolResult(call_id="c"))
+            await mount.answer(
+                call,
+                ToolMessage(
+                    call_id="c",
+                    state="done",
+                    result=UncategorizedToolResult(),
+                ),
+            )
 
 
 @pytest.mark.asyncio
@@ -175,12 +273,15 @@ async def test_a_result_reaches_the_cli_with_its_images_and_error_flag() -> None
     pdf = Attachment(mime_descriptor="application/pdf", data=b"%PDF")
     holding = asyncio.ensure_future(mount.hold("Bash", arguments={}))
     call = await mount.called()
-    result = ShellCommandResult(
+    result = ToolMessage(
         call_id=call.call_id,
-        stdout="out",
-        exit_code=1,
-        is_error=True,
-        attachments=(png, pdf),
+        state="failed",
+        stdout=(
+            "out",
+            png,
+            pdf,
+        ),
+        result=BashResult(exit_code=1),
     )
     await mount.answer(call, result)
     reply = await holding
@@ -202,7 +303,12 @@ async def test_a_result_with_no_error_flag_is_no_error() -> None:
     call = await mount.called()
     await mount.answer(
         call,
-        UncategorizedToolResult(call_id=call.call_id, content="ok"),
+        ToolMessage(
+            call_id=call.call_id,
+            state="done",
+            stdout=("ok",),
+            result=UncategorizedToolResult(),
+        ),
     )
     assert (await holding).is_error is False
 
@@ -233,7 +339,15 @@ async def test_a_cli_lists_a_mounts_tools_and_its_call_waits_for_the_caller() ->
             calling = asyncio.ensure_future(client.call_tool("Echo", {"text": "hi"}))
             call = await mount.called()
             assert (call.name, dict(call.arguments)) == ("Echo", {"text": "hi"})
-            await mount.answer(call, UncategorizedToolResult(call_id="", content="hi!"))
+            await mount.answer(
+                call,
+                ToolMessage(
+                    call_id="",
+                    state="done",
+                    stdout=("hi!",),
+                    result=UncategorizedToolResult(),
+                ),
+            )
             result = await calling
         async with _client(other.url) as client:
             assert (await client.list_tools()).tools == []
@@ -250,6 +364,7 @@ async def test_the_server_is_sagent_keeps_no_sessions_and_logs_nothing(
 ) -> None:
     # As a process that never started uvicorn finds them: the server must
     # quiet them itself.
+    monkeypatch.setattr(logging.getLogger("uvicorn"), "handlers", [])
     for name in ("uvicorn.error", "uvicorn.access", "uvicorn.asgi"):
         logger = logging.getLogger(name)
         monkeypatch.setattr(logger, "level", logger.level)
@@ -396,13 +511,20 @@ class _Tool:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> AnyToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context, arguments
-        return UncategorizedToolResult(call_id="")
+        return ToolOutput(result=UncategorizedToolResult())
 
 
 if __name__ == "__main__":

@@ -17,20 +17,23 @@ Typical usage example:
   parser = ActionParser(("mcp", "remove"), description="Remove an MCP server.")
   parser.add_argument("name")
   parsed = parser.read(args)              # ``None`` when help was asked for.
+  remove = parser.setting(run, name=("remove",), help_short="remove an MCP server")
 """
 
 from __future__ import annotations
 
+from functools import partial
 from typing import TYPE_CHECKING, NoReturn, override
 
 import argparse
 import shlex
 
 from sagent.settings.exceptions import HelpRequestedError, SettingError
+from sagent.settings.types import Setting
 
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Sequence
 
     from _typeshed import SupportsWrite
 
@@ -57,9 +60,54 @@ class ActionParser(argparse.ArgumentParser):
         super().__init__(
             prog=f"sagent {' '.join(name)}",
             description=description,
-            formatter_class=argparse.RawDescriptionHelpFormatter,
-            allow_abbrev=False,
+            # A fixed width, not the terminal's: the help is sent and kept as is,
+            # and each reader's screen wraps it.
+            formatter_class=partial(argparse.RawDescriptionHelpFormatter, width=80),
+            allow_abbrev=False,  # pragma: no mutate[truthiness] -- argparse reads allow_abbrev only as a truth value.
         )
+        # Python 3.14 colors help on a terminal, and the TUI shows the codes as
+        # text. Set here, not passed: 3.12's constructor takes no ``color``.
+        self.color = False  # pragma: no mutate[truthiness] -- argparse reads color only as a truth value, in _set_color.
+
+    def setting(
+        self,
+        run: Callable[[argparse.Namespace], Awaitable[str]],
+        *,
+        name: tuple[str, ...],
+        help_short: str,
+    ) -> Setting:
+        """Return the action this parser reads for: ``run`` on what it parsed.
+
+        Args:
+          run: The action's work, given what was parsed; returns what to print.
+          name: Its name where its owner is mounted, such as ``("add",)``.
+          help_short: One line saying what it does.
+
+        Returns:
+          setting: Reached at the prompt and the shell; ``--help`` returns this
+            parser's help instead of running.
+
+        """
+        return Setting(
+            name=name,
+            help_short=help_short,
+            help_long=self.format_help(),
+            # One line: argparse wraps a long usage at the help's width.
+            usage=" ".join(
+                self.format_usage().removeprefix(f"usage: {self.prog}").split(),
+            ),
+            apply=partial(self._apply, run),
+            cli=True,
+            flags=self.options,
+        )
+
+    async def _apply(
+        self,
+        run: Callable[[argparse.Namespace], Awaitable[str]],
+        args: str,
+    ) -> str:
+        parsed = self.read(args)
+        return self.format_help() if parsed is None else await run(parsed)
 
     @property
     def options(self) -> frozenset[str]:

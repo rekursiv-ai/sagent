@@ -3,8 +3,9 @@
 Each parameter's type gives its JSON schema, and its line in the docstring's
 ``Args:`` section its description; one without a default is required. A
 parameter named ``context`` gets the calling agent's ``ToolContext`` instead
-of an argument. A ``str`` return is cut to what one result holds; any session
-record returned is the result as it is.
+of an argument. The function returns ``str``, which is truncated to what one
+result holds and becomes the tool's standard output, or a ``ToolOutput``,
+which is the tool's output unchanged.
 
 Typical usage example:
 
@@ -29,14 +30,24 @@ from dataclasses import (
     fields,
     make_dataclass,
 )
-from typing import TYPE_CHECKING, cast, get_type_hints, overload
+from functools import lru_cache
+from typing import TYPE_CHECKING, cast, overload
 
 import asyncio
 import inspect
 
-from sagent.session.types import UncategorizedToolResult
+from treekle import immutable, mutable
+
+from sagent.journal.types import UncategorizedToolResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import ToolContext, parse, schema_of
+from sagent.tools.types import (
+    ToolContext,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -45,7 +56,8 @@ if TYPE_CHECKING:
     from _typeshed import DataclassInstance
     from treekle import PlainTree
 
-    from sagent.session.types import AnyToolResult
+    type _Shape = tuple[type[DataclassInstance], Mapping[str, PlainTree], bool]
+    """A tool's arguments type, their schema, and whether it takes the context."""
 
 
 __all__ = ["FunctionTool", "tool"]
@@ -85,12 +97,14 @@ class FunctionTool:
         schema: Mapping[str, PlainTree] | None,
         display: ToolDisplay,
     ) -> None:
+        self._arguments, self.schema, self._takes_context = _shape(
+            fn,
+            name=name,
+            schema=schema,
+        )
         self._fn = fn
-        self._arguments = _signature(fn)
-        self._takes_context = "context" in inspect.signature(fn).parameters
         self.name = name
         self.description = description
-        self.schema = schema_of(self._arguments) if schema is None else schema
         self.display = display
 
     def summary(self, arguments: Mapping[str, PlainTree]) -> str:
@@ -107,24 +121,33 @@ class FunctionTool:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> AnyToolResult:
-        """Call the function with ``arguments``, checked, and return what it did.
+    ) -> ToolStreamingResult[object, object, object]:
+        """Call the function with ``arguments`` and return its output.
 
         Args:
           context: The calling agent's state.
           arguments: What the model passed.
 
         Returns:
-          result: The record the function returned, or its text as one.
+          streaming_result: The text the function returned, truncated to what one result
+            holds, or the ``ToolOutput`` it returned.
 
         Raises:
           ValueError: The arguments do not fit the signature.
+          TypeError: The function returned neither ``str`` nor ``ToolOutput``.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[object, object, object]:
         parsed = parse(arguments, self._arguments)
         kwargs: dict[str, object] = {
             f.name: getattr(parsed, f.name) for f in fields(parsed)
@@ -137,8 +160,13 @@ class FunctionTool:
             done = await asyncio.to_thread(self._fn, **kwargs)
         if isinstance(done, str):
             text, _ = context.fit([done])
-            return UncategorizedToolResult(call_id="", content=text)
-        return cast("AnyToolResult", done)
+            return ToolOutput(stdout=(text,), result=UncategorizedToolResult())
+        if not isinstance(done, ToolOutput):
+            raise TypeError(
+                f"{self.name} returned {type(done).__name__}; a function tool returns"
+                " str or ToolOutput.",
+            )
+        return done
 
 
 @overload
@@ -203,20 +231,106 @@ def tool(
     return make if fn is None else make(fn)
 
 
-def _signature(fn: Callable[..., object]) -> type[DataclassInstance]:
-    """Return ``fn``'s parameters, but ``context``, as an ``Arguments`` dataclass."""
+# A function's own shape is read once per function and name; a given ``schema`` is the
+# schema, and none is derived for it.
+def _shape(
+    fn: Callable[..., object],
+    *,
+    name: str,
+    schema: Mapping[str, PlainTree] | None,
+) -> _Shape:
+    """Return the tool ``name``'s arguments over ``fn``, their schema, and its context."""
+    # A tool is often made anew for each line of a conversation, over a method of an
+    # object made for that line: every bound method of one function has one shape.
+    # The cache holds functions only, never the object a method is bound to, nor a
+    # closure, which may hold one.
+    if inspect.ismethod(fn) and _plain(fn.__func__):
+        key: tuple[Callable[..., object], bool] | None = (fn.__func__, True)
+    elif _plain(fn):
+        key = (fn, False)
+    else:
+        key = None
+    if key is None:
+        # A partial's, a closure's or a callable object's shape is its own.
+        arguments, takes_context = _arguments(fn, _read(fn), name=name)
+        derived = json_schema(arguments) if schema is None else schema
+        return arguments, derived, takes_context
+    arguments, takes_context = _function_arguments(key[0], name, bound=key[1])
+    if schema is not None:
+        return arguments, schema, takes_context
+    # Each tool holds its own copy, so a caller changing one changes no other.
+    derived = mutable(_function_schema(key[0], name, bound=key[1]))
+    return arguments, derived, takes_context
+
+
+def _plain(fn: object) -> bool:
+    """Return whether ``fn`` is a function that closes over nothing."""
+    return inspect.isfunction(fn) and fn.__closure__ is None
+
+
+def _read(fn: Callable[..., object]) -> inspect.Signature:
+    """Return ``fn``'s signature, its annotations evaluated."""
     # A module offering a tool may import `ToolContext` for its checker only.
-    hints = cast(
-        "dict[str, object]",
-        get_type_hints(fn, localns={"ToolContext": ToolContext}, include_extras=True),
-    )
+    return inspect.signature(fn, locals={"ToolContext": ToolContext}, eval_str=True)
+
+
+# A bound function's first parameter is the object it is bound to, and no argument.
+@lru_cache(maxsize=1_024)
+def _function_arguments(
+    fn: Callable[..., object],
+    name: str,
+    /,
+    *,
+    bound: bool,
+) -> tuple[type[DataclassInstance], bool]:
+    """Return ``fn``'s arguments and whether it takes the context."""
+    signature = _read(fn)
+    if bound:
+        signature = signature.replace(parameters=[*signature.parameters.values()][1:])
+    return _arguments(fn, signature, name=name)
+
+
+@lru_cache(maxsize=1_024)
+def _function_schema(
+    fn: Callable[..., object],
+    name: str,
+    /,
+    *,
+    bound: bool,
+) -> Mapping[str, PlainTree]:
+    """Return the schema of ``fn``'s arguments, read only for a tool given none."""
+    arguments, _ = _function_arguments(fn, name, bound=bound)
+    return immutable(json_schema(arguments))
+
+
+# The arguments are ``signature``'s parameters, described by ``fn``'s docstring.
+def _arguments(
+    fn: Callable[..., object],
+    signature: inspect.Signature,
+    *,
+    name: str,
+) -> tuple[type[DataclassInstance], bool]:
+    """Return the tool ``name``'s arguments, and whether it takes the context."""
+    return _signature(fn, signature, name=name), "context" in signature.parameters
+
+
+def _signature(
+    fn: Callable[..., object],
+    signature: inspect.Signature,
+    *,
+    name: str,
+) -> type[DataclassInstance]:
+    """Return ``fn``'s parameters, but ``context``, as the tool ``name``'s arguments."""
+    # The signature, not the function's own annotations, so a ``partial`` keeps the
+    # types of what it wraps.
     notes = _notes(inspect.getdoc(fn) or "")
     specs: list[tuple[str, object, object]] = []
-    for param in inspect.signature(fn).parameters.values():
+    for param in signature.parameters.values():
         if param.name == "context":
             continue
         note = {"description": notes.get(param.name, "")}
-        hint = hints.get(param.name, str)
+        annotation = cast("object", param.annotation)
+        hint = str if annotation is inspect.Parameter.empty else annotation
         default = cast("object", param.default)
         if default is inspect.Parameter.empty:
             specs.append((param.name, hint, dataclass_field(metadata=note)))
@@ -224,12 +338,9 @@ def _signature(fn: Callable[..., object]) -> type[DataclassInstance]:
             specs.append(
                 (param.name, hint, dataclass_field(default=default, metadata=note)),
             )
-    made = make_dataclass(
-        f"{getattr(fn, '__name__', 'tool')}_arguments",
-        specs,
-        frozen=True,
-        kw_only=True,
-    )
+    # Keyword-only, as a call names every argument: a required parameter after
+    # one with a default needs no positional slot.
+    made = make_dataclass(name, specs, frozen=True, kw_only=True)
     return cast("type[DataclassInstance]", made)
 
 

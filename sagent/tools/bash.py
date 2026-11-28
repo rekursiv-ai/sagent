@@ -2,21 +2,30 @@
 
 A ``cd`` in the command moves the agent's ``cwd`` for later tools. A command
 that times out, or whose call is cancelled, is stopped with its process group.
+Each line the command prints is written to its stream as it arrives, so the
+record keeps every line. A long output is cut in the middle for the model,
+which then reads the call's ``shown``: known only when the command ends.
 
 Typical usage example:
 
-  result = await Bash().call(context, {"command": "pytest -q", "timeout": 60_000})
+  streaming_result = Bash().call(
+      context,
+      {"command": "pytest -q", "description": "Run the tests", "timeout": 60_000},
+  )
+  result = await settled(streaming_result)
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import timedelta
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Self
 
 import asyncio
+import collections
 import contextlib
 import io
 import logging
@@ -25,11 +34,25 @@ import secrets
 import signal
 import time
 
+from sagent.journal.types import BashResult
 from sagent.lib.posix.child import Child, finish
-from sagent.session.types import ShellCommandResult
-from sagent.tools.command_analyzer import ReadOnly, Rewrite, ShellTool, rewrite
+from sagent.tools.command_analyzer import (
+    ReadOnly,
+    Rewrite,
+    ShellTool,
+    moves,
+    rewrite,
+)
 from sagent.tools.display import DisplaySpec, ToolDisplay
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    Stream,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -54,21 +77,18 @@ class Bash:
         """What the model passes."""
 
         command: Annotated[str, "The command to execute."]
+        description: Annotated[str, "What this command does, in active voice."]
         timeout: Annotated[
-            float,
-            "Kill the command after this many milliseconds.",
-            Arg(minimum=1, maximum=600_000),
-        ] = 600_000
-        description: Annotated[
-            str,
-            "What this command does, in active voice.",
-        ] = ""
+            float | None,
+            "Kill the command after this many milliseconds; omit to let it run.",
+            Arg(minimum=1),
+        ] = None
 
     name = "Bash"
     description = (files(__package__) / "assets" / "bash.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(
         default=ToolDisplay(
@@ -92,13 +112,30 @@ class Bash:
     """How long an unwrapped command has, after TERM, to close its output."""
 
     read_only: ReadOnly = field(default_factory=ReadOnly.default)
-    """Which commands only read, and so may run beside other calls."""
+    """The commands that only read; ``rewrite`` may turn a line of them into ``peers``' calls."""
 
     peers: Sequence[ShellTool] = ()
     """Tools that ``rewrite`` may hand a command to, such as Read for ``cat``."""
 
     max_result_chars: int = 30_000
     """How much text one result may hold, if below the context's."""
+
+    max_record_chars: int = 4_000_000
+    """How much of each stream the record keeps; past it, output goes to the spill
+    file alone, so a command that prints without end holds no more in memory. At
+    least ``max_result_chars``: a view of a record cut below it would join its
+    start and end as if nothing lay between."""
+
+    nice: int | None = 10
+    """How far below this program's CPU priority commands run, so a build defers to
+    the desktop; ``None`` runs them at its own."""
+
+    def __post_init__(self) -> None:
+        if self.max_record_chars < self.max_result_chars:
+            raise ValueError(
+                f"max_record_chars ({self.max_record_chars}) must be at least"
+                f" max_result_chars ({self.max_result_chars}).",
+            )
 
     def summary(self, arguments: Mapping[str, PlainTree]) -> str:
         """Return ``Bash <description>``, then the command's lines."""
@@ -112,21 +149,24 @@ class Bash:
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
     ) -> str | None:
-        """Return ``None`` for a command that only reads, else ``"*"`` to run alone.
+        """Return ``"*"`` for a command that may move the shell, else ``None``.
+
+        Commands run side by side, and beside every other call, as a shell's
+        jobs do; only Read, Write, and Edit keep an order, by file. Every call
+        made after a command that may move the shell waits for it, since those
+        calls start in the directory where it ends.
 
         Args:
           context: The calling agent's state; unused.
           arguments: What the model passed to Bash.
 
         Returns:
-          key: ``None`` or ``"*"``.
+          key: ``"*"`` or ``None``.
 
         """
         del context
         command = arguments.get("command")
-        return (
-            None if isinstance(command, str) and self.read_only.reads(command) else "*"
-        )
+        return "*" if not isinstance(command, str) or moves(command) else None
 
     def rewrite(
         self,
@@ -156,11 +196,11 @@ class Bash:
             reads=self.read_only.reads(command),
         )
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> ShellCommandResult:
+    ) -> ToolStreamingResult[BashResult, str, str]:
         """Run ``command`` in ``context.cwd``, and move it where the shell ends.
 
         Args:
@@ -168,14 +208,49 @@ class Bash:
           arguments: What the model passed, as ``Bash.Arguments``.
 
         Returns:
-          result: What the command printed, and how it exited.
+          streaming_result: Each line on its stream as it is printed, a
+            ``BashResult`` with the exit code, ``None`` when the shell did not
+            stop, and, when the output had to be cut, what the model reads as
+            its ``shown``.
 
         """
+        stdout, stderr = Stream[str](), Stream[str]()
+        return whole_output(
+            self._run(context, arguments, stdout, stderr),
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+        stdout: Stream[str],
+        stderr: Stream[str],
+    ) -> ToolOutput[BashResult, str, str]:
+        """Run the command; its result, and when the output was cut, its view."""
         a = parse(arguments, Bash.Arguments)
+        code, shown = await self._run_command(context, a, stdout, stderr)
+        return ToolOutput(
+            result=BashResult(command=("bash", "-c", a.command), exit_code=code),
+            shown=shown,
+        )
+
+    async def _run_command(
+        self,
+        context: ToolContext,
+        a: Bash.Arguments,
+        stdout: Stream[str],
+        stderr: Stream[str],
+    ) -> tuple[int | None, str | None]:
+        """Run ``a.command``, writing each line as printed; return its code and view."""
+        cwd = context.cwd
         # A wrapped shell's directory may be invisible here; ``_guard`` falls back.
         if not self.exec_prefix:
-            context.cwd = await asyncio.to_thread(_existing, context.cwd)
-        sentinel = f"__SAGENT_CWD_{secrets.token_hex(4)}__"
+            cwd = await asyncio.to_thread(_existing, cwd)
+            if cwd != context.cwd:
+                context.cwd = cwd
+        sentinel = f"__SAGENT_CWD_{secrets.token_hex()}__"
         script = _script(sentinel)
         held = _HeldPipe() if self.exec_prefix else None
         argv = (
@@ -188,116 +263,392 @@ class Bash:
                 _guard() + script,
                 "bash",
                 a.command,
-                str(context.cwd),
+                str(cwd),
             ]
         )
-        started = time.monotonic()
-        reason = ""
-        try:
-            child = await Child.start(
-                *argv,
-                group=True,
-                grace_sec=self.grace_sec,
-                stdin=asyncio.subprocess.DEVNULL if held is None else held.reader,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=context.cwd if held is None else "/",
-                env=_environment(self.env, columns=context.columns),
-            )
-            proc = child.process
-            # Shielded, so a timeout cancels the wait, not the read of what was written.
-            communicate = asyncio.ensure_future(proc.communicate())
-            try:
-                out, err = await asyncio.wait_for(
-                    asyncio.shield(communicate),
-                    timeout=a.timeout / 1000,
-                )
-            except TimeoutError:
-                await finish(_stop(child, held=held, output=communicate))
-                drained = await _drain(proc, communicate, grace_sec=self.drain_sec)
-                out, err = drained or (b"", b"")
-                reason = f"timeout after {time.monotonic() - started:.1f}s"
-                if drained is None:
-                    reason += "; the shell did not stop, and its output is lost"
-            except asyncio.CancelledError:
-                try:
-                    await finish(_stop(child, held=held, output=communicate))
-                finally:
-                    communicate.cancel()
-                raise
-            else:
-                if held is not None:
-                    held.release()
-        finally:
-            if held is not None:
-                held.close()
-        stdout: list[str] = []
-        lines = out.decode(errors="replace").split("\n")
-        for i, line in enumerate(lines):
-            following = lines[i + 1] if i + 1 < len(lines) else None
-            # The report's leading newline, and the stream's final one, end no
-            # line the command printed; kept, each is counted as one omitted.
-            if not line and (following is None or following.startswith(f"{sentinel}=")):
-                continue
-            if not line.startswith(f"{sentinel}="):
-                stdout.append(line + "\n")
-            elif (cwd := Path(line.removeprefix(f"{sentinel}="))).is_absolute() and (
-                held is not None or await asyncio.to_thread(cwd.is_dir)
-            ):
-                context.cwd = cwd
-        # Stderr gets its own quarter, so floods of stdout cannot hide the error.
-        stderr = [
-            f"{line}\n" for line in err.decode(errors="replace").strip().split("\n")
-        ]
         cap = min(self.max_result_chars, context.max_result_chars)
-        diagnostics, _ = context.fit(stderr, reserve=cap * 3 // 4, cap=cap)
-        diagnostics = diagnostics.strip()
-        if reason:
-            diagnostics += f"\n[{reason}]"
         spill = (
             context.spill_dir / f"bash-{secrets.token_hex(4)}.txt"
             if context.spill_dir is not None
             else None
         )
-        note = f"; full output: {spill}" if spill is not None else ""
-        body, kept = context.fit(
-            stdout,
-            reserve=len(diagnostics) + len(note) + 80,
+        # Stderr gets its own quarter, so floods of stdout cannot hide the error.
+        stderr_cap = cap // 4
+        stdout_lines = _StdoutLines(
+            printed=_Printed(
+                stream=stdout,
+                limit=self.max_record_chars,
+                tail_chars=cap,
+                spill=spill,
+            ),
+            report_prefix=f"{sentinel}=",
+        )
+        stderr_printed = _Printed(
+            stream=stderr,
+            limit=self.max_record_chars,
+            tail_chars=stderr_cap,
+        )
+        started = time.monotonic()
+        reason: str | None = None
+        pipes: list[_OutputPipe] = []
+        try:
+            pipes.append(await _OutputPipe.open())
+            pipes.append(await _OutputPipe.open())
+            child = await Child.start(
+                *argv,
+                group=True,
+                grace_sec=self.grace_sec,
+                nice=self.nice,
+                stdin=asyncio.subprocess.DEVNULL if held is None else held.reader,
+                stdout=pipes[0].writer,
+                stderr=pipes[1].writer,
+                cwd=cwd if held is None else "/",
+                env=_environment(self.env, columns=context.columns),
+            )
+            # The shell has its own copies: one held here would keep each pipe
+            # from ever reaching its end.
+            for pipe in pipes:
+                pipe.writer.close()
+            # Shielded, so a timeout cancels the wait, not the read of what was written.
+            read_task = asyncio.ensure_future(
+                _read_output(
+                    child,
+                    (pipes[0].reader, stdout_lines.add_line),
+                    (pipes[1].reader, stderr_printed.add_line),
+                ),
+            )
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(read_task),
+                    timeout=None
+                    if a.timeout is None
+                    else timedelta(milliseconds=a.timeout).total_seconds(),
+                )
+            except TimeoutError:
+                await finish(_stop(child, held=held, output=read_task))
+                reason = f"timeout after {time.monotonic() - started:.1f}s"
+                if not await _drain(pipes, read_task, grace_sec=self.drain_sec):
+                    reason += (
+                        "; the shell did not stop, and the rest of its output is lost"
+                    )
+            except asyncio.CancelledError:
+                try:
+                    await finish(_stop(child, held=held, output=read_task))
+                finally:
+                    _ = read_task.cancel()
+                raise
+            else:
+                if held is not None:
+                    held.release()
+        finally:
+            for pipe in pipes:
+                pipe.close()
+            if held is not None:
+                held.close()
+            stdout_lines.printed.close()
+        stdout_lines.finish()
+        # The script reports the directory before the command, then after it. Commands
+        # run side by side, so one that stayed put must not undo another's ``cd``.
+        # A wrapped shell is compared with the directory asked for instead, since
+        # ``_guard`` starts it in ``/`` when that directory is gone.
+        reported_dirs = stdout_lines.reported_dirs
+        start_dirs = [str(cwd)] if held is not None else reported_dirs[:1]
+        for reported_dir in reported_dirs:
+            end_cwd = Path(reported_dir)
+            if (
+                reported_dir not in start_dirs
+                and end_cwd.is_absolute()
+                and (held is not None or await asyncio.to_thread(end_cwd.is_dir))
+            ):
+                context.cwd = end_cwd
+        # Cut as stdout is, to its ends: a failing command's error is often last.
+        error_lines, errors_unheld = stderr_printed.ends()
+        errors = [f"{line}\n" for line in "".join(error_lines).strip().split("\n")]
+        diagnostics, _ = context.view(
+            errors,
+            cap=stderr_cap,
+            note=f", {errors_unheld:,} not recorded" if errors_unheld else "",
+        )
+        diagnostics = diagnostics.strip()
+        if reason is not None:
+            diagnostics += f"\n[{reason}]"
+            stderr_printed.note(f"[{reason}]")
+        printed = stdout_lines.printed
+        lines, unheld = printed.ends()
+        # Written before the view names it, so a spill that fails is never named.
+        if (
+            printed.spill is not None
+            and not printed.spilled
+            and context.view(lines, reserve=len(diagnostics), cap=cap)[1]
+            and not await asyncio.to_thread(_spill, printed.spill, lines)
+        ):
+            printed.spill = None
+        note = f"; full output: {printed.spill}" if printed.spill is not None else ""
+        final_text, _ = context.view(
+            lines,
+            reserve=len(diagnostics),
             cap=cap,
+            note=(f", {unheld:,} not recorded" if unheld else "") + note,
         )
-        body = body.strip()
-        if kept < len(stdout):
-            if spill is not None:
-                await asyncio.to_thread(_spill, spill, stdout)
-            body += f"\n... ({len(stdout) - kept:,} more lines omitted{note})"
-        return ShellCommandResult(
-            call_id="",
-            command=("bash", "-c", a.command),
-            stdout=f"{body}\n" if body else "",
-            stderr=diagnostics.strip(),
-            exit_code=proc.returncode,
+        code = child.process.returncode
+        # The record keeps every line up to its cap; only what the model reads is
+        # cut, and then it reads the view, which says the exit code as ``text``
+        # would. A view that differs only in the blank lines around it is no view.
+        view = final_text + diagnostics.strip()
+        if (
+            not printed.unrecorded
+            and not stderr_printed.unrecorded
+            and view.strip()
+            == "".join(
+                (*lines, *stderr_printed.lines),
+            ).strip()
+        ):
+            return code, None
+        return code, view + (f"\n[exit {code}]" if code not in (None, 0) else "")
+
+
+@dataclass(slots=True, kw_only=True)
+class _Printed:
+    """One stream's lines, each written to its stream as it comes and kept.
+
+    A command with no timeout may print without end, so past ``limit`` chars a
+    line is no longer written or kept: it goes to ``spill`` alone, and the last
+    ``tail_chars`` of them are held for the model's view of the end.
+    """
+
+    stream: Stream[str]
+    limit: int
+    tail_chars: int
+    spill: Path | None = None
+    lines: list[str] = field(default_factory=list[str])
+    """Every line written, each with its newline."""
+
+    tail: collections.deque[str] = field(default_factory=collections.deque[str])
+    """The last lines past ``limit``, at most ``tail_chars`` of them."""
+
+    unrecorded: int = 0
+    """How many lines came past ``limit``."""
+
+    _chars: int = 0
+    _tail_held: int = 0
+    _spilled: io.TextIOWrapper | None = None
+    _done: bool = False
+
+    def add_line(self, line: str) -> None:
+        """Write the next line and keep it; past ``limit``, spill and hold its end.
+
+        Args:
+          line: The line, without its newline.
+
+        """
+        text = f"{line}\n"
+        if not self.unrecorded and self._chars + len(text) <= self.limit:
+            self._chars += len(text)
+            self.lines.append(text)
+            self.stream.write(text)
+            return
+        if not self.unrecorded:
+            self._overflow()
+        self.unrecorded += 1
+        if self._spilled is not None:
+            try:
+                _ = self._spilled.write(text)
+            except OSError as error:
+                self._give_up(error)
+        self.tail.append(text)
+        self._tail_held += len(text)
+        while (
+            len(self.tail) > 1
+            and self._tail_held - len(self.tail[0]) >= self.tail_chars
+        ):
+            self._tail_held -= len(self.tail.popleft())
+
+    def note(self, text: str) -> None:
+        """Write and keep the harness's own line, such as a timeout's, past any cap."""
+        self.lines.append(f"{text}\n")
+        self.stream.write(f"{text}\n")
+
+    def _overflow(self) -> None:
+        """Say the rest goes unrecorded, and start the spill with what was kept."""
+        where = ""
+        if self.spill is not None:
+            # A spill that cannot be written, as on a full disk, is given up: the
+            # command runs on, and the model still reads the output's ends.
+            try:
+                self.spill.parent.mkdir(parents=True, exist_ok=True)
+                self._spilled = self.spill.open("w", encoding="utf-8")
+                _ = self._spilled.write("".join(self.lines))
+            except OSError as error:
+                self._give_up(error)
+            else:
+                where = f"; all of it is in {self.spill}"
+        self.stream.write(
+            f"[output past {self.limit:,} chars is not recorded{where}]\n",
         )
+
+    def close(self) -> None:
+        """Finish the spill, if one was started; one that fails to flush is given up."""
+        spilled, self._spilled = self._spilled, None
+        if spilled is None:
+            return
+        try:
+            spilled.close()
+        except OSError as error:
+            self._give_up(error)
+        else:
+            self._done = True
+
+    def _give_up(self, error: OSError) -> None:
+        """Drop a spill that could not be written; the model is told of none."""
+        logging.getLogger(__name__).warning(
+            "bash spill not written: %s",
+            self.spill,
+            exc_info=error,
+        )
+        spilled, self._spilled, self.spill = self._spilled, None, None
+        if spilled is not None:
+            with contextlib.suppress(OSError):
+                spilled.close()
+
+    @property
+    def spilled(self) -> bool:
+        """Whether the spill holds every line already."""
+        return self._done
+
+    def ends(self) -> tuple[list[str], int]:
+        """Return the lines kept for the model's view, and how many lie unheld between."""
+        return [*self.lines, *self.tail], self.unrecorded - len(self.tail)
+
+
+@dataclass(slots=True, kw_only=True)
+class _StdoutLines:
+    """Separates the command's output lines from the script's directory reports."""
+
+    printed: _Printed
+    report_prefix: str
+    """What a report line starts with: the sentinel and ``=``."""
+
+    reported_dirs: list[str] = field(default_factory=list[str])
+    """Each directory the script reported; the last is where the shell ended."""
+
+    _blank_held: bool = False
+
+    # The report's leading newline and the stream's final newline each read as an
+    # empty line the command never printed, so an empty line waits for the next:
+    # only then is it known to be the command's. Any other line is said at once.
+    def add_line(self, line: str) -> None:
+        """Add the next line of standard output.
+
+        Args:
+          line: The line, without its newline.
+
+        """
+        if line.startswith(self.report_prefix):
+            self._blank_held = False
+            self.reported_dirs.append(line.removeprefix(self.report_prefix))
+            return
+        if self._blank_held:
+            self.printed.add_line("")
+        self._blank_held = not line
+        if line:
+            self.printed.add_line(line)
+
+    def finish(self) -> None:
+        """Drop an empty line still held: the stream's final newline."""
+        self._blank_held = False
+
+
+# By chunk, not ``readline``: a line longer than the reader's limit raises there.
+async def _read_lines(
+    reader: asyncio.StreamReader,
+    add_line: Callable[[str], None],
+) -> None:
+    """Call ``add_line`` with each line of ``reader``, without its newline."""
+    partial = b""
+    while chunk := await reader.read(1 << 16):
+        *complete, partial = (partial + chunk).split(b"\n")
+        for line in complete:
+            add_line(line.decode(errors="replace"))
+    # After a final newline nothing is left: no line was printed there.
+    if partial:
+        add_line(partial.decode(errors="replace"))
+
+
+async def _read_output(
+    child: Child,
+    *readers: tuple[asyncio.StreamReader, Callable[[str], None]],
+) -> None:
+    """Read each stream to its end, line by line, then wait for the shell to exit."""
+    _ = await asyncio.gather(
+        *(_read_lines(reader, add_line) for reader, add_line in readers),
+    )
+    _ = await child.exited()
 
 
 # A child that ran ``setsid`` survives the group kill and can hold the pipes open.
-async def _drain(
-    proc: asyncio.subprocess.Process,
-    communicate: asyncio.Future[tuple[bytes, bytes]],
+async def _drain[T](
+    pipes: Sequence[_OutputPipe],
+    read_task: asyncio.Future[T],
     *,
     grace_sec: float,
-) -> tuple[bytes, bytes] | None:
-    """Return what the stopped command wrote, or ``None`` if it would not end."""
+) -> bool:
+    """Return whether the stopped command's output was read to its end."""
     try:
-        return await asyncio.wait_for(asyncio.shield(communicate), timeout=grace_sec)
+        await asyncio.wait_for(asyncio.shield(read_task), timeout=grace_sec)
     except TimeoutError:
-        for stream in (proc.stdout, proc.stderr):
-            if stream is not None:
-                stream.feed_eof()
+        # Closing a pipe here ends its read, with what was read already kept.
+        for pipe in pipes:
+            pipe.close()
+    else:
+        return True
     try:
-        return await asyncio.wait_for(communicate, timeout=grace_sec)
+        await asyncio.wait_for(read_task, timeout=grace_sec)
     except TimeoutError:
         logging.getLogger(__name__).warning("Shell outlived its stop; output lost")
-        return None
+        return False
+    return True
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _OutputPipe:
+    """A pipe the shell writes to, whose read end this process closes itself.
+
+    asyncio closes a subprocess pipe of its own only at the pipe's end, or when
+    the process object is collected. A job that left the shell's group keeps
+    the pipe from ending, so its descriptor would stay open here until then.
+    """
+
+    reader: asyncio.StreamReader
+    transport: asyncio.ReadTransport
+    writer: io.FileIO
+    """The end the shell inherits."""
+
+    @classmethod
+    async def open(cls) -> Self:
+        """Open a pipe whose read end the running loop reads.
+
+        Returns:
+          pipe: The pipe, both ends open.
+
+        """
+        read_fd, write_fd = os.pipe()
+        read_end, writer = io.FileIO(read_fd), io.FileIO(write_fd, "w")
+        reader = asyncio.StreamReader()
+        try:
+            transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+                lambda: asyncio.StreamReaderProtocol(reader),
+                read_end,
+            )
+        except BaseException:
+            read_end.close()
+            writer.close()
+            raise
+        return cls(reader=reader, transport=transport, writer=writer)
+
+    def close(self) -> None:
+        """Close both ends; the reader then ends after what it has read."""
+        self.writer.close()
+        self.transport.close()
 
 
 class _HeldPipe:
@@ -332,16 +683,17 @@ def _script(sentinel: str) -> str:
     report = f'printf "\\n%s=%s\\n" "{sentinel}" "$(pwd)"'
     return (
         f"__sagent_report() {{ local rc=$?; {report}; return $rc; }}\n"
-        "builtin trap __sagent_report EXIT\n"
+        "builtin trap __sagent_report EXIT\n"  # pragma: no mutate -- bash reads trap signal names case-insensitively.
         "trap() {\n"
         '  builtin trap "$@" || return\n'
         '  [ "$BASH_SUBSHELL" = 0 ] || return 0\n'
         "  local line\n"
-        "  line=$(builtin trap -p EXIT)\n"
+        "  line=$(builtin trap -p EXIT)\n"  # pragma: no mutate -- bash reads trap signal names case-insensitively.
         '  case "$line" in *__sagent_report*) return 0 ;; esac\n'
         '  eval "set -- $line"\n'
-        '  builtin trap -- "__sagent_report; ${3:-}" EXIT\n'
+        '  builtin trap -- "__sagent_report; ${3:-}" EXIT\n'  # pragma: no mutate -- bash reads trap signal names case-insensitively.
         "}\n"
+        "__sagent_report\n"
         'eval "$1"\n'
         "__rc=$?\n"
         "__sagent_report\n"
@@ -349,10 +701,19 @@ def _script(sentinel: str) -> str:
     )
 
 
-def _spill(path: Path, stdout: Sequence[str]) -> None:
-    """Write the whole of ``stdout`` to ``path``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(stdout), encoding="utf-8")
+def _spill(path: Path, stdout: Sequence[str]) -> bool:
+    """Write the whole of ``stdout`` to ``path``; return whether it could be."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes("".join(stdout).encode())
+    except OSError as error:
+        logging.getLogger(__name__).warning(
+            "bash spill not written: %s",
+            path,
+            exc_info=error,
+        )
+        return False
+    return True
 
 
 def _environment(
@@ -390,11 +751,11 @@ def _guard(*, kill_after_sec: float = 2.0) -> str:
 
 # The group, not the leader: a backgrounded child outlives the leader and would
 # hold the pipe open.
-async def _stop(
+async def _stop[T](
     child: Child,
     *,
     held: _HeldPipe | None,
-    output: asyncio.Future[tuple[bytes, bytes]],
+    output: asyncio.Future[T],
     wait_sec: float = 5.0,
 ) -> None:
     """End the shell's process group: TERM, a grace for ``output`` to end, then KILL."""

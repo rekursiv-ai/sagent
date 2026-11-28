@@ -5,7 +5,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
+
+import itertools
+import re
 
 from wesearch.fetch import FetchSession, PolicyParams
 from wesearch.search.types import PaperResult, SearchResult
@@ -13,13 +17,13 @@ from wesearch.types.errors import BotDetectionError, CooldownError
 
 import pytest
 
-from sagent.session.types import (
-    UncategorizedToolResult,
+from sagent.journal.types import (
+    ToolMessage,
+    WebSearchHit,
     WebSearchResult,
-    WebSearchResults,
 )
 from sagent.tools import web_search
-from sagent.tools.types import ToolContext
+from sagent.tools.types import ToolContext, settled
 from sagent.tools.web_search import WebSearch
 
 
@@ -67,18 +71,17 @@ def searches(monkeypatch: pytest.MonkeyPatch) -> Searches:
         ),
     )
     monkeypatch.setattr(web_search, "search", fake)
+    # Each search takes 2.5 seconds on this clock.
+    clock = SimpleNamespace(monotonic=itertools.count(10.0, 2.5).__next__)
+    monkeypatch.setattr(web_search, "time", clock)
     return fake
 
 
-_CONTEXT = ToolContext(cwd=Path("/"))
-
-
-def _error(text: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=text, is_error=True)
+_CONTEXT = ToolContext(cwd=Path("/"), fetch_session=FetchSession())
 
 
 def test_websearch_describes_itself() -> None:
-    tool = WebSearch(session=FetchSession())
+    tool = WebSearch()
     assert tool.name == "WebSearch"
     assert tool.description.strip()
     assert tool.schema["required"] == ["query"]
@@ -89,24 +92,25 @@ def test_websearch_describes_itself() -> None:
 
 @pytest.mark.asyncio
 async def test_a_search_returns_each_hit(searches: Searches) -> None:
-    tool = WebSearch(session=FetchSession())
-    result = await tool.call(_CONTEXT, {"query": "python"})
-    assert isinstance(result, WebSearchResults)
-    assert result.query == "python"
-    assert result.content == (
-        WebSearchResult(url="https://a.example", title="A", snippet="about a"),
-        WebSearchResult(url="https://b.example", title="B", snippet=""),
+    tool = WebSearch()
+    result = await settled(tool.call(_CONTEXT, {"query": "python"}))
+    assert result == ToolMessage(
+        call_id="",
+        state="done",
+        stdout=(
+            "A\nhttps://a.example\nabout a\n\nB\nhttps://b.example\n",
+            WebSearchHit(url="https://a.example", title="A", snippet="about a"),
+            WebSearchHit(url="https://b.example", title="B", snippet=""),
+        ),
+        result=WebSearchResult(query="python", duration_sec=2.5),
     )
-    assert result.duration_sec is not None
-    assert result.duration_sec < 1
-    assert result.call_id == ""
     assert searches.seen == [
         {
             "query": "python",
             "backend": None,
             "categories": "general",
             "transport": "auto",
-            "session": tool.session,
+            "session": _CONTEXT.fetch_session,
         },
     ]
 
@@ -121,25 +125,26 @@ async def test_a_hits_snippet_carries_its_category_fields(searches: Searches) ->
             doi="10.1/x",
         ),
     )
-    result = await WebSearch(session=FetchSession()).call(
-        _CONTEXT,
-        {"query": "q", "categories": "science"},
+    result = await settled(
+        WebSearch().call(
+            _CONTEXT,
+            {"query": "q", "categories": "science"},
+        ),
     )
-    assert isinstance(result, WebSearchResults)
-    (hit,) = result.content
-    assert hit.snippet is not None
-    assert hit.snippet.startswith("abstract\n")
-    assert "doi:10.1/x" in hit.snippet
+    assert result.text().startswith("P\nhttps://p.example\nabstract\n")
+    assert "doi:10.1/x" in result.text()
     assert searches.seen[0]["categories"] == "science"
 
 
 @pytest.mark.asyncio
 async def test_a_call_may_choose_backend_and_transport(searches: Searches) -> None:
-    tool = WebSearch(session=FetchSession(), policy=PolicyParams(transport="curl"))
-    _ = await tool.call(_CONTEXT, {"query": "q"})
-    _ = await tool.call(
-        _CONTEXT,
-        {"query": "q", "backend": "searxng", "transport": "stdlib"},
+    tool = WebSearch(policy=PolicyParams(transport="curl"))
+    _ = await settled(tool.call(_CONTEXT, {"query": "q"}))
+    _ = await settled(
+        tool.call(
+            _CONTEXT,
+            {"query": "q", "backend": "searxng", "transport": "stdlib"},
+        ),
     )
     assert [(s["backend"], s["transport"]) for s in searches.seen] == [
         (None, "curl"),
@@ -149,13 +154,15 @@ async def test_a_call_may_choose_backend_and_transport(searches: Searches) -> No
 
 @pytest.mark.asyncio
 async def test_domains_scope_the_query(searches: Searches) -> None:
-    _ = await WebSearch(session=FetchSession()).call(
-        _CONTEXT,
-        {
-            "query": "release notes",
-            "allowed_domains": [" Docs.Python.org ", "*.python.org:443"],
-            "blocked_domains": ["spam.example"],
-        },
+    _ = await settled(
+        WebSearch().call(
+            _CONTEXT,
+            {
+                "query": "release notes",
+                "allowed_domains": [" Docs.Python.org ", "*.python.org:443"],
+                "blocked_domains": ["spam.example"],
+            },
+        ),
     )
     assert searches.seen[0]["query"] == (
         "release notes site:Docs.Python.org site:*.python.org:443 -site:spam.example"
@@ -172,20 +179,31 @@ async def test_a_domain_that_is_not_a_hostname_is_refused(
     domain: str,
 ) -> None:
     for key in ("allowed_domains", "blocked_domains"):
-        result = await WebSearch(session=FetchSession()).call(
-            _CONTEXT,
-            {"query": "q", key: [domain]},
+        result = await settled(
+            WebSearch().call(
+                _CONTEXT,
+                {"query": "q", key: [domain]},
+            ),
         )
-        assert result == _error(f"Not a hostname: {domain!r}.")
+        assert result == ToolMessage(
+            call_id="",
+            state="done",
+            stderr=(f"Not a hostname: {domain!r}.",),
+            result=WebSearchResult(exit_code=1),
+        )
     assert searches.seen == []
 
 
 @pytest.mark.asyncio
 async def test_no_hits_says_so(searches: Searches) -> None:
     searches.hits = ()
-    result = await WebSearch(session=FetchSession()).call(_CONTEXT, {"query": "q"})
-    assert isinstance(result, UncategorizedToolResult)
-    assert result == UncategorizedToolResult(call_id="", content="(no results)")
+    result = await settled(WebSearch().call(_CONTEXT, {"query": "q"}))
+    assert result == ToolMessage(
+        call_id="",
+        state="done",
+        stdout=("(no results)",),
+        result=WebSearchResult(query="q"),
+    )
 
 
 @pytest.mark.asyncio
@@ -195,9 +213,11 @@ async def test_hits_are_kept_while_they_fit(searches: Searches) -> None:
         for i in range(10)
     )
     context = ToolContext(cwd=Path("/"), max_result_chars=200)
-    result = await WebSearch(session=FetchSession()).call(context, {"query": "q"})
-    assert isinstance(result, WebSearchResults)
-    assert [hit.title for hit in result.content] == ["T0", "T1"]
+    result = await settled(WebSearch().call(context, {"query": "q"}))
+    assert re.findall(r"^T\d+$", result.text(), flags=re.MULTILINE) == ["T0", "T1"]
+    # Each hit written is one the text names.
+    hits = [item for item in result.stdout if isinstance(item, WebSearchHit)]
+    assert [hit.title for hit in hits] == ["T0", "T1"]
 
 
 @pytest.mark.parametrize(
@@ -219,8 +239,13 @@ async def test_a_failed_search_says_why(
     message: str,
 ) -> None:
     searches.error = error
-    result = await WebSearch(session=FetchSession()).call(_CONTEXT, {"query": "q"})
-    assert result == _error(message)
+    result = await settled(WebSearch().call(_CONTEXT, {"query": "q"}))
+    assert result == ToolMessage(
+        call_id="",
+        state="done",
+        stderr=(message,),
+        result=WebSearchResult(exit_code=1),
+    )
 
 
 @pytest.mark.parametrize(
@@ -237,7 +262,7 @@ async def test_malformed_arguments_are_argument_errors(
     arguments: dict[str, PlainTree],
 ) -> None:
     with pytest.raises(ValueError, match="must be"):
-        _ = await WebSearch(session=FetchSession()).call(_CONTEXT, arguments)
+        _ = await WebSearch().call(_CONTEXT, arguments).result
     assert searches.seen == []
 
 

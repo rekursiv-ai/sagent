@@ -5,7 +5,7 @@ owns every backend, rank fusion, and per-source rate limits.
 
 Typical usage example:
 
-  result = await PaperSearch(session=session).call(context, {"query": "diffusion models"})
+  result = await settled(PaperSearch().call(context, {"query": "diffusion models"}))
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from typing import TYPE_CHECKING, Annotated
 
 import asyncio
 
-from wesearch.fetch import FetchSession
 from wesearch.paper.errors import PaperError
 from wesearch.paper.render import format_record, truncation_notice
 from wesearch.paper.search import Source, search
@@ -24,10 +23,16 @@ from wesearch.types.errors import BotDetectionError
 
 import cachetools
 
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import PaperSearchResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.paper_common import error
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -96,12 +101,9 @@ class PaperSearch:
     description = (files(__package__) / "assets" / "papersearch.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
-
-    session: FetchSession = field(repr=False)
-    """Connections, browser, and egress every search reuses; whoever made it closes it."""
 
     # Results are stable on an agent's timescale; the cache spares the shared
     # rate gates a repeated query.
@@ -129,11 +131,11 @@ class PaperSearch:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[PaperSearchResult, str, str]:
         """Search for ``query`` with the filters given.
 
         Args:
@@ -141,13 +143,19 @@ class PaperSearch:
           arguments: What the model passed, as ``PaperSearch.Arguments``.
 
         Returns:
-          result: One paper per line, or why there are none.
+          streaming_result: One paper per line, or why there are none.
 
         Raises:
           ValueError: The query is empty, or the years are inverted.
 
         """
-        del context
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[PaperSearchResult, str, str]:
         a = parse(arguments, PaperSearch.Arguments)
         query = a.query.strip()
         if not query:
@@ -171,7 +179,7 @@ class PaperSearch:
         )
         cached = self.cache.get(key)
         if cached is not None:
-            return UncategorizedToolResult(call_id="", content=cached)
+            return ToolOutput(stdout=(cached,), result=PaperSearchResult(query=a.query))
         try:
             found = await asyncio.to_thread(
                 search,
@@ -181,15 +189,21 @@ class PaperSearch:
                 year_from=a.year_from,
                 year_to=a.year_to,
                 open_access_only=a.open_access_only,
-                session=self.session,
+                session=context.fetch_session,
             )
         except BotDetectionError as e:
-            return error(
-                f"{_named(a.source)} returned a CAPTCHA: {e}. The scraping IP is"
-                " rate-limited; retry later, change egress IP, or use another source.",
+            return ToolOutput(
+                stderr=(
+                    (
+                        f"{_named(a.source)} returned a CAPTCHA: {e}. The scraping IP"
+                        " is rate-limited; retry later, change egress IP, or use"
+                        " another source."
+                    ),
+                ),
+                result=PaperSearchResult(exit_code=1),
             )
         except PaperError as e:
-            return error(str(e))
+            return ToolOutput(stderr=(str(e),), result=PaperSearchResult(exit_code=1))
         shown = found.records if a.limit is None else found.records[: a.limit]
         text = (
             "\n".join(format_record(r, abstract_chars=a.abstract_chars) for r in shown)
@@ -199,7 +213,7 @@ class PaperSearch:
         )
         if found.complete:
             self.cache[key] = text
-        return UncategorizedToolResult(call_id="", content=text)
+        return ToolOutput(stdout=(text,), result=PaperSearchResult(query=a.query))
 
 
 # A source with no name here is named by its words: ``some_source`` is ``Some Source``.

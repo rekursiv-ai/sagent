@@ -17,11 +17,12 @@ A message one agent sends another is a request, which the receiver owes a
 reply, unless the sender owed the receiver one: then it is that reply. An agent
 that goes idle owing replies is nudged, at every idle, until it replies by
 AgentSend; one with no AgentSend answers with that error. One that fails, is
-halted, or is stopped answers for itself.
+halted, cleared, or stopped answers for itself; a watcher it owes, whose feed
+tells it the failure, halt, or clear, is settled without that answer.
 
 A child that stops tells its parent ``[<label> is idle] <last text>``, unless
 its last tool call was an AgentSend to that parent, or its reply to the parent
-says it already; one that fails or is halted says so instead. The last text is
+says it already; one that fails, is halted, or is cleared says so instead. The last text is
 what it said since it last stopped. Only an idle after work counts: nothing
 wakes as a session resumes, until the user's first message nudges each other
 agent still owing.
@@ -29,10 +30,26 @@ agent still owing.
 A watcher is a root that watches another agent: it is that agent's ``parent``
 by name, though the team never closes the one for the other.
 
+An outside member is an agent of another machine's team, reached through a
+``Relay`` and labelled ``<label there>@<machine>``, so it never takes a label
+of this team: it is addressed, owed, and parent to a child as a member is, but each
+team stands the debts of its own agents only. A message it is sent leaves by
+the relay, and one it sends arrives by ``receive``, each with its ``MessageKind``
+as the sending team booked it: a request made through the far team's own tool
+was booked there alone.
+
+An agent of another session is ``label#session``. A team given a default
+``relay`` sends each such label that no member or outside member holds through it,
+booked as an outside member's would be; no list of them is kept, so one that sent a
+message here is answered the same way, and AgentSend's reminder and an unknown
+label's error tell the model how to name one. A team with none refuses such a label.
+
 Typical usage example:
 
   async with Team(catalog=catalog) as team, Agent(model=opus, tools=tools) as root:
       team.join(root, label="Agent")
+      team.reach("worker", relay=endpoint)     # An agent on another machine.
+      team.relay = sessions                    # ``lead#412``, any other session's.
 """
 
 from __future__ import annotations
@@ -40,7 +57,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, override
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, override
 
 import asyncio
 import logging
@@ -49,24 +67,30 @@ import time
 from treekle import from_plain
 
 from sagent.agent.agent import Agent
-from sagent.model.exceptions import AuthError, RateLimitedError
-from sagent.providers.catalog import successor
-from sagent.providers.login import Spent
-from sagent.providers.types import HasLogin
-from sagent.runtime import types
-from sagent.runtime.exceptions import describe, local_time
-from sagent.session.types import (
-    AgentToAgentMessage,
+from sagent.journal.types import (
+    AgentIdle,
+    AgentMessage,
     AssistantMessage,
+    Cancelled,
+    Failed,
+    ModelIdle,
+    Succeeded,
+    SystemMessage,
     ToolCall,
     UncategorizedRecord,
     UserMessage,
 )
+from sagent.model.exceptions import AuthError, RateLimitedError
+from sagent.providers.catalog import successor
+from sagent.providers.login import Spent
+from sagent.providers.types import HasLogins, Provider
+from sagent.runtime import types
+from sagent.runtime.exceptions import describe, local_time
 from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Collection, Iterator
 
     from treekle import PlainTree
 
@@ -77,6 +101,8 @@ if TYPE_CHECKING:
 __all__ = [
     "RESERVED",
     "ChildSpec",
+    "MessageKind",
+    "Relay",
     "Team",
 ]
 
@@ -112,6 +138,34 @@ class ChildSpec:
     model: a resume starts there, and what the journal stood wins. ``""`` since."""
 
 
+type MessageKind = Literal["ask", "reply", "tell"]
+"""How a message was booked: a request, owed a reply; a reply, which settles one;
+or news, owed nothing."""
+
+
+class Relay(Protocol):
+    """Carries a message to an outside member, or to an agent of another session."""
+
+    def send(
+        self,
+        *,
+        sender: str,
+        recipient: str,
+        content: str,
+        kind: MessageKind,
+    ) -> None:
+        """Take ``content`` to ``recipient``, booked here as ``kind``.
+
+        Args:
+          sender: Who sends.
+          recipient: The outside member.
+          content: What it says.
+          kind: How the sending team booked it.
+
+        """
+        ...
+
+
 class Team(Mapping[str, "Agent"], AsyncResource):
     """The live agents of one session, by label.
 
@@ -125,7 +179,18 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         self.to_user: Callable[[str, str], None] | None = None
         """Shows the user what an agent sent ``user``: its label, then the text."""
 
+        self.stand_in: Callable[[], Agent] | None = None
+        """Makes this machine's own agent, unopened, whose model, tools and prompt a
+        child of an outside member takes after; ``None`` spawns no such child."""
+
+        self.relay: Relay | None = None
+        """Carries a message to ``label#session``, an agent of another session, that
+        no member or outside member is labelled; ``None`` refuses one as unknown."""
+
         self._members: dict[str, _Member] = {}
+        self._outside: dict[str, Relay] = {}
+        self.changes: set[Callable[[], None]] = set()
+        """Listeners that publish changes to local agent presence and participation."""
         # Debtor, then creditor, then the first words of what was asked.
         self._owed: dict[str, dict[str, str]] = {}
         # Who watches whom: the watched agent, then its watcher.
@@ -142,7 +207,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         so their idle does not."""
 
         # Whether the user has said anything yet; their first message wakes debtors.
-        self._woken = False
+        self._woken = False  # pragma: no mutate[truthiness] -- Only `if self._woken:` reads it, as a truth value.
 
     @override
     def __getitem__(self, label: str) -> Agent:
@@ -155,6 +220,75 @@ class Team(Mapping[str, "Agent"], AsyncResource):
     @override
     def __len__(self) -> int:
         return len(self._members)
+
+    @property
+    def outside(self) -> list[str]:
+        """Return the outside members' labels, in the order they were reached."""
+        return list(self._outside)
+
+    def peer_messaging(self, label: str) -> bool:
+        """Return whether this agent participates in cross-session messaging."""
+        choices = self.inherited(label) | self.choices.get(label, {})
+        return choices.get("peer-messaging") != "off"
+
+    def set_peer_messaging(self, label: str, enabled: bool) -> None:
+        """Publish this agent's live participation choice."""
+        self.choose(label, "peer-messaging", "on" if enabled else "off")
+
+    def _changed(self) -> None:
+        for changed in tuple(self.changes):
+            changed()
+
+    def reach(self, label: str, *, relay: Relay) -> None:
+        """Make ``label``, an agent on another machine, an outside member.
+
+        Args:
+          label: Its label there; reaching it again changes only its relay.
+          relay: What carries a message to it.
+
+        Raises:
+          ValueError: ``label`` is a member's, or names a relation.
+
+        """
+        if label in RESERVED or label in self._members:
+            raise ValueError(f"{label!r} is a member's label, or names a relation.")
+        self._outside[label] = relay
+
+    def unreach(self, label: str) -> None:
+        """Forget the outside member ``label``, and what it owed or was owed."""
+        if self._outside.pop(label, None) is not None:
+            self._forget(label)
+
+    def receive(
+        self,
+        *,
+        sender: str,
+        recipient: str,
+        content: str,
+        kind: MessageKind,
+    ) -> None:
+        """Take a message an outside member sent ``recipient``, booked as it was sent.
+
+        Args:
+          sender: The outside member.
+          recipient: A member.
+          content: What it says.
+          kind: How the sending team booked it: a request ``recipient`` now owes
+            a reply; a reply, which settles what ``sender`` owed it; or news.
+
+        Raises:
+          ValueError: ``recipient`` is no member.
+
+        """
+        if recipient not in self._members:
+            raise ValueError(f"Unknown agent {recipient!r}. Active: {sorted(self)}")
+        if "#" in sender and not self.peer_messaging(recipient):
+            raise ValueError("Cross-session peer messaging is disabled for this agent.")
+        if kind == "ask":
+            self._request(recipient, creditor=sender, content=content)
+        elif kind == "reply":
+            self._owed.get(sender, {}).pop(recipient, None)
+        self._deliver(sender, recipient=recipient, content=content, kind=kind)
 
     def join(
         self,
@@ -171,7 +305,8 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         Args:
           agent: The agent.
           label: What to call it; ``""`` is ``<parent>_<n>``, or ``Agent`` for a root.
-          parent: Who spawned it; ``None`` for the root.
+          parent: Who spawned it, a member or an outside member; ``None`` for the
+            root.
           max_depth: How many generations may follow it; ``None`` inherits the
             parent's cap.
           closing: For a persistent child, what closes it and its journal when it
@@ -185,34 +320,29 @@ class Team(Mapping[str, "Agent"], AsyncResource):
 
         Raises:
           ValueError: ``label`` is taken, ``parent`` is no member, or a ``spec``
-            is given for no persistent child.
+            is given for no persistent child of a member.
 
         """
-        if parent is not None and parent not in self._members:
+        if parent is not None and not self._reachable(parent):
             raise ValueError(f"No agent {parent!r} to spawn from.")
         if label in RESERVED:
             raise ValueError(f"{label!r} names a relation; pick another label.")
-        if label in self._members:
+        if self._reachable(label):
             raise ValueError(f"An agent is already labelled {label!r}.")
-        if spec is not None and (parent is None or closing is None):
+        if spec is not None and (parent not in self._members or closing is None):
             raise ValueError("Only a persistent child has a spec to stand.")
-        up = self._members.get(parent) if parent is not None else None
-        depth = 0 if up is None else up.depth + 1
+        above = self._members[parent].generations if parent in self._members else None
         caps = [
             c
-            for c in (
-                up.max_depth if up is not None else None,
-                depth + max_depth if max_depth is not None else None,
-            )
+            for c in (None if above is None else above - 1, max_depth)
             if c is not None
         ]
-        label = label or self.label_for(parent)
+        label = label or self.child_label(parent)
         dun = _Dun(team=self, label=label)
         self._members[label] = _Member(
             agent=agent,
             parent=parent,
-            depth=depth,
-            max_depth=min(caps) if caps else None,
+            generations=min(caps) if caps else None,
             closing=closing,
             dun=dun,
         )
@@ -232,6 +362,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
                 _key(label),
                 UncategorizedRecord(kind="persistent_agent", payload=payload),
             )
+        self._changed()
         return label
 
     def restore(self, label: str) -> None:
@@ -244,7 +375,9 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         for record in self._members[label].agent.session.standing():
             held = {k: v for k, v in record.payload.items() if isinstance(v, str)}
             if record.kind == "owed":
-                self._owed[label] = held
+                held.pop("user", None)
+                if held:
+                    self._owed[label] = held
             elif record.kind == "choices":
                 self.choices[label] = held
 
@@ -262,10 +395,9 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             mine.pop(setting, None)
         else:
             mine[setting] = value
-        self._members[label].agent.session.stand(
-            "choices",
-            UncategorizedRecord(kind="choices", payload=dict(mine)) if mine else None,
-        )
+        self._stand(label, "choices", mine)
+        if setting == "peer-messaging":
+            self._changed()
 
     def inherited(self, label: str) -> dict[str, str]:
         """Return the choices ``label`` takes from its ancestors, nearest winning.
@@ -279,28 +411,32 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """
         found: dict[str, str] = {}
         above = self._members[label].parent
-        while above is not None:
+        while above is not None and above in self._members:
             for setting, value in self.choices.get(above, {}).items():
                 found.setdefault(setting, value)
             above = self._members[above].parent
         return found
 
-    def label_for(self, parent: str | None) -> str:
+    def child_label(self, parent: str | None) -> str:
         """Return the first free label for a child of ``parent``.
 
         Args:
           parent: Who spawns; ``None`` for a root.
 
         Returns:
-          label: ``<parent>_<n>`` for the least free ``n``, or ``Agent``.
+          label: ``<parent>_<n>`` for the least free ``n``, or ``Agent``; an
+            outside parent is named by its label there, without its machine.
 
         """
         if parent is None:
             return "Agent"
+        base = (
+            (parent.rpartition("@")[0] or parent) if parent in self._outside else parent
+        )
         n = 0
-        while f"{parent}_{n}" in self._members:
+        while self._reachable(f"{base}_{n}"):
             n += 1
-        return f"{parent}_{n}"
+        return f"{base}_{n}"
 
     def leave(self, label: str) -> Agent:
         """Remove ``label`` from the team; return its agent, still open.
@@ -320,6 +456,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         observers = member.agent.runtime.observers
         if member.dun in observers:
             observers.remove(member.dun)
+        self._changed()
         return member.agent
 
     def parent(self, label: str) -> str | None:
@@ -364,7 +501,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             for child in self.children(by):
                 below.extend([child, *self.resolve("descendants", by=child)])
             return below
-        return [name] if name in self._members else []
+        return [name] if self._reachable(name) else []
 
     def watch(self, watcher: str, watched: str, *, journal: str | None = None) -> None:
         """Make ``watcher`` the ``parent``, by name, of the root ``watched``.
@@ -403,17 +540,17 @@ class Team(Mapping[str, "Agent"], AsyncResource):
 
         Args:
           sender: Who sends.
-          recipient: A member, or ``user``.
+          recipient: A member, an outside member, or ``user``.
           content: What it says.
 
         Raises:
           ValueError: ``recipient`` is no member, or ``user`` when no one shows it.
 
         """
-        self.book(sender, recipient=recipient, content=content)
-        self._deliver(sender, recipient=recipient, content=content)
+        kind = self.book(sender, recipient=recipient, content=content)
+        self._deliver(sender, recipient=recipient, content=content, kind=kind)
 
-    def book(self, sender: str, recipient: str, content: str) -> None:
+    def book(self, sender: str, recipient: str, content: str) -> MessageKind:
         """Keep the books for ``content``, sent but not yet delivered.
 
         A message to one the sender owes a reply is that reply, and settles it;
@@ -422,64 +559,115 @@ class Team(Mapping[str, "Agent"], AsyncResource):
 
         Args:
           sender: Who sends.
-          recipient: A member, or ``user``.
+          recipient: A member, an outside member, or ``user``.
           content: What it says.
+
+        Returns:
+          kind: How it was booked; ``tell`` for one to ``user`` or oneself.
 
         Raises:
           ValueError: ``recipient`` is no member, or ``user`` when no one shows it.
 
         """
+        if "#" in recipient and not self.peer_messaging(sender):
+            raise ValueError("Cross-session peer messaging is disabled for this agent.")
         self._check(recipient)
         owed = self._owed.get(sender, {})
         if recipient in owed:
             del owed[recipient]
             self._book(sender)
-        elif recipient not in ("user", sender):
-            self._owed.setdefault(recipient, {})[sender] = _head(content)
-            self._book(recipient)
+            return "reply"
+        if "user" in (sender, recipient) or recipient == sender:
+            return "tell"
+        self._request(recipient, creditor=sender, content=content)
+        return "ask"
 
-    def deliver(self, sender: str, recipient: str, content: str) -> None:
+    def deliver(
+        self,
+        sender: str,
+        recipient: str,
+        content: str,
+        *,
+        kind: MessageKind,
+    ) -> None:
         """Put ``content``, already booked, before ``recipient``.
 
         Args:
           sender: Who sent it.
-          recipient: A member, or ``user``.
+          recipient: A member, an outside member, or ``user``.
           content: What it says.
+          kind: How ``book`` booked it.
 
         Raises:
           ValueError: ``recipient`` is no member, or ``user`` when no one shows it.
 
         """
         self._check(recipient)
-        self._deliver(sender, recipient=recipient, content=content)
+        self._deliver(sender, recipient=recipient, content=content, kind=kind)
 
     def ask(self, debtor: str, content: str) -> None:
         """Note that the user asked ``debtor`` ``content``: it owes ``user`` a reply."""
-        self._owed.setdefault(debtor, {})["user"] = _head(content)
-        self._book(debtor)
+        self._request(debtor, creditor="user", content=content)
 
     def owes(self, label: str) -> dict[str, str]:
         """Return whom ``label`` owes a reply, each with the first words asked."""
         return dict(self._owed.get(label, {}))
 
-    def answer(self, label: str, content: str) -> None:
-        """Send ``content`` to each one ``label`` owes, settling every debt."""
+    def answer(
+        self,
+        label: str,
+        content: str,
+        *,
+        heard: Collection[str] = (),
+    ) -> None:
+        """Send ``content`` to each one ``label`` owes, settling every debt.
+
+        Args:
+          label: The debtor.
+          content: The answer.
+          heard: Creditors told another way, settled without it.
+
+        """
         owed = self._owed.pop(label, {})
         if owed:
             self._book(label)
         for creditor in owed:
-            self._deliver(label, creditor, content)
+            if creditor not in heard:
+                self._deliver(label, creditor, content, kind="reply")
 
     def tell(self, sender: str, recipient: str, content: str) -> None:
         """Deliver ``content`` as news: no request, so no one owes a reply.
 
         Args:
           sender: Who it is about.
-          recipient: A member.
+          recipient: A member, or an outside member.
           content: What it says.
 
         """
-        self._deliver(sender, recipient, content)
+        self._deliver(sender, recipient, content, kind="tell")
+
+    # A note of the team's, never a message from ``recipient``: the agent it was for
+    # never saw it, so it must not read as that agent's answer.
+    def refuse(self, sender: str, recipient: str, why: str) -> None:
+        """Tell ``sender`` its message to ``recipient`` did not arrive, and why.
+
+        Args:
+          sender: The member that sent it; one no longer here is told nothing.
+          recipient: Whom it was for, through a link or the default relay.
+          why: Why it did not arrive.
+
+        """
+        member = self._members.get(sender)
+        if member is None:
+            return
+        # What it asked is not owed: it was never received.
+        self._owed.get(recipient, {}).pop(sender, None)
+        member.agent.runtime.push(
+            SystemMessage(
+                content=f"Your message to {recipient} was not delivered: {why}",
+                subtype="nudge",
+            ),
+        )
 
     def wake(self, addressed: str) -> None:
         """Nudge each agent still owing, the first time the user says anything.
@@ -492,21 +680,27 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             return
         self._woken = True
         for label, owed in list(self._owed.items()):
-            if owed and label != addressed:
+            if owed and label != addressed and label in self._members:
                 self._members[label].dun.nudge(owed)
 
-    def _book(self, debtor: str) -> None:
-        """Stand what ``debtor`` owes in its journal, so a resume still owes it."""
-        owed = self._owed.get(debtor, {})
-        self._members[debtor].agent.session.stand(
-            "owed",
-            UncategorizedRecord(kind="owed", payload=dict(owed)) if owed else None,
-        )
-
     def can_spawn(self, label: str) -> bool:
-        """Return whether ``label`` may spawn a child under its depth cap."""
-        member = self._members[label]
-        return member.max_depth is None or member.depth < member.max_depth
+        """Return whether ``label`` may spawn a child under its depth cap.
+
+        Args:
+          label: A member, or an outside member, whose own team's cap allowed
+            the call.
+
+        Returns:
+          allowed: Whether a child may join under it.
+
+        Raises:
+          KeyError: ``label`` is neither a member nor an outside member.
+
+        """
+        if label in self._outside:
+            return True
+        generations = self._members[label].generations
+        return generations is None or generations > 0
 
     def standing(self, label: str) -> list[ChildSpec]:
         """Return the persistent children ``label``'s journal says to start again.
@@ -575,9 +769,10 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             watched = self.watched(label)
             if watched is not None:
                 self._members[watched].agent.session.stand(_watch_key(label), None)
-        member = self._members.pop(label)
-        self._forget(label)
-        if withdraw and member.closing is not None and member.parent is not None:
+        member = self._members[label]
+        _ = self.leave(label)
+        # An outside parent's journal, on its own machine, stands nothing for it.
+        if withdraw and member.closing is not None and member.parent in self._members:
             self._members[member.parent].agent.session.stand(_key(label), None)
         if member.closing is not None:
             await member.closing.aclose()
@@ -594,22 +789,73 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         self.choices.pop(label, None)
         self.awaited.discard(label)
 
+    def _request(self, debtor: str, *, creditor: str, content: str) -> None:
+        """Book that ``debtor`` owes ``creditor`` a reply to ``content``."""
+        self._owed.setdefault(debtor, {})[creditor] = _head(content)
+        self._book(debtor)
+
+    # An outside member's debts stand in its own team's journals.
+    def _book(self, debtor: str) -> None:
+        """Stand what ``debtor`` owes in its journal, so a resume still owes it."""
+        if debtor in self._members:
+            self._stand(debtor, "owed", self._owed.get(debtor) or {})
+
+    def _stand(self, label: str, kind: str, held: dict[str, str]) -> None:
+        """Stand ``held`` in ``label``'s journal under ``kind``; nothing held withdraws it."""
+        self._members[label].agent.session.stand(
+            kind,
+            UncategorizedRecord(kind=kind, payload=dict(held)) if held else None,
+        )
+
+    def _reachable(self, label: str) -> bool:
+        """Return whether ``label`` is a member, or an outside member."""
+        return label in self._members or label in self._outside
+
     def _check(self, recipient: str) -> None:
         """Raise ``ValueError`` unless ``recipient`` can be reached."""
-        if recipient != "user" and recipient not in self._members:
-            raise ValueError(f"Unknown agent {recipient!r}. Active: {sorted(self)}")
+        if (
+            recipient != "user"
+            and recipient not in self._members
+            and self._relay(recipient) is None
+        ):
+            active = sorted([*self, *self._outside])
+            # A ``#`` label goes by the relay, so one that reaches here names no session.
+            guess = (
+                ""
+                if self.relay is None
+                else f". Did you mean '{recipient}#N', the agent of session N?"
+            )
+            raise ValueError(f"Unknown agent {recipient!r}. Active: {active}{guess}")
         if recipient == "user" and self.to_user is None:
             raise ValueError("No user is watching; there is no one to tell.")
 
-    def _deliver(self, sender: str, recipient: str, content: str) -> None:
-        """Put ``content`` before ``recipient``: the user, or a member's inbox."""
+    def _relay(self, label: str) -> Relay | None:
+        """Return what carries a message to ``label``: its own link, else the default."""
+        relay = self._outside.get(label)
+        if relay is None and "#" in label and label not in self._members:
+            return self.relay
+        return relay
+
+    def _deliver(
+        self,
+        sender: str,
+        recipient: str,
+        content: str,
+        *,
+        kind: MessageKind,
+    ) -> None:
+        """Put ``content`` before ``recipient``: the user, a member's inbox, or a relay."""
         if recipient == "user":
             if self.to_user is not None:
                 self.to_user(sender, content)
             return
+        relay = self._relay(recipient)
+        if relay is not None:
+            relay.send(sender=sender, recipient=recipient, content=content, kind=kind)
+            return
         # Only members are owed or sent to: one that leaves is forgotten as it goes.
         self._members[recipient].agent.runtime.push(
-            AgentToAgentMessage(sender=sender, recipient=recipient, content=content),
+            AgentMessage(sender=sender, recipient=recipient, content=content),
         )
 
 
@@ -624,11 +870,16 @@ class _Dun:
     # Whether the model answered since the last idle: an idle without is no stop.
     _worked: bool = field(default=False, repr=False)
     _last_call: ToolCall | None = field(default=None, repr=False)
+    # Whether the turn ended cancelled, its cause, a halt or a clear, still untold.
+    _cut_short: bool = field(default=False, repr=False)
 
     def __call__(self, event: types.RuntimeEvent) -> None:
         """Nudge, answer for the agent, or tell its parent, as ``event`` calls for."""
-        if isinstance(event, types.ModelResponseComplete):
-            records = event.response.records
+        ended = (
+            event.outcome if isinstance(event, types.ModelResponseCompleted) else None
+        )
+        if isinstance(ended, Succeeded):
+            records = ended.value.records
             said = "".join(
                 r.content or "" for r in records if isinstance(r, AssistantMessage)
             )
@@ -640,56 +891,78 @@ class _Dun:
             self._worked = True
             return
         if isinstance(event, UserMessage) or (
-            isinstance(event, AgentToAgentMessage) and event.sender == "user"
+            isinstance(event, AgentMessage) and event.sender == "user"
         ):
             self.team.wake(self.label)
             return
         owed = self.team.owes(self.label)
-        if isinstance(event, types.ModelResponseError):
-            self._ended(f"[{self.label} failed] {describe(event.exception)}", owed)
-        elif isinstance(event, types.ModelResponseCancelled):
-            self._ended(f"[{self.label} halted]", owed)
-        # The run goes on after the wait: nothing it owes is answered for it.
-        elif isinstance(event, types.ModelCallSuspended) and event.opens_a_quota_wait:
+        stopped = event.outcome if isinstance(event, ModelIdle) else None
+        if isinstance(stopped, Failed):
+            self._ended(
+                f"[{self.label} failed] {describe(stopped.exception)}",
+                owed,
+                heard=self._fed(),
+            )
+        # A turn ends cancelled before the runtime says what cancelled it.
+        elif isinstance(stopped, Cancelled):
+            self._cut_short = True
+        elif self._cut_short and isinstance(
+            event,
+            (types.ModelHaltCompleted, types.SessionClearCompleted),
+        ):
+            self._cut_short = False  # pragma: no mutate[truthiness] -- Only the `and` in the `elif` above reads it, as a truth value.
+            how = "halted" if isinstance(event, types.ModelHaltCompleted) else "cleared"
+            self._ended(f"[{self.label} {how}]", owed, heard=self._fed())
+        # The run goes on after the wait: nothing it owes is answered for it. No
+        # spawn's result tells of the wait, so a spawned child's parent is told too.
+        elif (
+            isinstance(event, types.ModelResponseSuspended) and event.opens_a_quota_wait
+        ):
             self._tell_parent(
-                f"[{self.label} waiting until {local_time(event.until)}]"
+                f"[{self.label} waiting until {local_time(event.retry_at)}]"
                 f" {describe(event.exception)}",
                 owed,
+                spawn_tells=False,  # pragma: no mutate[truthiness] -- Only `if spawn_tells and` reads it, as a truth value.
             )
-        elif isinstance(event, types.AgentIdle) and self._worked:
-            # pragma: no mutate start -- only its truth is read; None is as false.
-            self._worked = False
-            # pragma: no mutate end
+        elif isinstance(event, AgentIdle) and self._worked:
+            self._worked = False  # pragma: no mutate[truthiness] -- Only the `and` in the `elif` above reads it, as a truth value.
             last, self._last_call = self._last_call, None
             self._idled(owed, last)
 
     def nudge(self, owed: dict[str, str]) -> None:
-        """Wake the agent with whom it owes a reply, in a note only it sees.
+        """Nudge a debtor permitted to reply; otherwise answer with the failure.
 
         Args:
           owed: Each creditor, with the first words it asked.
 
         """
+        agent = self.team[self.label]
+        if "AgentSend" not in agent.tools or (
+            agent.runtime.allowed is not None
+            and "AgentSend" not in agent.runtime.allowed
+        ):
+            # No feed says why no reply comes: a watcher hears this too.
+            self._ended(
+                f"[{self.label} failed] it has no AgentSend to reply with",
+                owed,
+                heard=(),
+            )
+            return
         asked = "; ".join(f"{c} ({what!r})" for c, what in owed.items())
-        self.team[self.label].runtime.push(
-            types.Nudge(
+        agent.runtime.push(
+            SystemMessage(
                 content=f"You owe a reply to: {asked}. Answer each message"
                 " with AgentSend. Do not acknowledge this note.",
+                subtype="nudge",
             ),
         )
 
     # A debtor is nudged at every idle until it replies; only one that cannot reply,
-    # having no AgentSend, is answered for, with the error.
+    # having no permitted AgentSend, is answered for, with the error.
     def _idled(self, owed: dict[str, str], last: ToolCall | None) -> None:
-        """Nudge a debtor, or answer for one without AgentSend; else tell its parent."""
-        if owed and "AgentSend" in self.team[self.label].tools:
-            self.nudge(owed)
-            return
+        """Nudge a debtor, or answer for one unable to reply; else tell its parent."""
         if owed:
-            self._ended(
-                f"[{self.label} failed] it has no AgentSend to reply with",
-                owed,
-            )
+            self.nudge(owed)
             return
         said, self._said = self._said, ""
         if not (
@@ -700,18 +973,40 @@ class _Dun:
             self._tell_parent(f"[{self.label} is idle] {said}".rstrip(), owed)
 
     # The runtime then waits for the user, so no idle follows to end the run.
-    def _ended(self, said: str, owed: dict[str, str]) -> None:
-        """Answer each creditor, and tell the parent, that the run ended so."""
+    def _ended(
+        self,
+        said: str,
+        owed: dict[str, str],
+        *,
+        heard: Collection[str],
+    ) -> None:
+        """Answer each creditor not in ``heard``, and tell the parent, that the run ended so."""
         self._said = ""
         self._last_call = None
         if owed:
-            self.team.answer(self.label, said)
+            self.team.answer(self.label, said, heard=heard)
         self._tell_parent(said, owed)
 
-    def _tell_parent(self, said: str, owed: dict[str, str]) -> None:
+    def _fed(self) -> tuple[str, ...]:
+        """Return the watcher whose feed tells it how this agent stopped; none if unwatched."""
+        team = self.team
+        watcher = team.above(self.label) if team.parent(self.label) is None else None
+        if watcher is None or not team.watching.get(watcher, False):
+            return ()
+        return (watcher,)
+
+    def _tell_parent(
+        self,
+        said: str,
+        owed: dict[str, str],
+        *,
+        spawn_tells: bool = True,
+    ) -> None:
         """Tell the parent ``said``, unless it was answered, or a spawn tells it."""
         parent = self.team.parent(self.label)
-        if parent is None or parent in owed or self.label in self.team.awaited:
+        if parent is None or parent in owed:
+            return
+        if spawn_tells and self.label in self.team.awaited:
             return
         self.team.tell(self.label, parent, said)
 
@@ -765,9 +1060,8 @@ class _Member:
 
     agent: Agent
     parent: str | None
-    depth: int
-    max_depth: int | None
-    """The deepest any descendant may be; ``None`` for no cap."""
+    generations: int | None
+    """How many generations may follow it; ``None`` for no cap."""
 
     closing: AsyncExitStack | None
     """What closes a persistent child; ``None`` for one its spawner closes."""
@@ -792,32 +1086,22 @@ class _Precedence:
     Args:
       agent: The agent whose model it moves.
       catalog: Where each login's provider is built.
-      quota_wait_sec: A wait longer than this, its window unnamed, is a spent
-        quota, not a throttle.
-      untold_reset_sec: How long a window that named no reset stays spent.
 
     """
 
-    def __init__(
-        self,
-        agent: Agent,
-        *,
-        catalog: ModelCatalog,
-        quota_wait_sec: float = 300.0,
-        untold_reset_sec: float = 3_600.0,
-    ) -> None:
+    quota_wait_sec: ClassVar[float] = 300.0
+    """A wait longer than this, its window unnamed, is a spent quota, not a throttle."""
+
+    untold_reset_sec: ClassVar[float] = 3_600.0
+    """How long a window that named no reset stays spent."""
+
+    def __init__(self, agent: Agent, *, catalog: ModelCatalog) -> None:
         self._agent = agent
         self._catalog = catalog
-        self._quota_wait_sec = quota_wait_sec
-        self._untold_reset_sec = untold_reset_sec
-        # The login the model signs in as, and what it was taken from: a switch
-        # the user made since, of provider or account, starts it over.
-        self._serving = agent.account or "default"
-        self._chosen = (agent.account, agent.model.provider.name)
-        # Logins whose provider would not serve the model this session.
-        self._unserved: set[str] = set()
+        # ``None`` until the first call takes up the user's choice.
+        self._seat: _Seat | None = None
         # Whether a call has been made: a session's first move is no news.
-        self._started = False
+        self._started = False  # pragma: no mutate[truthiness] -- Only `not` and `or` read it, as truth values.
 
     async def before_call(self, turn_start: bool) -> None:
         """Move to the first login with quota left: off a spent one, or at a turn's start.
@@ -826,82 +1110,94 @@ class _Precedence:
           turn_start: Whether the call is the turn's first.
 
         """
-        logins = self._logins()
-        if logins is None:
+        taken = self._logins()
+        if taken is None:
             return
+        logins, seat = taken
         # Only a turn's call starts the session: a compaction before it must not
         # spend the start's one quiet move.
         quiet = turn_start and not self._started
         self._started = self._started or turn_start
-        ranked = await asyncio.to_thread(self._ranked, logins, now=time.time())
+        ranked = await asyncio.to_thread(self._ranked, logins, seat, now=time.time())
         # A login in use but signed out is not ranked; its failure moves it on.
-        spent = dict(ranked).get(self._serving)
-        want = next((a for a, s in ranked if s is None), None)
+        spent = dict(ranked).get(seat.serving)
+        want = _first_live(ranked)
+        if want is None and self._agent.runtime.recheck_quota:
+            await logins.clear_spent(
+                seat.serving,
+                model=self._agent.model.capability.model_id,
+            )
+            return
         if not turn_start and spent is None:
             return
-        if want is None or want == self._serving:
+        if want is None or want == seat.serving:
             return
         if spent is None:
-            await self._move(logins, quiet=quiet)
+            await self._move(logins, seat, quiet=quiet)
         else:
             await self._move(
                 logins,
+                seat,
                 window=spent.window,
                 until=spent.until,
                 quiet=quiet,
             )
 
-    async def after_failure(self, exc: BaseException) -> float | None:
+    async def after_failure(self, exc: BaseException) -> Mapping[str, datetime]:
         """Move off a login that spent a window, or that a move found signed out.
 
         Args:
           exc: Why the model in use failed its call.
 
         Returns:
-          wake: With every login spent, when the first resets, which the call
-            waits for; else ``None``.
+          resets: With every login spent, when each resets; the call waits for
+            the first. Empty otherwise.
 
         """
-        logins = self._logins()
-        if logins is None:
-            return None
+        none: dict[str, datetime] = {}
+        taken = self._logins()
+        if taken is None:
+            return none
+        logins, seat = taken
         now = time.time()
-        if isinstance(exc, AuthError) and self._serving != self._chosen_login():
-            await logins.sign_out(self._serving)
+        if isinstance(exc, AuthError) and seat.serving != self._chosen_login():
+            await logins.sign_out(seat.serving)
             window, until = "signed out", 0.0
         elif isinstance(exc, RateLimitedError) and (
-            exc.limit or exc.retry_after_sec > self._quota_wait_sec
+            exc.limit or exc.retry_after_sec > self.quota_wait_sec
         ):
-            until = now + (exc.retry_after_sec or self._untold_reset_sec)
+            until = now + (exc.retry_after_sec or self.untold_reset_sec)
             window = exc.limit
             model = self._agent.model.capability.model_id
             await logins.spend(
-                self._serving,
+                seat.serving,
                 Spent(window=window, model=model, until=until),
             )
         else:
-            return None
-        if await self._move(logins, window=window, until=until):
-            return None
-        resets = await asyncio.to_thread(self._resets, logins, now=now)
-        if not resets:
-            return None
-        self._agent.runtime.publish(
-            types.LoginsSpent(provider=self._agent.model.provider.name, resets=resets),
-        )
-        return resets[0][1]
+            return none
+        if await self._move(logins, seat, window=window, until=until):
+            return none
+        return await asyncio.to_thread(self._resets, logins, seat, now=now)
 
-    def _logins(self) -> Logins | None:
-        """Return the provider's logins, the user's switches since taken up; else ``None``."""
+    # A model the user picks is theirs: one from the catalog signs in as their
+    # account, whatever login the one it replaced had moved to.
+    def _logins(self) -> tuple[Logins, _Seat] | None:
+        """Return the provider's logins and seat, a switch since taken up; else ``None``."""
         provider = self._agent.model.provider
-        if not isinstance(provider, HasLogin):
+        if not isinstance(provider, HasLogins):
             return None
-        chosen = (self._agent.account, provider.name)
-        if chosen != self._chosen:
-            self._chosen = chosen
-            self._serving = self._chosen_login()
-            self._unserved.clear()
-        return provider.logins
+        seat = self._seat
+        if (
+            seat is None
+            or seat.account != self._agent.account
+            or seat.provider is not provider
+        ):
+            seat = self._seat = _Seat(
+                account=self._agent.account,
+                provider=provider,
+                serving=self._chosen_login(),
+            )
+        return provider.logins, seat
 
     def _chosen_login(self) -> str:
         return self._agent.account or "default"
@@ -909,28 +1205,36 @@ class _Precedence:
     def _ranked(
         self,
         logins: Logins,
+        seat: _Seat,
         *,
         now: float,
     ) -> tuple[tuple[str, Spent | None], ...]:
         """Return the logins to try, the one chosen first, as one read of the ledger has them."""
         model = self._agent.model.capability.model_id
         ranked = logins.ranked(model, now=now, first=self._agent.account)
-        return tuple((a, s) for a, s in ranked if a not in self._unserved)
+        return tuple((a, s) for a, s in ranked if a not in seat.unserved)
 
-    def _resets(self, logins: Logins, *, now: float) -> tuple[tuple[str, float], ...]:
-        """Return each login's reset, soonest first."""
+    def _resets(
+        self,
+        logins: Logins,
+        seat: _Seat,
+        *,
+        now: float,
+    ) -> dict[str, datetime]:
+        """Return each spent login's reset, soonest first."""
         resets = (
-            (account, spent.until)
-            for account, spent in self._ranked(logins, now=now)
+            (account, datetime.fromtimestamp(spent.until, UTC))
+            for account, spent in self._ranked(logins, seat, now=now)
             if spent is not None
         )
-        return tuple(sorted(resets, key=lambda reset: reset[1]))
+        return dict(sorted(resets, key=lambda reset: reset[1]))
 
-    # The same provider, model and choices; a login that cannot is passed over for the
-    # session.
+    # The same provider, model and choices, so no settings cached for another model
+    # apply; a login that cannot is passed over until the user switches.
     async def _move(
         self,
         logins: Logins,
+        seat: _Seat,
         *,
         window: str = "",
         until: float = 0.0,
@@ -941,18 +1245,20 @@ class _Precedence:
         current = agent.model
         provider = current.provider.name
         while True:
-            ranked = await asyncio.to_thread(self._ranked, logins, now=time.time())
-            account = next((a for a, s in ranked if s is None), None)
-            if account is None:
-                return False
-            if account == self._serving:
+            ranked = await asyncio.to_thread(
+                self._ranked,
+                logins,
+                seat,
+                now=time.time(),
+            )
+            account = _first_live(ranked)
+            if account is None or account == seat.serving:
                 return False
             try:
                 agent.model = await successor(
                     self._catalog.signed_in(provider, account=account).__getitem__,
                     current.capability.model_id,
                     current=current,
-                    model_cache=agent.model_cache,
                 )
             except ValueError:
                 logger.warning(
@@ -961,20 +1267,43 @@ class _Precedence:
                     account,
                     exc_info=True,
                 )
-                self._unserved.add(account)
+                seat.unserved.add(account)
                 continue
-            if quiet:
-                self._serving = account
-                return True
-            agent.runtime.publish(
-                types.LoginSwitched(
-                    provider=provider,
-                    was=self._serving,
-                    now=account,
-                    window=window,
-                    until=until,
-                    first=ranked[0][0],
-                ),
-            )
-            self._serving = account
+            if not quiet:
+                agent.runtime.publish(
+                    types.LoginSwitched(
+                        provider=provider,
+                        from_login=seat.serving,
+                        to_login=account,
+                        spent_window=window,
+                        spent_window_resets_at=datetime.fromtimestamp(until, UTC)
+                        if until
+                        else None,
+                        first_login_in_order=ranked[0][0],
+                    ),
+                )
+            seat.serving = account
+            seat.provider = agent.model.provider
             return True
+
+
+@dataclass(slots=True, kw_only=True)
+class _Seat:
+    """The login a model signs in as, for the account the user chose."""
+
+    account: str | None
+    """The account the user chose; ``None`` for the default."""
+
+    provider: Provider
+    """The provider the model is on: the user's pick, or the one a move signed in."""
+
+    serving: str
+    """The login the model signs in as."""
+
+    unserved: set[str] = field(default_factory=set[str])
+    """Logins whose provider would not serve the model, passed over for the seat."""
+
+
+def _first_live(ranked: tuple[tuple[str, Spent | None], ...]) -> str | None:
+    """Return the first login in ``ranked`` with quota left; ``None`` if none has."""
+    return next((a for a, s in ranked if s is None), None)

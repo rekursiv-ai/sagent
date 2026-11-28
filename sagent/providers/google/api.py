@@ -13,16 +13,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, override
 
-import asyncio
 import contextlib
 import os
 
 from treekle import from_plain, json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError, RetryableError
+from sagent.model.exceptions import AuthError, DisconnectedError
 from sagent.providers import google
 from sagent.providers.google import wire
 from sagent.providers.resources import SharedResources
+from sagent.providers.retry import account_key, retried
 from sagent.providers.table import HasModels
 from sagent.providers.types import ProviderCategory
 from sagent.types import AsyncResource
@@ -34,10 +34,11 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from sagent.journal.types import Attachment
     from sagent.model.capability import ModelCapability, ModelSettings
     from sagent.model.types import Request, Response, TextChunk
-    from sagent.providers.types import ProviderSharedResources, UsageWindow
-    from sagent.session.types import Attachment
+    from sagent.providers.table import ModelTable
+    from sagent.providers.types import ProviderResources, UsageWindow
 else:
     from wrapt import lazy_import
 
@@ -57,6 +58,11 @@ class Google(HasModels, AsyncResource):
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
+      api_key: The API key; empty reads Google's environment variables.
+      base_url: The endpoint, up to and including its version (``/v1beta``);
+        empty reads ``base_url_variable``, then uses Google's Generative
+        Language API.
+      models: A caller's priced model catalog; ``None`` uses the shipped catalog.
 
     """
 
@@ -66,15 +72,26 @@ class Google(HasModels, AsyncResource):
     display_name: ClassVar[str] = "Google Gemini"
     category: ClassVar[ProviderCategory] = "api"
 
+    # Google's SDK names it, but holds the origin there and adds the version
+    # itself; here it holds what ``base_url`` holds.
+    base_url_variable: ClassVar[str] = "GOOGLE_GEMINI_BASE_URL"
+    """The environment variable overriding the endpoint, if any."""
+
     def __init__(
         self,
         *,
         name: str = "",
-        resources: ProviderSharedResources | None = None,
+        resources: ProviderResources | None = None,
+        api_key: str = "",
+        base_url: str = "",
+        models: ModelTable | None = None,
     ) -> None:
         self._name = name or self.section
         self._owns_resources = resources is None
         self._resources = SharedResources() if resources is None else resources
+        self._api_key = api_key
+        self._base_url = base_url
+        self._models = models
 
     @property
     def name(self) -> str:
@@ -82,7 +99,7 @@ class Google(HasModels, AsyncResource):
         return self._name
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         return self._resources
 
@@ -91,12 +108,29 @@ class Google(HasModels, AsyncResource):
         """Return ``()``: Gemini reports no rate-limit windows."""
         return ()
 
+    def gate_key(self, model: str) -> str:
+        """Return the key every call to ``model`` on this account is paced by.
+
+        Args:
+          model: The model called, as the catalog names it.
+
+        Returns:
+          key: As ``account_key`` makes it, for this API key and endpoint.
+
+        """
+        return account_key(
+            self.section,
+            model=model,
+            credential=f"{self._base_url}\0{self._key()}",
+        )
+
     def __getitem__(self, model: str) -> GoogleModel:
-        capability, settings = self.models().resolve(model)
+        table = self.models() if self._models is None else self._models
+        capability, settings = table.resolve(model)
         return GoogleModel(provider=self, capability=capability, settings=settings)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self.models())
+        return iter(self.models() if self._models is None else self._models)
 
     @override
     async def aclose(self) -> None:
@@ -104,12 +138,26 @@ class Google(HasModels, AsyncResource):
             await self._resources.aclose()
 
     async def credentials(self) -> dict[str, str]:
-        """Return the headers that authenticate a request."""
-        # Google's own SDK reads both, the first winning.
-        key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
+        """Return the headers that authenticate a request.
+
+        Returns:
+          headers: The Google API key header.
+
+        """
+        key = self._key()
         if not key:
             raise AuthError("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set.")
         return {"x-goog-api-key": key}
+
+    def _key(self) -> str:
+        """Return the API key given, else the environment's; ``""`` for none."""
+        # Google's own SDK reads both, the first winning.
+        return (
+            self._api_key
+            or os.environ.get("GOOGLE_API_KEY")
+            or os.environ.get("GEMINI_API_KEY")
+            or ""
+        )
 
     async def reauthenticate(self, *, rejected: Mapping[str, str]) -> bool:
         """Renew credentials after a 401; ``False`` when there are none to renew.
@@ -125,9 +173,22 @@ class Google(HasModels, AsyncResource):
         return False
 
     def endpoint(self, method: str, *, model: str) -> str:
-        """Return the URL of ``method`` (``countTokens``) for ``model``."""
-        base = "https://generativelanguage.googleapis.com/v1beta"
-        return f"{base}/models/{model}:{method}"
+        """Return the URL of ``method`` (``countTokens``) for ``model``.
+
+        Args:
+          method: The API method, such as ``streamGenerateContent``.
+          model: The vendor's id of the model.
+
+        Returns:
+          url: Under ``base_url``, else ``base_url_variable``, else Google's API.
+
+        """
+        base = (
+            self._base_url
+            or os.environ.get(self.base_url_variable)
+            or "https://generativelanguage.googleapis.com/v1beta"
+        )
+        return f"{base.rstrip('/')}/models/{model}:{method}"
 
     async def envelope(
         self,
@@ -173,7 +234,7 @@ class Google(HasModels, AsyncResource):
         *,
         model: str,
         request: Request,
-    ) -> AsyncIterator[dict[str, object]]:
+    ) -> AsyncGenerator[dict[str, object]]:
         """Stream the reply to ``body``, retrying a short failure before the first event.
 
         Args:
@@ -191,31 +252,41 @@ class Google(HasModels, AsyncResource):
         """
         url = f"{self.endpoint('streamGenerateContent', model=model)}?alt=sse"
         posted = await self.envelope(body, model=model, request=request)
-        attempt = 0
-        while True:
-            streamed: dict[str, object] | None = None
-            try:
-                async with self._reply(url, body=posted) as response:
-                    async for event in wire.events(response.aiter_lines()):
-                        streamed = event
-                        yield self.unwrap(event)
-                return
-            except RetryableError as failure:
-                # Text the caller already showed cannot be taken back, and a
-                # long wait is the caller's to sit through or not.
-                if (
-                    streamed is not None
-                    or attempt == 4
-                    or failure.retry_after_sec > 30.0
-                ):
-                    raise
-                await asyncio.sleep(max(failure.retry_after_sec, 0.5 * (1 << attempt)))
-                attempt += 1
+        opened: list[AsyncGenerator[dict[str, object]]] = []
+
+        def started() -> AsyncGenerator[dict[str, object]]:
+            opened.append(self._attempt(url, body=posted))
+            return opened[-1]
+
+        try:
+            async for event in retried(
+                started,
+                gate=self.resources.gate,
+                key=self.gate_key(model),
+                recheck_quota=request.recheck_quota,
+            ):
+                yield event
+        finally:
+            # ``retried`` leaves the attempt it is reading open when its caller
+            # stops early; the reply's stream would stay open until collected.
+            for each in opened:
+                await each.aclose()
 
     async def reply(self, url: str, *, body: Mapping[str, object]) -> dict[str, object]:
         """POST ``body`` to ``url`` and return the JSON reply."""
         async with self._reply(url, body=body) as response:
             return json_loads(await response.aread(), dict[str, object])
+
+    async def _attempt(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+    ) -> AsyncGenerator[dict[str, object]]:
+        """Stream one attempt at the reply to ``body``, as events."""
+        async with self._reply(url, body=body) as response:
+            async for event in wire.events(response.aiter_lines()):
+                yield self.unwrap(event)
 
     @contextlib.asynccontextmanager
     async def _reply(
@@ -325,9 +396,14 @@ class GoogleModel(AsyncResource):
         reader = wire.StreamReader(capability=self.capability)
         body = self.encode(request)
         model = self.capability.wire_model_id or self.capability.model_id
-        async for event in self.provider.events(body, model=model, request=request):
-            for chunk in reader.feed(event):
-                yield chunk
+        async with contextlib.aclosing(
+            self.provider.events(body, model=model, request=request),
+        ) as events:
+            async for event in events:
+                for chunk in reader.feed(event):
+                    yield chunk
+                if reader.looping:
+                    break
         yield reader.response()
 
 

@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta, timezone
 from functools import partial
 from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, cast, override
 
+import math
 import re
 
 import pytest
 
+from sagent.agent.agent import Agent
+from sagent.agent.compaction.compactor import SummaryCompactor
+from sagent.journal.types import UserMessage
 from sagent.model.capability import (
     ModelCapability,
     ModelLimits,
@@ -20,16 +25,20 @@ from sagent.model.capability import (
     model_setting_names,
     typed_text,
 )
-from sagent.model.cost import PriceCatalog
+from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
 from sagent.model.exceptions import UnknownModelError, UnknownProviderError
-from sagent.model.scripted import ScriptedModel, ScriptedProvider
+from sagent.model.scripted import ScriptedModel, ScriptedProvider, reply
 from sagent.model.types import Request
+from sagent.providers import catalog as catalog_module
 from sagent.providers.anthropic.api import Anthropic, AnthropicModel
 from sagent.providers.anthropic.cli import AnthropicCLI, AnthropicCLIModel
+from sagent.providers.azure.api import Azure
+from sagent.providers.bedrock.api import Bedrock
 from sagent.providers.catalog import (
     CachedModel,
     ModelCatalog,
     ModelMemory,
+    counterpart,
     default_provider,
     listings,
     recall,
@@ -37,12 +46,14 @@ from sagent.providers.catalog import (
 )
 from sagent.providers.google.api import GoogleModel
 from sagent.providers.google.cli import GoogleCLIModel
-from sagent.providers.openai.compat import OpenAIModel
+from sagent.providers.nvidia.api import NVIDIA
+from sagent.providers.openai.compat import OpenAICompatible, OpenAIModel
+from sagent.providers.replicate.api import Replicate
 from sagent.providers.selfhosted import server
 from sagent.providers.selfhosted.server import SelfHostedModel
 from sagent.providers.table import ModelTable, ModelTags
-from sagent.providers.types import HasLogin
-from sagent.session.types import UserMessage
+from sagent.providers.types import HasLogins
+from sagent.tools.types import ToolContext
 from sagent.types import AsyncResource
 
 
@@ -52,7 +63,7 @@ if TYPE_CHECKING:
     import httpx2
 
     from sagent.providers.catalog import Listed
-    from sagent.providers.types import Model, ProviderSharedResources, UsageWindow
+    from sagent.providers.types import Model, ProviderResources, UsageWindow
 
 
 def test_every_registered_provider_is_built_under_its_name() -> None:
@@ -63,11 +74,39 @@ def test_every_registered_provider_is_built_under_its_name() -> None:
         assert provider.resources is catalog
 
 
-@pytest.fixture
+def test_all_vendor_adapters_are_registered() -> None:
+    expected = {
+        "openrouter",
+        "deepseek",
+        "zai",
+        "xai",
+        "mistral",
+        "groq",
+        "cerebras",
+        "together",
+        "fireworks",
+        "deepinfra",
+        "cohere",
+        "perplexity",
+        "nvidia",
+        "huggingface",
+        "bedrock",
+        "azure",
+        "vertex",
+        "cloudflare",
+        "replicate",
+        "ollama",
+        "lmstudio",
+    }
+    assert expected <= ModelCatalog().factories.keys()
+
+
+@pytest.fixture(params=[listed.section for listed in listings()])
 def rows(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> list[tuple[str, ModelCapability]]:
-    """Return every catalog row, as ``provider/model``, with its capability.
+    """Return each provider's rows, as ``provider/model``, with their capabilities.
 
     SelfHosted reads its window from the model's config on the Hub, which took
     2.5s; the window it states is not what these tests check.
@@ -79,12 +118,9 @@ def rows(
 
     monkeypatch.setattr(server, "_window", stated)
     catalog = ModelCatalog()
-    return [
-        (f"{name}/{model}", provider[model].capability)
-        for name in catalog.factories
-        for provider in (catalog[name],)
-        for model in provider
-    ]
+    name = cast(str, request.param)
+    provider = catalog[name]
+    return [(f"{name}/{model}", provider[model].capability) for model in provider]
 
 
 def test_every_row_offers_the_effort_it_starts_at(
@@ -108,26 +144,41 @@ def test_every_row_starts_at_the_size_its_prices_name(
         row: default.context_size
         for row, capability in rows
         if (default := capability.default).context_size
-        != capability.prices[default.service_tier, default.context_size.context_name]
+        != capability.prices[default.context_size.context_name]
     }
     assert unresolved == {}
 
 
-def test_every_row_says_what_a_reply_past_its_window_does(
+def test_every_row_budgets_replies_with_its_documented_context_limits(
+    tmp_path: Path,
     rows: list[tuple[str, ModelCapability]],
 ) -> None:
-    """Truncated, or the request rejected: unknown caps every reply needlessly."""
-    unknown = sorted(
-        row
-        for row, capability in rows
-        if capability.limits.truncates_at_context is None
-    )
-    assert unknown == []
+    """Cap replies in known windows unless server-side truncation is verified."""
+    for row, capability in rows:
+        limits = capability.limits
+        used = max(1, limits.max_request_tokens - 1)
+        model = ScriptedProvider(capability=capability)["scripted"]
+        agent = Agent(
+            model=model,
+            system_prompt="",
+            tool_context=ToolContext(cwd=tmp_path),
+        )
+        agent.runtime.tape.append_history(reply(tokens=TokenCount(request=used)))
+        room = SummaryCompactor(agent).reply_room()
+        if limits.truncates_at_context is True or limits.max_request_tokens <= 0:
+            assert room == 0, row
+        else:
+            remaining = max(1, limits.context_tokens * 95 // 100 - used)
+            assert room == remaining, row
+            response = Request(max_response_tokens=room).response_tokens(limits)
+            assert 0 < response <= remaining, row
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("section", [listed.section for listed in listings()])
 async def test_every_setting_a_row_offers_changes_what_is_sent(
     monkeypatch: pytest.MonkeyPatch,
+    section: str,
 ) -> None:
     """A value that changes nothing sent is a label: ``anthropic-cli`` once said
     ``nothink`` while ``claude`` thought at its own medium.
@@ -140,31 +191,33 @@ async def test_every_setting_a_row_offers_changes_what_is_sent(
     request = Request(system=("Be terse.",), records=(UserMessage(content="hi"),))
     catalog = ModelCatalog()
     unsent: list[str] = []
-    for name in catalog.factories:
-        provider = catalog[name]
-        for model_name in provider:
-            model = provider[model_name]
-            capability = model.capability
-            plural: dict[ModelSettingName, tuple[object, ...]] = {
-                f: v
-                for f in model_setting_names()
-                if len(v := capability.values(f)) > 1
-            }
-            committed = capability.default
-            for field, values in plural.items():
-                committed = committed.with_value(field, values[-1])
-            for field, values in plural.items():
-                sent: dict[object, set[str]] = {value: set[str]() for value in values}
-                for base in (capability.default, committed):
-                    for value in values:
-                        model.settings = base.with_value(field, value)
-                        sent[value].add(await _sent(model, request))
-                same = [
-                    v for v in values if sum(sent[v] == s for s in sent.values()) > 1
-                ]
-                if same:
-                    unsent.append(f"{name}/{model_name} {field}: {same}")
-            await model.aclose()
+    provider = catalog[section]
+    for model_name in provider:
+        model = provider[model_name]
+        capability = model.capability
+        plural: dict[ModelSettingName, tuple[object, ...]] = {
+            f: v for f in model_setting_names() if len(v := capability.values(f)) > 1
+        }
+        committed = capability.default
+        for field, values in plural.items():
+            committed = committed.with_value(field, values[-1])
+        for field, values in plural.items():
+            sent: dict[object, set[str]] = {value: set[str]() for value in values}
+            for base in (capability.default, committed):
+                for value in values:
+                    model.settings = capability.with_choices(base, {field: value})
+                    # The compaction setting is sent on a compaction's request,
+                    # which asks the API to summarize when it is ``provider``.
+                    asked = replace(
+                        request,
+                        summarize=field == "compaction"
+                        and model.settings.compaction == "provider",
+                    )
+                    sent[value].add(await _sent(model, asked))
+            same = [v for v in values if sum(sent[v] == s for s in sent.values()) > 1]
+            if same:
+                unsent.append(f"{section}/{model_name} {field}: {same}")
+        await model.aclose()
     await catalog.aclose()
     assert unsent == []
 
@@ -181,8 +234,42 @@ def test_a_section_name_builds_its_provider_class(name: str, kind: type) -> None
 
 
 @pytest.mark.parametrize("section", [listed.section for listed in listings()])
-def test_every_listed_provider_names_the_models_it_serves(section: str) -> None:
-    assert list(ModelCatalog()[section])
+def test_every_listed_provider_names_models_or_requires_deployment_configuration(
+    section: str,
+) -> None:
+    provider = ModelCatalog()[section]
+    if section in {"azure", "bedrock", "nvidia", "replicate"}:
+        assert list(provider) == []
+        with pytest.raises(UnknownModelError, match="models=ModelTable"):
+            provider["default"]
+    else:
+        assert list(provider)
+
+
+@pytest.mark.parametrize("kind", [Azure, Bedrock, NVIDIA, Replicate])
+@pytest.mark.asyncio
+async def test_deployment_catalogs_integrate_through_the_public_factory_api(
+    kind: type[OpenAICompatible],
+) -> None:
+    prices = PriceCatalog(window=8192)
+    row = ModelCapability(
+        model_id="private-1.0",
+        wire_model_id="deployment",
+        limits=ModelLimits(max_request_tokens=8192, max_response_tokens=1024),
+        prices=prices,
+        default=ModelSettings(context_size=prices["fullcontext"]),
+    )
+    table = ModelTable(rows=(row,), roles={"default": row.model_id})
+    async with ModelCatalog(
+        factories={kind.section: partial(kind, models=table)},
+    ) as catalog:
+        provider = catalog[kind.section]
+        assert list(provider) == [row.model_id]
+        model = catalog.model(f"{kind.section}/default", current=kind.section)
+        assert model.provider is provider
+        assert provider.resources is catalog
+        assert model.capability is row
+        assert model.settings == row.default
 
 
 def test_the_default_provider_is_the_first_listed() -> None:
@@ -192,8 +279,8 @@ def test_the_default_provider_is_the_first_listed() -> None:
 
 @pytest.mark.parametrize(
     "listed",
-    [listed for listed in listings() if isinstance(listed, HasLogin)],
-    ids=[listed.section for listed in listings() if isinstance(listed, HasLogin)],
+    [listed for listed in listings() if isinstance(listed, HasLogins)],
+    ids=[listed.section for listed in listings() if isinstance(listed, HasLogins)],
 )
 def test_a_named_account_signs_every_login_provider_in_as_it(listed: Listed) -> None:
     factory = ModelCatalog(account="work").factories[listed.section]
@@ -466,6 +553,26 @@ def test_a_vendor_short_or_whole_then_its_transport_names_the_provider(
     assert ModelCatalog().name(spelling) == name
 
 
+def test_any_run_of_separators_in_a_name_is_dropped() -> None:
+    assert ModelCatalog().name("OpenAI--Sub") == "openai-sub"
+
+
+def test_a_cached_repos_line_names_its_provider_alone() -> None:
+    """A model id may hold a slash: the provider is what precedes the first."""
+    provider = _windowed()
+    other = provider["narrow"]
+    memory = ModelMemory.from_model(
+        provider["wide"],
+        {
+            "selfhosted/org/narrow-1.0": CachedModel(
+                capability=other.capability,
+                settings=other.settings,
+            ),
+        },
+    )
+    assert memory.cache[0].startswith("selfhosted/narrow-1.0")
+
+
 @pytest.mark.parametrize(
     ("spelling", "message"),
     [
@@ -512,7 +619,7 @@ class _Serving(ScriptedProvider):
         *,
         serves: frozenset[str],
         name: str = "",
-        resources: ProviderSharedResources | None = None,
+        resources: ProviderResources | None = None,
     ) -> None:
         super().__init__(name=name, resources=resources)
         self.serves = serves
@@ -604,6 +711,178 @@ def test_a_provider_named_that_refuses_is_the_answer(name: str) -> None:
         catalog.model(name, current="anthropic")
 
 
+# A price of 0 is none published.
+def _tiered(models: dict[str, float], *, roles: dict[str, str]) -> ScriptedProvider:
+    """Serve ``models``, newest first in each family, each at its reply price per MTok."""
+    rows = tuple(
+        ModelCapability(
+            model_id=model_id,
+            limits=ModelLimits(max_request_tokens=200_000),
+            prices=(
+                prices := PriceCatalog(
+                    prices=(
+                        {PriceCondition(): TokenPrice(response=response)}
+                        if response
+                        else {}
+                    ),
+                    window=200_000,
+                )
+            ),
+            default=ModelSettings(context_size=prices["fullcontext"]),
+        )
+        for model_id, response in models.items()
+    )
+    return ScriptedProvider(models=ModelTable(rows=rows, roles=roles))
+
+
+def _anthropic() -> ScriptedProvider:
+    return _tiered(
+        {
+            "fable-5.2": 40.0,
+            "mythos-5.2": 50.0,
+            "opus-5.5": 25.0,
+            "opus-4.6": 25.0,
+            "sonnet-5.5": 15.0,
+            "haiku-4.5": 5.0,
+            "spark-1.0": 0.4,
+            "relic-1.0": 0.0,
+            # A family of two words is its own: ``opus-pro``, not ``opus``.
+            "opus-pro-4.0": 0.5,
+        },
+        roles={
+            "best": "fable",
+            "default": "opus",
+            "everyday": "sonnet",
+            "utility": "haiku",
+        },
+    )
+
+
+def _openai() -> ScriptedProvider:
+    return _tiered(
+        {"astra-6.2": 40.0, "sol-6.2": 10.0, "sonnet-5.5": 15.0, "luna-6.0": 0.5},
+        roles={"best": "astra", "default": "sol", "utility": "luna"},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("current", "asked"),
+    [
+        # Served there too, it is kept.
+        ("sonnet-5.5", "sonnet-5.5"),
+        # Not served: the role it fills here, by name or by family.
+        ("opus-5.5", "default"),
+        ("opus-4.6", "default"),
+        ("fable-5.2", "best"),
+        # In no role: the role whose model here costs nearest it.
+        ("mythos-5.2", "best"),
+        ("spark-1.0", "utility"),
+        ("opus-pro-4.0", "utility"),
+        # Priced nowhere: the default.
+        ("relic-1.0", "default"),
+    ],
+)
+async def test_a_provider_that_lacks_the_model_is_asked_for_the_same_role(
+    current: str,
+    asked: str,
+) -> None:
+    """``opus`` is Anthropic's default, so on OpenAI it is OpenAI's: ``sol``."""
+    assert await counterpart(_openai(), _anthropic()[current]) == asked
+
+
+# A prompt past 1,000 tokens replies at 40 throughout.
+def _dated(*, until: float, after: float) -> ScriptedProvider:
+    """Serve ``banded-1.0``: a small prompt's reply at ``until``, from 2026-12-01 ``after``."""
+    prices = PriceCatalog(
+        prices={
+            PriceCondition(token_size_range=(0, 1_001)): TokenPrice(response=until),
+            PriceCondition(
+                token_size_range=(0, 1_001),
+                effective_date=date(2026, 12, 1),
+            ): TokenPrice(response=after),
+            PriceCondition(token_size_range=(1_001, math.inf)): TokenPrice(
+                response=40.0,
+            ),
+        },
+        window=200_000,
+    )
+    row = ModelCapability(
+        model_id="banded-1.0",
+        limits=ModelLimits(max_request_tokens=200_000),
+        prices=prices,
+        default=ModelSettings(context_size=prices["fullcontext"]),
+    )
+    return ScriptedProvider(models=ModelTable(rows=(row,)))
+
+
+@pytest.mark.asyncio
+async def test_a_model_in_no_role_is_priced_by_its_small_prompt_reply() -> None:
+    """Not the long-prompt band: most replies follow a small prompt."""
+    banded = _dated(until=0.5, after=0.5)["banded"]
+    assert await counterpart(_openai(), banded) == "utility"
+
+
+@pytest.mark.asyncio
+async def test_a_model_is_priced_on_today_s_date_in_utc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vendors date prices in UTC; the local day can still be the one before."""
+
+    class _Clock:
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            # 01:00 UTC on Dec 1 is still Nov 30 west of Greenwich.
+            if tz is UTC:
+                return datetime(2026, 12, 1, 1, tzinfo=UTC)
+            return datetime(2026, 11, 30, 17, tzinfo=timezone(timedelta(hours=-8)))
+
+    monkeypatch.setattr(catalog_module, "datetime", _Clock)
+    banded = _dated(until=0.5, after=40.0)["banded"]
+    assert await counterpart(_openai(), banded) == "best"
+
+
+@pytest.mark.asyncio
+async def test_a_role_the_other_lacks_is_its_nearest_tier() -> None:
+    """A ``default`` fills ``best`` and ``everyday`` too, but never ``utility``."""
+    defaulted = _tiered({"sol-6.2": 10.0}, roles={"default": "sol"})
+    assert await counterpart(defaulted, _anthropic()["haiku"]) == "everyday"
+    lacking = _tiered({"luna-6.0": 0.5}, roles={"utility": "luna"})
+    assert await counterpart(lacking, _anthropic()["opus"]) == "utility"
+
+
+@pytest.mark.asyncio
+async def test_a_model_in_every_role_counts_as_the_default() -> None:
+    """Else one model a provider names for each would always ask for the best."""
+    zai = _tiered(
+        {"glm-5.3": 3.0},
+        roles=dict.fromkeys(("best", "default", "everyday", "utility"), "glm"),
+    )
+    assert await counterpart(_openai(), zai["glm"]) == "default"
+
+
+@pytest.mark.asyncio
+async def test_a_role_unpriced_there_is_never_the_nearest_price() -> None:
+    free = _tiered(
+        {"astra-6.2": 40.0, "free-1.0": 0.0},
+        roles={"best": "astra", "utility": "free"},
+    )
+    assert await counterpart(free, _anthropic()["mythos-5.2"]) == "best"
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_names_no_role_is_refused() -> None:
+    unroled = _tiered({"sol-6.2": 10.0}, roles={})
+    with pytest.raises(UnknownModelError, match="names no model for any role"):
+        await counterpart(unroled, _anthropic()["opus"])
+
+
+@pytest.mark.asyncio
+async def test_a_model_from_a_provider_of_no_roles_takes_the_nearest_price() -> None:
+    unroled = _tiered({"opus-5.5": 25.0}, roles={})
+    assert await counterpart(_openai(), unroled["opus-5.5"]) == "best"
+
+
 def _windowed() -> ScriptedProvider:
     """Serve ``wide-1.0``, with a 1M window, and ``narrow-1.0``, with 200k."""
 
@@ -616,7 +895,7 @@ def _windowed() -> ScriptedProvider:
             thinking_effort=frozenset({"none", "high"}),
             thinking_budget=frozenset({"none", "auto"}),
             service_tier=frozenset(t for t in ("auto", "priority") if t in tiers),
-            default=ModelSettings(context_size=prices["auto", "fullcontext"]),
+            default=ModelSettings(context_size=prices["fullcontext"]),
         )
 
     rows = (
@@ -659,6 +938,32 @@ async def test_a_successor_adopts_the_settings_and_takes_a_named_effort() -> Non
     )
     with pytest.raises(ValueError, match="thinking_effort='low' is not offered"):
         await successor(provider.__getitem__, "narrow+low", current=current)
+
+
+@pytest.mark.asyncio
+async def test_a_named_effort_turns_thinking_on_where_it_cannot_be_off() -> None:
+    prices = PriceCatalog(window=1_000)
+    capped = ModelCapability(
+        model_id="capped-1.0",
+        limits=ModelLimits(max_request_tokens=1_000),
+        prices=prices,
+        thinking_effort=frozenset({"high", "max"}),
+        thinking_budget=frozenset({"none", "auto"}),
+        thinking_off_max_effort="high",
+        default=ModelSettings(
+            thinking_effort="high",
+            thinking_budget="auto",
+            context_size=prices["fullcontext"],
+        ),
+    )
+    provider = ScriptedProvider(models=ModelTable(rows=(capped,)))
+    current = provider["capped"]
+    current.settings = replace(current.settings, thinking_budget="none")
+    after = await successor(provider.__getitem__, "capped+maxthink", current=current)
+    assert (after.settings.thinking_effort, after.settings.thinking_budget) == (
+        "max",
+        "auto",
+    )
 
 
 @pytest.mark.asyncio
@@ -784,10 +1089,50 @@ async def test_recall_builds_the_model_and_its_cache_from_their_lines() -> None:
     )
     assert list(cache) == ["scripted/narrow-1.0"]
     assert cache["scripted/narrow-1.0"].settings.thinking_effort == "high"
+    assert cache["scripted/narrow-1.0"].capability.model_id == "narrow-1.0"
     assert (
         str(ModelTags.from_settings(model.capability, settings, provider="scripted"))
         == memory.model
     )
+
+
+class _Repos(ScriptedProvider):
+    """Serves any model, and keeps each name it was asked for."""
+
+    def __init__(self, *, name: str = "", resources: ProviderResources | None = None):
+        super().__init__(name=name, resources=resources)
+        self.asked: list[str] = []
+
+    @override
+    def __getitem__(self, model: str) -> ScriptedModel:
+        self.asked.append(model)
+        return super().__getitem__(model)
+
+
+@pytest.mark.parametrize(
+    ("line", "account"),
+    [("work@repos/org/m", "work"), ("repos/org/m", None)],
+    ids=["named", "default"],
+)
+@pytest.mark.asyncio
+async def test_recall_signs_in_as_its_line_says_and_asks_for_the_whole_repo(
+    line: str,
+    account: str | None,
+) -> None:
+    """A Hugging Face repo id holds a slash of its own."""
+    accounts: list[str | None] = []
+
+    def per_account(named: str | None) -> dict[str, type[_Repos]]:
+        accounts.append(named)
+        return {"repos": _Repos}
+
+    catalog = ModelCatalog(factories=per_account)
+    model, _ = await recall(ModelMemory(model=line), catalog=catalog)
+    provider = catalog.signed_in("repos", account=account)
+    assert model.provider is provider
+    assert isinstance(provider, _Repos)
+    assert (provider.name, provider.asked) == ("repos", ["org/m"])
+    assert accounts[-1] == account
 
 
 @pytest.mark.asyncio
@@ -906,7 +1251,7 @@ class _Recorded(AsyncResource):
 
     aliases: ClassVar[tuple[str, ...]] = ()
 
-    def __init__(self, *, name: str, resources: ProviderSharedResources) -> None:
+    def __init__(self, *, name: str, resources: ProviderResources) -> None:
         self._name = name
         self._resources = resources
         self.closes = 0
@@ -918,7 +1263,7 @@ class _Recorded(AsyncResource):
         return self._name
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         return self._resources
 
     @property
@@ -947,7 +1292,7 @@ class _Factory:
     def __init__(self, *, built: list[_Recorded]) -> None:
         self._built = built
 
-    def __call__(self, *, name: str, resources: ProviderSharedResources) -> _Recorded:
+    def __call__(self, *, name: str, resources: ProviderResources) -> _Recorded:
         provider = _Recorded(name=name, resources=resources)
         self._built.append(provider)
         return provider
@@ -1005,7 +1350,7 @@ def test_every_model_setting_name_is_offered_chosen_and_fixed_when_unsent(
         "\n  anthropic:\n"
         "    sends:\n"
         "      [thinking_effort, thinking_budget, thinking_output, service_tier,\n"
-        "       cache_ttl_sec, manage_context_server_side]\n"
+        "       cache_ttl_sec, manage_context_server_side, compaction]\n"
     )
     assert text.count(sent) == 1
     path = tmp_path / "unsent.yaml"
@@ -1031,7 +1376,10 @@ async def _sent(model: Model, request: Request) -> str:
         case AnthropicModel():
             return repr(model.encode(request))
         case AnthropicCLIModel():
-            return repr(model.command(request, url="http://mcp"))
+            # ``claude`` takes some settings as flags, the rest from its environment.
+            return repr(
+                (model.command(request, url="http://mcp"), await model.environment()),
+            )
         case OpenAIModel():
             return repr(model.provider.encode(request, model=model))
         case GoogleModel():

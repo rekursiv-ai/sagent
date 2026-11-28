@@ -15,20 +15,23 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 import uuid
 
-from sagent.model.cost import TokenCost, TokenCount
-from sagent.session.types import (
-    AnyToolResult,
+from treekle import PlainTree
+
+from sagent.journal.types import (
     AssistantMessage,
+    RequestMeasurement,
     SessionRecord,
     Thinking,
     ToolCall,
 )
+from sagent.model.cost import TokenCost, TokenCount
 from sagent.tools.types import Tool
 
 
@@ -40,8 +43,6 @@ __all__ = [
     "Request",
     "Response",
     "TextChunk",
-    "ToolCallChunk",
-    "ToolResultChunk",
 ]
 
 
@@ -61,8 +62,18 @@ class Request:
     max_response_tokens: int = 0
     """The most the reply may hold, as the window leaves room; ``0`` for the model's."""
 
+    retry: bool = True
+    """Allow transport retries before the first response event."""
+
+    recheck_quota: bool = False
+    """Recheck this account once despite a cached hold, at the user's request."""
+
     purpose: Literal["main", "compaction"] = "main"
     """Why the call is made: the agent's own turn, or a summary of its context."""
+
+    summarize: bool = False
+    """Ask the vendor's API to summarize ``records`` in place of a reply
+    (``ModelSettings.compaction == "provider"``); the reply's ``summary`` holds it."""
 
     compaction: Literal["", "auto", "manual"] = ""
     """What started the compaction this call makes, or, on the first main call
@@ -114,7 +125,9 @@ class Request:
     def response_tokens(self, limits: ModelLimits) -> int:
         """Return the most the reply may hold: the model's limit, or this, if less."""
         cap, limit = self.max_response_tokens, limits.max_response_tokens
-        return cap if cap > 0 and (cap < limit or limit == 0) else limit
+        if cap <= 0:
+            return limit
+        return min(cap, limit) if limit else cap
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -130,26 +143,23 @@ class TextChunk:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ToolCallChunk:
-    """A tool invocation started during the stream (e.g. from an ACP agent)."""
-
-    call: ToolCall
-    title: str = ""
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ToolResultChunk:
-    """A tool invocation completed during the stream (e.g. from an ACP agent)."""
-
-    result: AnyToolResult
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
 class Response:
     """The finished reply."""
 
     records: tuple[AssistantMessage | Thinking | ToolCall, ...]
-    tokens: TokenCount
-    spend: TokenCost
+    tokens: TokenCount = field(default_factory=TokenCount)
+    spend: TokenCost = field(default_factory=TokenCost)
     stop_reason: str
     """Why the model stopped: ``end_turn``, ``tool_use``, ``max_tokens``, or ``refusal``; another vendor reason as spelled."""
+
+    stop_details: str = ""
+    """What the vendor said of the stop, such as a refusal's category and explanation."""
+
+    measurement: RequestMeasurement | None = field(default=None, compare=False)
+    """The exact request's measured prompt, captured by the caller before streaming."""
+
+    summary: Mapping[str, PlainTree] = field(
+        default_factory=lambda: MappingProxyType[str, PlainTree]({}),
+    )
+    """The vendor's summary, as its API returned it, when the request asked to
+    ``summarize``; empty otherwise."""

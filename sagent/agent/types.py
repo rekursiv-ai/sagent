@@ -23,14 +23,16 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from pathlib import Path
 
-    from sagent.providers.catalog import CachedModel
-    from sagent.providers.types import Model
-    from sagent.runtime.runtime import Runtime
-    from sagent.session.types import (
+    from sagent.journal.types import (
         Attachment,
+        RequestMeasurement,
         SessionRecord,
         UncategorizedRecord,
     )
+    from sagent.model.cost import TokenCost
+    from sagent.providers.catalog import CachedModel
+    from sagent.providers.types import Model
+    from sagent.runtime.runtime import Runtime
     from sagent.tools.types import Tool
 
 
@@ -47,8 +49,8 @@ class Agent(Resource, Protocol):
     """A model, its tools, and the session it keeps; ``async with`` runs it.
 
     Each operation lives on the part it acts on. An assignment takes effect at
-    the next model call; ``clear``, ``run``, and ``schedule`` wait for the
-    runtime's next safe point::
+    the next model call; ``clear``, ``run``, and what ``submit`` or ``ask`` pushes
+    wait for the runtime's next safe point::
 
       agent
       ├─ model
@@ -88,14 +90,15 @@ class Agent(Resource, Protocol):
       │  ├─ __aiter__()
       │  ├─ push(event)
       │  ├─ halt()
-      │  ├─ schedule(work)
+      │  ├─ submit(request)
+      │  ├─ ask(request)
       │  ├─ jobs[id]
       │  │  ├─ call
-      │  │  ├─ state
+      │  │  ├─ status
       │  │  └─ cancel()
       │  └─ foreground(call_id)
       ├─ spend_usd
-      ├─ charge(usd, by=...)
+      ├─ charge(spend, label=...)
       ├─ send(text, ...)
       └─ stream(text, ...)
 
@@ -132,7 +135,7 @@ class Agent(Resource, Protocol):
 
     @property
     def allowed(self) -> frozenset[str] | None:
-        """The tools the model may call, by name; ``None`` for all."""
+        """Configured tool permissions; ``runtime.allowed`` also applies the round cap."""
         ...
 
     @allowed.setter
@@ -149,8 +152,14 @@ class Agent(Resource, Protocol):
     spend_usd: float
     """What the model calls have cost, in USD; a resumed session's included."""
 
-    def charge(self, usd: float, *, by: str) -> None:
-        """Count spend no reply of its own brought, as a child's; halt past the cap."""
+    def charge(
+        self,
+        spend: TokenCost,
+        *,
+        label: str,
+        measurement: RequestMeasurement | None = None,
+    ) -> None:
+        """Count side-call spend and its captured measurement; halt past the cap."""
         ...
 
     async def send(
@@ -225,8 +234,8 @@ class Session(Protocol):
         """Yield what the model sees: the last clear onward."""
         ...
 
-    def history(self) -> Iterator[SessionRecord]:
-        """Yield the whole session from its first record: every window, compacted ones too."""
+    def history(self, start: int = 0) -> Iterator[SessionRecord]:
+        """Yield the session from record ``start``: every window, compacted ones too."""
         ...
 
     def append(self, *records: SessionRecord) -> None:
@@ -262,8 +271,23 @@ class Journal(Protocol):
         """Yield the records from the last ``ContextClear`` on, as a resume reads them."""
         ...
 
-    def history(self) -> Iterator[SessionRecord]:
-        """Yield every record, from the first: each window, compacted ones included."""
+    def __len__(self) -> int:
+        """Return how many records ``history`` yields."""
+        ...
+
+    def history(self, start: int = 0) -> Iterator[SessionRecord]:
+        """Yield every record from record ``start``: each window, compacted ones included.
+
+        Args:
+          start: The number of the first record; those before it are not read,
+            so a caller following the journal pays only for what is new.
+
+        Returns:
+          records: The records from ``start`` as of this call, oldest first.
+            They may be read as they are iterated, so a long journal can be
+            iterated on a worker thread.
+
+        """
         ...
 
     def flush(self) -> None:

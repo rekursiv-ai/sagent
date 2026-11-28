@@ -11,10 +11,14 @@ Typical usage example:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, override
 
 import asyncio
 import contextlib
+import shutil
+
+from wesearch.fetch.gate import FileGate
 
 from sagent.lib.posix.child import Child
 from sagent.providers.tool_server import McpToolServer
@@ -24,6 +28,8 @@ from sagent.types import AsyncResource
 if TYPE_CHECKING:
     from asyncio.subprocess import Process
     from collections.abc import Mapping, Sequence
+
+    from wesearch.fetch.gate import Gate
 
     import httpx2
 else:
@@ -53,7 +59,7 @@ class SubprocessPool(AsyncResource):
         self._live: set[Process] = set()
         self._spares: dict[
             tuple[tuple[str, ...], tuple[tuple[str, str], ...]],
-            asyncio.Task[Process],
+            tuple[str, asyncio.Task[Process]],
         ] = {}
 
     async def acquire(
@@ -70,22 +76,33 @@ class SubprocessPool(AsyncResource):
 
         Returns:
           process: The spare started earlier for this command line, if it is
-            still running, else one started now.
+            still running the program the command names now, else one started
+            now.
 
         """
         key = (tuple(argv), tuple(sorted(env.items())))
-        spare = self._spares.pop(key, None)
+        found = await asyncio.to_thread(
+            lambda: shutil.which(argv[0], path=env.get("PATH")),
+        )
+        program = str(await asyncio.to_thread(Path(found or argv[0]).resolve))
+        held = self._spares.pop(key, None)
         process = None
-        if spare is not None:
+        if held is not None:
             with contextlib.suppress(OSError):
-                process = await spare
-        if process is None or process.returncode is not None:
+                process = await held[1]
+        # An update repoints the name at a new binary; the spare runs the old.
+        if (
+            held is None
+            or process is None
+            or process.returncode is not None
+            or held[0] != program
+        ):
             if process is not None:
                 await self.release(process)
             process = await self._spawn(argv, env=env)
         # Starting ``claude`` takes seconds; the next acquire of this command
         # line, a new conversation, takes this one instead of waiting.
-        self._spares[key] = asyncio.create_task(self._spawn(argv, env=env))
+        self._spares[key] = (program, asyncio.create_task(self._spawn(argv, env=env)))
         return process
 
     async def release(self, process: Process) -> None:
@@ -106,7 +123,7 @@ class SubprocessPool(AsyncResource):
         # process no one holds.
         spares = self._spares
         self._spares = {}
-        for spare in spares.values():
+        for _, spare in spares.values():
             with contextlib.suppress(OSError):
                 await spare
         for process in tuple(self._live):
@@ -114,26 +131,35 @@ class SubprocessPool(AsyncResource):
                 await self.release(process)
 
     async def _spawn(self, argv: Sequence[str], *, env: Mapping[str, str]) -> Process:
+        # ``release`` stops the process, with the pool's grace; this ``Child``
+        # only starts it.
         child = await Child.start(
             *argv,
             group=True,
-            grace_sec=self._grace_sec,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
             # Claude's stream-json lines carry whole tool inputs and outputs;
             # asyncio's 64 KiB default raises mid-turn on the first large one.
-            limit=16 * 1024 * 1024,
+            limit=16 * 1024 * 1024,  # pragma: no mutate -- a floor; larger serves too.
         )
         self._live.add(child.process)
         return child.process
 
 
 class SharedResources(AsyncResource):
-    """An HTTP client, process pools, and a tool server, each opened on first use."""
+    """An HTTP client, process pools, and a tool server, each opened on first use.
+
+    Attributes:
+      gate: Paces each account and holds one a rate limit stopped, for every
+        caller on the host that shares its state: the host's files, unless a
+        daemon serves it; set it before the first call.
+
+    """
 
     def __init__(self) -> None:
+        self.gate: Gate = FileGate()
         self._http: httpx2.AsyncClient | None = None
         self._pools: dict[str, SubprocessPool] = {}
         self._tool_server: McpToolServer | None = None

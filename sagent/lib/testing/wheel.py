@@ -15,13 +15,16 @@ package's pre-push stage runs.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from email import parser
 from fnmatch import fnmatch
 from functools import cache
 from pathlib import Path
 from typing import Final, cast, override
+from urllib import parse
 
+import atexit
 import configparser
 import subprocess
 import tempfile
@@ -29,6 +32,8 @@ import tomllib
 import zipfile
 
 import pytest
+
+from sagent.lib.files import tempclaim
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -84,6 +89,7 @@ class Wheel:
 
         """
         pyproject = _pyproject(self.project)
+        locked = _locked_commits(self.project)
         indexes = [
             url
             for index in cast(
@@ -104,15 +110,20 @@ class Wheel:
             *(("--index-strategy", "unsafe-best-match") if indexes else ()),
             "--with",
             str(self.path),
-            # A sibling the package tracks by git may not be on PyPI yet.
+            # A sibling the package tracks by git may not be on PyPI yet. It goes in at
+            # the commit the lock pins, which `uv sync` already built; at the branch,
+            # uv fetches and builds it again, 3 s of every package's CI.
             *(
                 part
                 for name, source in _table(pyproject, "tool", "uv", "sources").items()
                 if isinstance(source, dict) and "git" in source
                 for part in (
                     "--with",
-                    f"{name} @ git+{source['git']}"
-                    + (f"@{source['branch']}" if "branch" in source else ""),
+                    _git_requirement(
+                        name,
+                        cast(dict[str, str], source),
+                        locked=locked,
+                    ),
                 )
             ),
             "python",
@@ -233,8 +244,11 @@ def declared_extras(wheel: Wheel) -> tuple[str, ...]:
     names = [n for n in wheel.names() if n.endswith(".dist-info/METADATA")]
     if not names:
         return ()
-    metadata = parser.Parser().parsestr(wheel.read(names[0]), headersonly=True)
-    return tuple(metadata.get_all("Provides-Extra") or ())
+    metadata = parser.Parser().parsestr(wheel.read(names[0]))
+    # pragma: no mutate[case-insensitive] start -- Metadata names ignore case.
+    extras = metadata.get_all("Provides-Extra")
+    # pragma: no mutate end
+    return tuple(extras or ())
 
 
 def console_scripts(wheel: Wheel) -> dict[str, str]:
@@ -250,7 +264,7 @@ def console_scripts(wheel: Wheel) -> dict[str, str]:
     names = [n for n in wheel.names() if n.endswith(".dist-info/entry_points.txt")]
     if not names:
         return {}
-    parser = _CaseSensitiveParser(delimiters=("=",), interpolation=None)
+    parser = _CaseSensitiveParser()
     parser.read_string(wheel.read(names[0]))
     if not parser.has_section("console_scripts"):
         return {}
@@ -267,13 +281,26 @@ class _CaseSensitiveParser(configparser.ConfigParser):
 
 @cache
 def _build(project: Path) -> Wheel:
-    """Build ``project``'s wheel into a fresh directory."""
-    out_dir = Path(tempfile.mkdtemp(prefix="wheel-"))
-    subprocess.run(  # noqa: S603 -- Fixed uv argv over a project directory.
-        ["uv", "build", "--wheel", "--out-dir", str(out_dir), str(project)],  # noqa: S607 -- uv from PATH, as every gate runs it.
-        check=True,
-        capture_output=True,
+    """Build ``project``'s wheel into a directory claimed until the process exits."""
+    claim = ExitStack()
+    # The cached wheel is handed out until exit; a killed process's claim is
+    # swept by the next one.
+    atexit.register(claim.close)
+    out_dir = claim.enter_context(
+        tempclaim.claimed_directory(Path(tempfile.gettempdir()), prefix="wheel-"),
     )
+    done = subprocess.run(  # noqa: S603 -- Fixed uv argv over a project directory.
+        ["uv", "build", "--wheel", "--out-dir", str(out_dir), str(project)],  # noqa: S607 -- uv from PATH, as every gate runs it.
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    # A CI log keeps only the exception, so it carries what the build said.
+    if done.returncode:
+        claim.close()
+        raise RuntimeError(
+            f"uv build of {project} failed (exit {done.returncode}):\n{done.stderr}",
+        )
     (path,) = out_dir.glob("*.whl")
     return Wheel(path=path, project=project)
 
@@ -287,6 +314,37 @@ def _pyproject(project: Path) -> dict[str, object]:
         dict[str, object],
         tomllib.loads((project / "pyproject.toml").read_bytes().decode()),
     )
+
+
+def _locked_commits(project: Path) -> dict[tuple[str, str], str]:
+    """Return the commit ``project``'s ``uv.lock`` pins, by package name and git URL."""
+    lock = project / "uv.lock"
+    if not lock.is_file():
+        return {}
+    packages = cast(
+        list[dict[str, object]],
+        tomllib.loads(lock.read_bytes().decode())["package"],
+    )
+    commits: dict[tuple[str, str], str] = {}
+    for package in packages:
+        git = _table(package, "source").get("git")
+        if isinstance(git, str):
+            # ``<url>?branch=main#<commit>``: the query names the ref it tracks.
+            url = parse.urlsplit(git)
+            repository = f"{url.scheme}://{url.netloc}{url.path}"
+            commits[str(package["name"]), repository] = url.fragment
+    return commits
+
+
+def _git_requirement(
+    name: str,
+    source: dict[str, str],
+    *,
+    locked: dict[tuple[str, str], str],
+) -> str:
+    """Return ``name``'s requirement at its locked commit, else its source's branch."""
+    ref = locked.get((name, source["git"]), source.get("branch"))
+    return f"{name} @ git+{source['git']}" + ("" if ref is None else f"@{ref}")
 
 
 def _table(document: dict[str, object], *keys: str) -> dict[str, object]:

@@ -2,7 +2,7 @@
 
 Typical usage example:
 
-  result = await List().call(context, {"path": "src", "sort": "mtime_desc"})
+  result = await settled(List().call(context, {"path": "src", "sort": "mtime_desc"}))
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 import asyncio
 import time
 
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import ListResult
 from sagent.tools.command_analyzer import (
     Invocation,
     bounding_sink,
@@ -24,7 +24,16 @@ from sagent.tools.command_analyzer import (
     resolve,
 )
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    Stream,
+    ThreadWriter,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -45,6 +54,7 @@ __all__ = [
 
 
 type Sort = Literal[
+    "none",
     "name",
     "name_desc",
     "mtime",
@@ -89,7 +99,7 @@ class List:
     description = (files(__package__) / "assets" / "list.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
 
@@ -158,11 +168,11 @@ class List:
             arguments["keep_last" if sink.exe == "tail" else "max_results"] = count
         return arguments
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[ListResult, str, str]:
         """List a directory's entries, directories marked with ``/``.
 
         Args:
@@ -170,10 +180,25 @@ class List:
           arguments: What the model passed, as ``List.Arguments``.
 
         Returns:
-          result: One entry per line, or why there are none.
+          streaming_result: One entry per line, each written as it is made, or
+            why there are none.
 
         """
-        return await asyncio.to_thread(_list, context, parse(arguments, List.Arguments))
+        stdout = Stream[str]()
+        return whole_output(self._run(context, arguments, stdout), stdout=stdout)
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+        stdout: Stream[str],
+    ) -> ToolOutput[ListResult, str, str]:
+        return await asyncio.to_thread(
+            _list,
+            context,
+            parse(arguments, List.Arguments),
+            ThreadWriter(stdout, asyncio.get_running_loop()),
+        )
 
 
 def sort_paths(paths: list[Path], sort: Sort) -> None:
@@ -182,9 +207,11 @@ def sort_paths(paths: list[Path], sort: Sort) -> None:
     Args:
       paths: The paths to sort.
       sort: By ``name`` (as GNU ``ls``), ``mtime``, or ``size``; ``_desc``
-        reverses.
+        reverses. ``none`` leaves them as they are.
 
     """
+    if sort == "none":
+        return
     key = sort.removesuffix("_desc")
     if key == "name":
         paths.sort(key=lambda p: (p.name.casefold(), p.name))
@@ -210,17 +237,30 @@ def ls_row(path: Path, *, name: str) -> str:
     return f"{_stat(path, 'size'):>10}  {when}  {name}"
 
 
-def _list(context: ToolContext, a: List.Arguments) -> UncategorizedToolResult:
-    """List the directory ``a`` names."""
+def _list(
+    context: ToolContext,
+    a: List.Arguments,
+    writer: ThreadWriter[str],
+) -> ToolOutput[ListResult, str, str]:
+    """List the directory ``a`` names, writing each row as it is made."""
     directory = context.path(a.path or ".")
     if not directory.exists():
-        return _error(f"Not found: {directory}")
+        return ToolOutput(
+            stderr=(f"Not found: {directory}",),
+            result=ListResult(exit_code=1),
+        )
     if not directory.is_dir():
-        return _error(f"Not a directory: {directory}")
+        return ToolOutput(
+            stderr=(f"Not a directory: {directory}",),
+            result=ListResult(exit_code=1),
+        )
     try:
         entries = list(directory.iterdir())
     except OSError as e:
-        return _error(f"Error reading {directory}: {e}")
+        return ToolOutput(
+            stderr=(f"Error reading {directory}: {e}",),
+            result=ListResult(exit_code=1),
+        )
     if not a.show_hidden:
         entries = [e for e in entries if not e.name.startswith(".")]
     sort_paths(entries, a.sort)
@@ -230,16 +270,22 @@ def _list(context: ToolContext, a: List.Arguments) -> UncategorizedToolResult:
     entries = (
         entries[: a.max_results] if a.keep_last is None else entries[-a.keep_last :]
     )
-    names = [e.name + ("/" if e.is_dir() else "") for e in entries]
-    rows = (
-        [ls_row(e, name=n) for e, n in zip(entries, names, strict=True)]
-        if a.long
-        else names
-    )
-    out = "\n".join(rows) or "(empty directory)"
-    if total > len(entries):
-        out += f"\n... ({total - len(entries):,} more)"
-    return UncategorizedToolResult(call_id="", content=out)
+    if not entries:
+        return ToolOutput(
+            stdout=("(empty directory)",),
+            result=ListResult(path=str(directory)),
+        )
+    try:
+        for i, entry in enumerate(entries):
+            name = entry.name + ("/" if entry.is_dir() else "")
+            row = ls_row(entry, name=name) if a.long else name
+            # Each row after the first brings the newline before it.
+            writer.write(row if i == 0 else f"\n{row}")
+        if total > len(entries):
+            writer.write(f"\n... ({total - len(entries):,} more)")
+    finally:
+        writer.landed()
+    return ToolOutput(result=ListResult(path=str(directory)))
 
 
 def _stat(path: Path, key: str) -> float:
@@ -249,7 +295,3 @@ def _stat(path: Path, key: str) -> float:
     except OSError:
         return 0
     return stat.st_mtime if key == "mtime" else stat.st_size
-
-
-def _error(message: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=message, is_error=True)

@@ -2,30 +2,37 @@
 
 A message to an agent that is owed nothing is a request, and it owes a reply;
 one to an agent the sender owes is that reply. ``to`` takes a label, ``parent``,
-or ``user``, whose screen shows it. A root with no parent that may call
-``AgentSpawn`` sends to ``parent`` by starting its watcher first, as the TUI's
-``/send parent`` does: the message is the first thing it is asked.
+or ``user``, whose screen shows it; with the team's default relay, also another
+session's agent, which the reminder says how to name. A root with no parent that
+may call ``AgentSpawn`` sends to ``parent`` by starting its watcher first, as the
+TUI's ``/send parent`` does: the message is the first thing it is asked.
 
 Typical usage example:
 
   send = AgentSend(team=team)
-  result = await send.call(context, {"to": "reviewer", "content": "look at a.py"})
+  result = await settled(send.call(context, {"to": "reviewer", "content": "look at a.py"}))
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Protocol, runtime_checkable
 
 import asyncio
 import logging
 
 from sagent.agent.team import Team
-from sagent.session.types import UncategorizedToolResult
-from sagent.tools.agent_spawn import AgentSpawn
+from sagent.journal.types import AgentSendResult
 from sagent.tools.display import DisplaySpec, ToolDisplay
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -33,6 +40,7 @@ if TYPE_CHECKING:
 
     from treekle import PlainTree
 
+    from sagent.agent.team import MessageKind
     from sagent.tools.types import ToolContext
 
 
@@ -64,7 +72,7 @@ class AgentSend:
     description = (files(__package__) / "assets" / "agentsend.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     team: Team = field(repr=False)
     """Who can be reached."""
@@ -100,17 +108,27 @@ class AgentSend:
 
         Returns:
           text: Such as ``Your agent label is 'Agent'. Active agents you can
-            message: reviewer``; ``""`` outside a team.
+            message: reviewer``, then how to name another session's agent when
+            the team has a default relay; ``""`` outside a team.
 
         """
         me = context.label
-        others = sorted(label for label in self.team if label != me)
+        peers = me not in self.team or self.team.peer_messaging(me)
+        others = sorted(
+            label
+            for label in (*self.team, *self.team.outside)
+            if label != me and ("#" not in label or peers)
+        )
         parent = self.team.above(me) if me in self.team else None
         owed = self.team.owes(me)
         parts = [
             f"Your agent label is {me!r}." if me else "",
             f"Your parent is {parent!r}." if parent is not None else "",
             f"Active agents you can message: {', '.join(others)}." if others else "",
+            "Another session's agent is LABEL#SESSION: its label, then its session,"
+            " as Agent#412."
+            if self.team.relay is not None and peers
+            else "",
             "You owe a reply, by AgentSend, to: "
             + ", ".join(f"{c} ({what!r})" for c, what in owed.items())
             + "."
@@ -119,11 +137,11 @@ class AgentSend:
         ]
         return " ".join(p for p in parts if p)
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[AgentSendResult, str, str]:
         """Deliver ``content`` to ``to``, from the caller, after ``delay`` seconds.
 
         Args:
@@ -131,16 +149,26 @@ class AgentSend:
           arguments: What the model passed, as ``AgentSend.Arguments``.
 
         Returns:
-          result: Delivered or scheduled, or why not.
+          streaming_result: Delivered or scheduled, or why not.
 
         Raises:
-          ValueError: ``to`` or ``content`` is empty, or ``to`` is no agent:
+          ValueError: ``to`` is empty, ``content`` is blank, or ``to`` is no agent:
             ``parent`` of a root that may not call ``AgentSpawn``.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[AgentSendResult, str, str]:
         a = parse(arguments, AgentSend.Arguments)
-        if not a.to or not a.content:
-            raise ValueError("'to' and 'content' are required.")
+        if not a.to:
+            raise ValueError("'to' is required.")
+        # Spaces alone would settle a debt and show in Chat as an empty message.
+        if not a.content.strip():
+            raise ValueError("'content' is blank: write the message.")
         sender = context.label or "unknown"
         to = a.to
         started = ""
@@ -149,37 +177,46 @@ class AgentSend:
             if to is None:
                 to = await self._watcher(sender)
                 started = f"Started your watcher, {to}, now your parent. "
-        elif to != "user" and to not in self.team:
-            raise ValueError(f"Unknown agent {to!r}. Active: {sorted(self.team)}")
-        elif to == "user" and self.team.to_user is None:
-            raise ValueError("No user is watching; there is no one to tell.")
+        # The team refuses one it cannot reach, before booking or sending anything.
         a = replace(a, to=to)
         if a.delay:
             # Booked now: a reply settles its debt as sent, or the sender is
             # nudged before it lands and replies again.
-            self.team.book(sender, recipient=a.to, content=a.content)
+            kind = self.team.book(sender, recipient=a.to, content=a.content)
             asyncio.get_running_loop().call_later(
                 a.delay,
                 self._deliver,
                 a.to,
                 sender,
                 f"[delayed {a.delay}s] {a.content}",
+                kind,
             )
-            return UncategorizedToolResult(
-                call_id="",
-                content=f"{started}Scheduled for {a.to} in {a.delay}s.",
+            return ToolOutput(
+                stdout=(f"{started}Scheduled for {a.to} in {a.delay}s.",),
+                result=AgentSendResult(to=a.to, delay_sec=a.delay),
             )
         self.team.send(sender, recipient=a.to, content=a.content)
         # A reminder to oneself carries a delay; one without is likely a loop.
         if a.to == context.label:
-            return UncategorizedToolResult(
-                call_id="",
-                content=f"Delivered to {a.to}. Note: you sent yourself a message"
-                " without a delay; this is likely not intentional.",
+            return ToolOutput(
+                stdout=(
+                    (
+                        f"Delivered to {a.to}. Note: you sent yourself a message"
+                        " without a delay; this is likely not intentional."
+                    ),
+                ),
+                result=AgentSendResult(to=a.to),
             )
-        return UncategorizedToolResult(
-            call_id="",
-            content=f"{started}Delivered to {a.to}.",
+        # One here is in its inbox now; one on another machine or session is handed to
+        # its link, which tells the sender later should it not arrive.
+        sent = (
+            f"Delivered to {a.to}."
+            if a.to in self.team or a.to == "user"
+            else f"Sent to {a.to}; you are told if it does not arrive."
+        )
+        return ToolOutput(
+            stdout=(f"{started}{sent}",),
+            result=AgentSendResult(to=a.to),
         )
 
     # A root kept from spawning, such as a watcher gated off AgentSpawn, starts none:
@@ -187,18 +224,29 @@ class AgentSend:
     async def _watcher(self, label: str) -> str:
         """Start the watcher of ``label``, a root with no parent; return its label."""
         agent = self.team.get(label)
-        spawn = agent.tools.get(AgentSpawn.name) if agent is not None else None
-        allowed = agent.allowed if agent is not None else None
-        if not isinstance(spawn, AgentSpawn) or (
-            allowed is not None and AgentSpawn.name not in allowed
+        if agent is None:
+            raise ValueError("You have no parent.")
+        spawn = agent.tools.get("AgentSpawn")
+        allowed = agent.allowed
+        if not isinstance(spawn, _StartsWatcher) or (
+            allowed is not None and "AgentSpawn" not in allowed
         ):
             raise ValueError("You have no parent.")
         return await spawn.start_watcher(label)
 
     # Looked up at delivery: an agent stopped meanwhile gets nothing, not a dead inbox.
-    def _deliver(self, to: str, sender: str, content: str) -> None:
+    def _deliver(self, to: str, sender: str, content: str, kind: MessageKind) -> None:
         """Deliver the message booked when it was sent, if ``to`` is still there."""
         try:
-            self.team.deliver(sender, recipient=to, content=content)
+            self.team.deliver(sender, recipient=to, content=content, kind=kind)
         except ValueError:
             logger.warning("message from %s to %r, which has left", sender, to)
+
+
+@runtime_checkable
+class _StartsWatcher(Protocol):
+    """The spawning capability needed to reach a root's parent."""
+
+    async def start_watcher(self, label: str) -> str:
+        """Start the watcher of the named agent; return its label."""
+        ...

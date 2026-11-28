@@ -8,7 +8,7 @@ to idle, whose last text is the spawn's result, then stays, its inbox open,
 until the team stops it; a message its parent sends it later is owed a reply.
 
 Its events reach the parent's observers as ``ChildEvent``s, so the parent's
-screen shows its work; a finished one ends with a ``ChildDoneEvent``. What its
+screen shows its work; the call's ``AgentSpawnResult`` says what it used. What its
 model calls cost is charged to its parent and each agent above, journaled, and
 held to their spend caps; it may spend no more than the least of them has left.
 
@@ -20,12 +20,13 @@ the caller's watcher instead, ``prompt`` its first request.
 Typical usage example:
 
   spawn = AgentSpawn(team=team)
-  result = await spawn.call(context, {"prompt": "list the TODOs in src/", "tools": ["Grep"]})
+  result = await settled(spawn.call(context, {"prompt": "list the TODOs in src/", "tools": ["Grep"]}))
   await spawn.resume("Agent")          # After resuming the root's session.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -35,35 +36,58 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 import asyncio
 import logging
+import re
 import time
 
 from sagent.agent.agent import Agent
 from sagent.agent.team import RESERVED, ChildSpec, Team
-from sagent.model.capability import ThinkingBudget, ThinkingEffort, ThinkingOutput
+from sagent.journal.jsonl import JsonlJournal
+from sagent.journal.projects import child_journal, session_file
+from sagent.journal.types import (
+    AgentMessage,
+    AgentSpawnResult,
+    AssistantMessage,
+    Failed,
+    ModelIdle,
+    Succeeded,
+    ToolCall,
+    ToolMessage,
+)
+from sagent.model.capability import (
+    ModelSettingName,
+    ThinkingBudget,
+    ThinkingEffort,
+    ThinkingOutput,
+)
+from sagent.model.cost import TokenCost, TokenCount
 from sagent.model.types import Request
-from sagent.providers.catalog import successor
+from sagent.providers.catalog import counterpart, successor
 from sagent.runtime import types
 from sagent.runtime.exceptions import describe
-from sagent.session.jsonl import JsonlJournal
-from sagent.session.projects import child_journal, session_file
-from sagent.session.types import (
-    AgentStatusResult,
-    AgentToAgentMessage,
-    ToolCall,
-    ToolResult,
-)
+from sagent.tools.agent_send import AgentSend
 from sagent.tools.display import ToolDisplay
 from sagent.tools.skill import Skill
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    FileTracker,
+    Stream,
+    Tool,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    settled,
+    whole_output,
+)
 from sagent.tools.watch import Feed
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection
 
     from treekle import PlainTree
 
-    from sagent.providers.types import Model
+    from sagent.providers.types import Model, Provider
     from sagent.tools.types import ToolContext
 
 
@@ -121,7 +145,8 @@ class AgentSpawn:
         ] = None
         tools: Annotated[
             tuple[str, ...] | None,
-            "Which of your tools the child gets; omit for all, [] for none.",
+            "Which of your work tools the child gets; omit for all, [] for none."
+            " AgentSend is always included.",
         ] = None
         max_tool_call_rounds: Annotated[
             int | None,
@@ -135,7 +160,8 @@ class AgentSpawn:
         ] = None
         label: Annotated[
             str,
-            "Label for the child; omit for <your label>_<n>.",
+            "Label for the child: 1 to 64 letters, digits, _ or -; omit for"
+            " <your label>_<n>.",
         ] = ""
         watch: Annotated[
             bool,
@@ -147,7 +173,7 @@ class AgentSpawn:
     description = (files(__package__) / "assets" / "agentspawn.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     team: Team = field(repr=False)
     """Who spawns, and where the child joins."""
@@ -156,7 +182,7 @@ class AgentSpawn:
 
     def summary(self, arguments: Mapping[str, PlainTree]) -> str:
         """Return ``AgentSpawn <label>: <first words>``."""
-        label = str(arguments.get("label", "") or "")
+        label = str(arguments.get("label") or "")
         prompt = " ".join(str(arguments.get("prompt", "")).split())
         head = f"AgentSpawn{f' {label}' if label else ''}"
         return f"{head}: {prompt}" if prompt else head
@@ -202,11 +228,11 @@ class AgentSpawn:
             if part
         )
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> AgentStatusResult:
+    ) -> ToolStreamingResult[AgentSpawnResult, str, str]:
         """Build the child, join it to the team, and run or start it.
 
         Args:
@@ -214,35 +240,52 @@ class AgentSpawn:
           arguments: What the model passed, as ``AgentSpawn.Arguments``.
 
         Returns:
-          result: The child's last text, or why it failed; with ``watch``, the
+          streaming_result: The child's last text, or why it failed; with ``watch``, the
             caller's new watcher, sent ``prompt`` as a request after the
-            ``watch`` skill.
+            ``watch`` skill. What the child says, and each call it makes, is
+            written as it works; the model reads only the reply.
 
         Raises:
-          ValueError: The caller is in no team or may not spawn, a tool or model
-            is unknown, or the label is taken or reserved; with ``watch``, the
-            prompt is empty or the caller is no unwatched root.
+          ValueError: The caller is in no team or may not spawn, a tool or
+            model is unknown, or the label is malformed, taken or reserved;
+            with ``watch``, the prompt is empty or the caller is no unwatched
+            root.
 
         """
+        stdout = Stream[str]()
+        return whole_output(self._spawn(context, arguments, stdout), stdout=stdout)
+
+    async def _spawn(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+        stdout: Stream[str],
+    ) -> ToolOutput[AgentSpawnResult, str, str]:
         a = parse(arguments, AgentSpawn.Arguments)
         parent_label = context.label
-        if parent_label not in self.team:
-            raise ValueError("AgentSpawn needs a calling agent in the team.")
+        parent = self._parent(parent_label)
         if a.watch:
+            if parent_label not in self.team:
+                raise ValueError("A watcher watches an agent of this machine.")
             if not a.prompt.strip():
                 raise ValueError("A watcher needs a policy in prompt.")
             label = await self.start_watcher(parent_label)
             self.team.send(parent_label, recipient=label, content=a.prompt)
-            return AgentStatusResult(
-                call_id="",
-                agent_id=label,
-                agent_kind="watcher",
-                state="running",
-                content=f"Started your watcher, {label}; it owes you a reply.",
+            return ToolOutput(
+                stdout=(f"Started your watcher, {label}; it owes you a reply.",),
+                result=AgentSpawnResult(
+                    agent_id=label,
+                    agent_kind="watcher",
+                    state="running",
+                ),
             )
         if not self.team.can_spawn(parent_label):
             raise ValueError(
                 "Your depth cap is reached: you are a leaf and cannot spawn.",
+            )
+        if a.label and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", a.label) is None:
+            raise ValueError(
+                f"A label is 1 to 64 letters, digits, '_' or '-'; got {a.label!r}.",
             )
         if a.label and a.label in self.team:
             raise ValueError(f"An agent is already labelled {a.label!r}.")
@@ -250,8 +293,7 @@ class AgentSpawn:
             raise ValueError(
                 f"{a.label!r} is reserved: {', '.join(sorted(_TAKEN))}.",
             )
-        label = a.label or self.team.label_for(parent_label)
-        parent = self.team[parent_label]
+        label = a.label or self.team.child_label(parent_label)
         allowed = _allowed(parent, a.tools)
         model = await self._model(
             parent,
@@ -263,7 +305,7 @@ class AgentSpawn:
             output=a.output,
         )
         path = parent.session.journal.path
-        journal = child_journal(path, label) if path is not None else None
+        journal = child_journal(path) if path is not None else None
         spec = (
             ChildSpec(
                 label=label,
@@ -272,7 +314,8 @@ class AgentSpawn:
                 max_rounds=a.max_tool_call_rounds,
                 max_depth=a.max_depth,
             )
-            if journal is not None
+            # A far caller's journal is on its own machine: nothing stands there.
+            if journal is not None and parent_label in self.team
             else None
         )
         told = a.account if a.account is not None else self.team.catalog.account
@@ -288,9 +331,8 @@ class AgentSpawn:
             max_rounds=a.max_tool_call_rounds,
             max_depth=a.max_depth,
             spec=spec,
-            recall=False,
         )
-        return await self._run(child, label=label, parent=parent, a=a)
+        return await self._run(child, label=label, parent=parent, a=a, stdout=stdout)
 
     async def watch(
         self,
@@ -324,12 +366,14 @@ class AgentSpawn:
         if self.team.above(watched) is not None:
             raise ValueError(f"{watched!r} is no unwatched root.")
         label = label or (
-            "watcher" if "watcher" not in self.team else self.team.label_for("watcher")
+            "watcher"
+            if "watcher" not in self.team
+            else self.team.child_label("watcher")
         )
         resumed = journal is not None
         path = target.session.journal.path
         if journal is None and path is not None:
-            journal = child_journal(path, label)
+            journal = child_journal(path)
         model = await self._model(
             target,
             provider=None,
@@ -343,6 +387,7 @@ class AgentSpawn:
         opened = JsonlJournal(journal) if journal is not None else None
         agent = _agent_from_parent(
             target,
+            team=self.team,
             model=model,
             journal=opened,
             allowed=target.allowed,
@@ -366,10 +411,19 @@ class AgentSpawn:
             watched,
             journal=str(journal) if journal is not None else None,
         )
-        feed = Feed(team=self.team, watched=watched, watcher=label)
-        if resumed:
-            feed.sent = len(list(target.session.history()))
+        # A new watcher is sent the window its root sees: a long session's earlier
+        # windows would not fit one message, and AgentSession reads them by number.
+        kept = target.session.journal
+        feed = Feed(
+            team=self.team,
+            watched=watched,
+            watcher=label,
+            sent=len(kept) if resumed else len(kept) - len(list(kept)),
+        )
         target.runtime.observers.append(feed)
+        # The feed is the watcher's: once it stops, a watcher started under its
+        # label would be sent each update twice.
+        stack.callback(target.runtime.observers.remove, feed)
         feed.send(before)
         return label
 
@@ -391,10 +445,15 @@ class AgentSpawn:
         """
         target = self.team[watched]
         skill = target.tools.get("Skill")
-        loader = skill if isinstance(skill, Skill) else Skill()
-        how = await loader.call(
-            target.runtime.tool_context,
-            {"skill": "watch", "args": watched},
+        # Read from the tiers the watched agent reads, its own Skill tool's or none.
+        loader = (
+            skill if isinstance(skill, Skill) else Skill(tiers=target.agents_md.tiers)
+        )
+        how = await settled(
+            loader.call(
+                target.runtime.tool_context,
+                {"skill": "watch", "args": watched},
+            ),
         )
         return await self.watch(watched, before=how.text())
 
@@ -420,7 +479,7 @@ class AgentSpawn:
             label = (
                 spec.label
                 if spec.label not in self.team
-                else self.team.label_for(parent_label)
+                else self.team.child_label(parent_label)
             )
             try:
                 allowed = _allowed(parent, spec.tools)
@@ -476,9 +535,8 @@ class AgentSpawn:
         return started
 
     # The child joins before anything is awaited, so a label chosen for it cannot be
-    # taken by a spawn running beside this one. It is offered every tool its parent
-    # is, so its requests open with the parent's cached prefix; ``allowed`` gates
-    # what it may call.
+    # taken by a spawn running beside this one. Parent tools are retained, with
+    # mandatory messaging added when absent; ``allowed`` gates what it may call.
     # A child given ``recall`` takes the model, settings, and prompt its journal stood,
     # once the journal is open and before the child opens.
     async def _start(
@@ -495,7 +553,8 @@ class AgentSpawn:
         max_rounds: int | None,
         max_depth: int | None,
         spec: ChildSpec | None,
-        recall: bool,
+        # Recalling a fresh spawn's journal finds nothing: it is a new uuid path.
+        recall: bool = False,  # pragma: no mutate -- A fresh spawn's journal is empty, so recall changes nothing.
     ) -> Agent:
         """Join a child of ``parent`` to the team, then open it and its journal."""
         stack = AsyncExitStack()
@@ -508,6 +567,7 @@ class AgentSpawn:
         ]
         child = _agent_from_parent(
             parent,
+            team=self.team,
             model=model,
             journal=opened,
             allowed=allowed,
@@ -560,53 +620,62 @@ class AgentSpawn:
         label: str,
         parent: Agent,
         a: AgentSpawn.Arguments,
-    ) -> AgentStatusResult:
+        stdout: Stream[str],
+    ) -> ToolOutput[AgentSpawnResult, str, str]:
         """Run ``child`` on the prompt to idle; it stays, its inbox open."""
         started = time.monotonic()
         tally = _Tally()
-        child.runtime.observers.append(tally)
+        waits = _DetachOnWait(parent=parent, task=asyncio.current_task())
+        reply_writer = _ReplyWriter(stdout=stdout, tools=child.tools)
+        child.runtime.observers.extend((tally, waits, reply_writer))
         self.team.awaited.add(label)
         try:
             reply, state = await _answer(child, a.prompt)
         except asyncio.CancelledError:
             # The spawn is cancelled, not the child: it stops its turn and stays.
-            child.runtime.halt()
-            child.runtime.push(types.Kill())
+            child.runtime.halt(sender=parent.runtime.tool_context.label)
+            child.runtime.push(types.ToolHalt())
             raise
         finally:
             self.team.awaited.discard(label)
-            if tally in child.runtime.observers:
-                child.runtime.observers.remove(tally)
-            parent.runtime.publish(
-                types.ChildDoneEvent(
-                    label=label,
-                    elapsed=time.monotonic() - started,
-                    tokens=tally.tokens,
-                    cost=tally.cost,
-                ),
-            )
-        return AgentStatusResult(
-            call_id="",
-            is_error=state != "completed",
-            agent_id=label,
-            agent_kind="persistent",
-            prompt=a.prompt,
-            content=reply,
-            model=child.model.capability.model_id,
-            state=state,
-            tokens=tally.tokens,
-            duration_sec=time.monotonic() - started,
-            tool_calls=tally.calls,
-            output_file=str(child.session.journal.path)
-            if child.session.journal.path
-            else None,
+            for observer in (tally, waits, reply_writer):
+                if observer in child.runtime.observers:
+                    child.runtime.observers.remove(observer)
+        kept = child.session.journal.path
+        return ToolOutput(
+            # A reply the child said last is written already.
+            stdout=() if reply_writer.last == f"{reply}\n" else (reply,),
+            shown=reply,
+            result=AgentSpawnResult(
+                agent_id=label,
+                agent_kind="persistent",
+                prompt=a.prompt,
+                model=child.model.capability.model_id,
+                state=state,
+                tokens=tally.tokens.total,
+                spend=tally.spend,
+                duration_sec=time.monotonic() - started,
+                tool_calls=tally.calls,
+                output_file=str(kept) if kept else None,
+                exit_code=int(state != "completed"),
+            ),
         )
 
+    # A member's own; for an outside member, this machine's, as sagent here would run.
+    def _parent(self, label: str) -> Agent:
+        """Return the agent a child of ``label`` takes after."""
+        if label in self.team:
+            return self.team[label]
+        if label in self.team.outside and self.team.stand_in is not None:
+            return self.team.stand_in()
+        raise ValueError("AgentSpawn needs a calling agent in the team.")
+
+    # An outside member's caps are kept on its own machine, as its spending is.
     def _payers(self, label: str) -> tuple[Agent, ...]:
         """Return ``label``'s agent and each above it, whose caps a child spends against."""
         payers: list[Agent] = []
         above: str | None = label
-        while above is not None:
+        while above is not None and above in self.team:
             payers.append(self.team[above])
             above = self.team.parent(above)
         return tuple(payers)
@@ -627,32 +696,36 @@ class AgentSpawn:
         """Return a model of its own for the child, the parent's choices kept."""
         current = parent.model
         catalog = self.team.catalog
-        build: Callable[[str], Model]
+        chosen: Provider | None = None
         if account is not None:
-            signed_in = catalog.signed_in(
+            chosen = catalog.signed_in(
                 provider or current.provider.name,
                 account=account,
             )
-            build = signed_in.__getitem__
         elif provider is not None:
-            build = catalog[provider].__getitem__
-        else:
+            chosen = catalog[provider]
+        build: Callable[[str], Model]
+        if chosen is None:
             build = partial(catalog.model, current=current.provider.name)
+        else:
+            build = chosen.__getitem__
+            name = name or await counterpart(chosen, current)
         model = await successor(
             build,
-            name if name is not None else current.capability.model_id,
+            name or current.capability.model_id,
             current=current,
             model_cache=parent.model_cache,
         )
+        given: dict[ModelSettingName, object | None] = {
+            "thinking_effort": effort,
+            "thinking_budget": budget,
+            "thinking_output": output,
+        }
         try:
-            settings = model.settings
-            if effort is not None:
-                settings = replace(settings, thinking_effort=effort)
-            if budget is not None:
-                settings = replace(settings, thinking_budget=budget)
-            if output is not None:
-                settings = replace(settings, thinking_output=output)
-            model.settings = settings
+            model.settings = model.capability.with_choices(
+                model.settings,
+                {name: value for name, value in given.items() if value is not None},
+            )
         except ValueError:
             await model.aclose()
             raise
@@ -664,7 +737,7 @@ def _allowed(parent: Agent, names: tuple[str, ...] | None) -> frozenset[str] | N
     if names is None:
         return parent.allowed
     mine = parent.allowed if parent.allowed is not None else frozenset(parent.tools)
-    unknown = sorted(set(names) - mine)
+    unknown = sorted(set(names) - mine - {AgentSend.name})
     if unknown:
         raise ValueError(
             f"Unknown tools {', '.join(unknown)}; yours: {', '.join(sorted(mine))}",
@@ -677,6 +750,7 @@ def _allowed(parent: Agent, names: tuple[str, ...] | None) -> frozenset[str] | N
 def _agent_from_parent(
     parent: Agent,
     *,
+    team: Team,
     model: Model,
     journal: JsonlJournal | None,
     allowed: Collection[str] | None,
@@ -685,26 +759,30 @@ def _agent_from_parent(
     max_rounds: int | None = None,
     max_spend_usd: float | None = None,
 ) -> Agent:
-    """Return a new agent with ``parent``'s settings, but those it is given."""
-    context = parent.runtime.tool_context
+    """Return a derived agent with communication always available."""
+    tools = dict(parent.tools)
+    tools[AgentSend.name] = tools.get(AgentSend.name) or AgentSend(team=team)
     agent = Agent(
         model=model,
-        tools=list(parent.tools.values()),
-        allowed=allowed,
+        tools=list(tools.values()),
+        allowed=None if allowed is None else frozenset(allowed) | {AgentSend.name},
         system_prompt=system_prompt,
         journal=journal,
         compactor=parent.compactor_factory,
-        cwd=context.cwd,
-        root=parent.root,
+        pruner=parent.pruner_factory,
+        # All of the parent's but what one agent alone keeps: a field added later
+        # is inherited unless it is reset here. The team sets ``label`` as the
+        # agent joins, and the agent its ``spill_dir`` from its journal.
+        tool_context=replace(parent.runtime.tool_context, files=FileTracker()),
         max_rounds=max_rounds,
         max_spend_usd=max_spend_usd,
         agents_md=parent.agents_md,
-        max_result_chars=context.max_result_chars,
         environment=parent.environment,
+        user=parent.user,
         account=account,
         persistent_retry=parent.runtime.persistent_retry,
-        columns=context.columns,
     )
+    agent.runtime.wake_schedules = parent.runtime.wake_schedules
     agent.model_cache = dict(parent.model_cache)
     return agent
 
@@ -724,16 +802,69 @@ async def _answer(
 class _Tally:
     """What a child's model calls cost, counted as they finish."""
 
-    tokens: int = 0
-    cost: float = 0.0
+    tokens: TokenCount = field(default_factory=TokenCount)
+    spend: TokenCost = field(default_factory=TokenCost)
     calls: int = 0
 
     def __call__(self, event: types.RuntimeEvent) -> None:
         """Count a finished model call."""
-        if isinstance(event, types.ModelResponseComplete):
-            self.tokens += event.response.tokens.total
-            self.cost += event.response.spend.total
-            self.calls += sum(isinstance(r, ToolCall) for r in event.response.records)
+        if isinstance(event, types.ModelResponseCompleted) and isinstance(
+            event.outcome,
+            Succeeded,
+        ):
+            response = event.outcome.value
+            self.tokens += response.tokens
+            self.spend += response.spend
+            self.calls += sum(isinstance(r, ToolCall) for r in response.records)
+
+
+@dataclass(slots=True, kw_only=True)
+class _ReplyWriter:
+    """Writes what a child says, and the first line of each call it makes, as it works."""
+
+    stdout: Stream[str]
+    tools: Mapping[str, Tool]
+    last: str = ""
+    """The last line written."""
+
+    def __call__(self, event: types.RuntimeEvent) -> None:
+        """Write each text and call of a finished model call."""
+        if not (
+            isinstance(event, types.ModelResponseCompleted)
+            and isinstance(event.outcome, Succeeded)
+        ):
+            return
+        for record in event.outcome.value.records:
+            if isinstance(record, AssistantMessage) and record.content not in {
+                None,
+                "",
+            }:
+                self._write(f"{record.content}\n")
+            elif isinstance(record, ToolCall):
+                tool = self.tools.get(record.name)
+                named = tool.summary(record.arguments) if tool else record.name
+                self._write(f"{named.partition('\n')[0]}\n")
+
+    def _write(self, line: str) -> None:
+        self.stdout.write(line)
+        self.last = line
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _DetachOnWait:
+    """Frees the parent of a spawn whose child began waiting out a spent quota.
+
+    The wait may last days, and a parent blocked in the call never reads its
+    child's reports: detached, it reads the wait now and the reply when it comes.
+    """
+
+    parent: Agent
+    task: asyncio.Future[object] | None
+
+    def __call__(self, event: types.RuntimeEvent) -> None:
+        """Detach the spawn's call at the child's first quota wait."""
+        if isinstance(event, types.ModelResponseSuspended) and event.opens_a_quota_wait:
+            self.parent.runtime.detach(self.task)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -745,21 +876,23 @@ class _Forward:
 
     def __call__(self, event: types.RuntimeEvent) -> None:
         """Republish ``event`` on the parent's runtime."""
-        if isinstance(
-            event,
-            (
-                types.ModelResponseComplete,
-                types.ModelResponseError,
-                types.ModelCallSuspended,
-                types.LoginSwitched,
-                types.LoginsSpent,
-                types.CompactComplete,
-                types.DetachedResult,
-                AgentToAgentMessage,
-                ToolResult,
-            ),
-        ):
-            self.parent.runtime.publish(types.ChildEvent(label=self.label, inner=event))
+        match event:
+            # A child's halt, a call of its that failed while its turn went on, and a
+            # compaction of its that did not happen, are its own.
+            case (
+                types.ModelResponseCompleted(outcome=Succeeded())
+                | ModelIdle(outcome=Failed())
+                | types.ModelResponseSuspended()
+                | types.LoginSwitched()
+                | types.SessionCompactCompleted(outcome=Succeeded())
+                | AgentMessage()
+                | ToolMessage()
+            ):
+                self.parent.runtime.publish(
+                    types.ChildEvent(label=self.label, event=event),
+                )
+            case _:
+                pass
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -775,12 +908,15 @@ class _Charge:
 
     def __call__(self, event: types.RuntimeEvent) -> None:
         """Charge a finished model call to each payer."""
-        if isinstance(event, types.ModelResponseComplete):
-            usd = event.response.spend.total
-        elif isinstance(event, types.Charged) and event.by == self.label:
-            usd = event.usd
+        if isinstance(event, types.ModelResponseCompleted) and isinstance(
+            event.outcome,
+            Succeeded,
+        ):
+            spend = event.outcome.value.spend
+        elif isinstance(event, types.SessionSpendCharged) and event.label == self.label:
+            spend = event.spend
         else:
             return
-        if usd:
+        if spend.total:
             for payer in self.payers:
-                payer.charge(usd, by=self.label)
+                payer.charge(spend, label=self.label)

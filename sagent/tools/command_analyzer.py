@@ -1,7 +1,7 @@
 """Command analyzer: what a Bash command does, read before it runs.
 
 ``invocations`` splits a command into the simple commands it runs.
-``ReadOnly`` says whether they only read, so the call may run beside others.
+``ReadOnly`` says whether they only read, so ``rewrite`` may split the line into calls.
 ``rewrite`` says whether they are another tool's job, as ``cat`` is Read's;
 a tool takes on such commands by defining ``from_shell``.
 
@@ -88,8 +88,9 @@ class Invocation:
     env_prefix: Mapping[str, str] = field(default_factory=dict[str, str])
     """Leading ``KEY=value`` words, as in ``LC_ALL=C grep``."""
 
-    captures_stdout: bool = False
-    """Whether a redirect sends its output to a file."""
+    diverts_output: bool = False
+    """Whether a redirect writes a file or keeps stdout off the screen, as no
+    tool call does; ``2>/dev/null`` and ``2>&1`` do neither."""
 
     expands: bool = False
     """Whether bash fills in a word first, as ``$x`` or ``$(...)``; ``~`` is no expansion."""
@@ -102,7 +103,7 @@ class Invocation:
             stage = stage.piped_into
 
 
-class ShellTool(Tool, Protocol):
+class ShellTool(Tool[object, object, object], Protocol):
     """A tool that can stand in for a shell command."""
 
     def from_shell(
@@ -178,7 +179,7 @@ def rewrite(
     if len(exact) == len(claims) == 1:
         return exact[0]
     if len(exact) == len(claims) and reads and not _falls_back(trees):
-        unique = {json_dumps({"t": r.tool.name, "a": r.arguments}): r for r in exact}
+        unique = {(r.tool.name, json_dumps(r.arguments)): r for r in exact}
         return tuple(unique.values())
     lines = [
         outcome if isinstance(outcome, str) else f"{peer.name} {json_dumps(outcome)}"
@@ -211,10 +212,12 @@ def invocations(command: str) -> tuple[Invocation, ...] | None:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReadOnly:
-    """Which commands only read, so a call running only them may run beside others.
+    """Which commands only read, so ``rewrite`` may split a line of them into separate calls.
 
-    An unknown command, a redirect, a loop, or an unparsed line counts as
-    writing: a wrong ``False`` only serializes, a wrong ``True`` races writers.
+    An unknown command, a loop, an unparsed line, or any redirect but one that
+    drops output (``2>/dev/null``) or merges it (``2>&1``) counts as writing:
+    a wrong ``False`` only keeps the line one call; a wrong ``True`` runs
+    writers apart and at once.
     """
 
     utilities: frozenset[str]
@@ -256,7 +259,7 @@ class ReadOnly:
 
         """
         asset = files(__package__) / "assets" / "bash.yaml"
-        text = asset.read_text(encoding="utf-8")
+        text = asset.read_bytes().decode()
         return from_plain(parse(text, aliases=True, source=str(asset)), cls)
 
     def reads(self, command: str) -> bool:
@@ -278,10 +281,17 @@ class ReadOnly:
             return self._safe_command(node)
         if node.kind in {"pipeline", "list"}:
             # Glue kinds are listed, so a kind bashlex adds later fails closed.
-            glue = {"operator", "pipe", "reservedword", "word", "assignment"}
-            return all(self._safe(part) for part in node.parts if part.kind not in glue)
+            return all(
+                self._safe(part)
+                for part in node.parts
+                if part.kind not in {"operator", "pipe", "reservedword"}
+            )
+        # A subshell or group is its brackets around a body; a loop or
+        # conditional is one node of its own kind, which fails below.
         if node.kind == "compound":
-            return all(self._safe(part) for part in node.list)
+            return all(
+                self._safe(part) for part in node.list if part.kind != "reservedword"
+            )
         if node.kind in {"commandsubstitution", "processsubstitution"}:
             return self._safe(node.command)
         # `bashlex` leaves an expansion's text unparsed, so the ``rm`` that
@@ -293,12 +303,11 @@ class ReadOnly:
 
     def _safe_command(self, node: Node) -> bool:
         """Return whether one simple command only reads."""
-        if any(part.kind == "redirect" for part in node.parts):
+        if not all(_drops_or_merges(p) for p in node.parts if p.kind == "redirect"):
             return False
         for part in node.parts:
             if part.kind in {"word", "assignment"} and not all(
-                self._safe(sub)
-                for sub in (part.parts if hasattr(part, "parts") else ())
+                self._safe(sub) for sub in part.parts
             ):
                 return False
         words = [part.word for part in node.parts if part.kind == "word"]
@@ -368,19 +377,16 @@ class ReadOnly:
     def _flagged(self, key: str, args: list[str]) -> bool:
         """Return whether any of ``args`` starts with a write flag of ``key``."""
         prefixes = self.write_flags.get(key, ())
-        return bool(prefixes) and any(arg.startswith(prefixes) for arg in args)
+        return any(arg.startswith(prefixes) for arg in args)
 
+    # A valued flag takes the next word whatever it is, as ``git -C`` does; one
+    # that ends the line leaves an index past the end, which slices to nothing.
     def _skip_flags(self, exe: str, args: Sequence[str]) -> int:
         """Return the index of the first argument past ``exe``'s leading flags."""
         takes_value = self.leading_flags.get(exe, frozenset[str]())
         i = 0
         while i < len(args) and args[i].startswith("-"):
-            valued = (
-                args[i] in takes_value
-                and i + 1 < len(args)
-                and not args[i + 1].startswith("-")
-            )
-            i += 2 if valued else 1
+            i += 2 if args[i] in takes_value else 1
         return i
 
 
@@ -409,7 +415,7 @@ def operands(
             out.extend(args[i + 1 :])
             break
         if arg.startswith("-") and arg != "-":
-            i += 2 if arg in takes_value and i + 1 < len(args) else 1
+            i += 2 if arg in takes_value else 1
             continue
         out.append(arg)
         i += 1
@@ -429,8 +435,8 @@ def replaceable(
     """Return whether one tool call could do what ``invocation`` does.
 
     The command must be one of ``exes``, without an environment prefix or a
-    redirect, and its output may pass only through stages that cut it short:
-    ``head``, ``tail``, ``cat``, ``less``, ``more``.
+    redirect that diverts its output, and that output may pass only through
+    stages that cut it short: ``head``, ``tail``, ``cat``, ``less``, ``more``.
 
     Args:
       invocation: One simple command, with its pipeline.
@@ -445,11 +451,7 @@ def replaceable(
       replaceable: ``True`` when one call covers it.
 
     """
-    if (
-        invocation.exe not in exes
-        or invocation.env_prefix
-        or invocation.captures_stdout
-    ):
+    if invocation.exe not in exes or invocation.env_prefix or invocation.diverts_output:
         return False
     if any(_sink_blocks(sink, counted=counted) for sink in invocation.downstream()):
         return False
@@ -524,9 +526,9 @@ def resolve(cwd: str | None, path: str) -> str | None:
         return path
     if cwd is None:
         return None
-    if path in {"", "."}:
-        return cwd
-    return str(PurePosixPath(cwd) / path) if cwd else path
+    # The joined path drops ``.`` parts and is ``.`` itself when it names no more.
+    joined = str(PurePosixPath(cwd, path))
+    return "" if joined == "." else joined
 
 
 def drop_cd(command: str, *, cwd: str) -> str:
@@ -549,12 +551,9 @@ def drop_cd(command: str, *, cwd: str) -> str:
         return command
     first = trees[0]
     if first.kind == "list":
+        # A list's parts alternate commands and operators; ``cd X;`` has two.
         parts = first.parts
-        if (
-            len(parts) < 3
-            or parts[1].kind != "operator"
-            or parts[1].op not in {"&&", ";"}
-        ):
+        if len(parts) < 3 or parts[1].op not in {"&&", ";"}:
             return command
         cd, rest = parts[0], parts[2]
     elif first.kind == "command" and len(trees) > 1:
@@ -627,7 +626,7 @@ def _parse(command: str) -> tuple[Node, ...] | None:
     return tuple(trees) or None
 
 
-# `bashlex` hangs ``(grep p f) > out``'s redirect on the compound; ``captured``
+# `bashlex` hangs ``(grep p f) > out``'s redirect on the compound; ``diverted``
 # carries it down to the commands inside.
 def _walk(
     node: Node,
@@ -635,26 +634,30 @@ def _walk(
     cwd: str | None,
     out: list[Invocation],
     pipelines: Iterator[int],
-    captured: bool = False,
+    diverted: bool = False,
     sink: Invocation | None = None,
 ) -> None:
     """Append every simple command under ``node`` to ``out``."""
-    captured = captured or _redirects_stdout(node)
+    redirects = node.redirects if hasattr(node, "redirects") else ()
+    diverted = diverted or any(_diverts(r) for r in redirects)
     if node.kind == "command":
-        command = _command(node, cwd=cwd, pipeline=next(pipelines))
+        command = _command(node)
+        pipeline = next(pipelines)
         if command.exe:
             out.append(
                 replace(
                     command,
+                    cwd=cwd,
+                    pipeline=pipeline,
                     piped_into=sink,
-                    captures_stdout=command.captures_stdout or captured,
+                    diverts_output=command.diverts_output or diverted,
                 ),
             )
         _walk_substitutions(node, cwd=cwd, out=out, pipelines=pipelines)
     elif node.kind == "pipeline":
-        _walk_pipeline(node, cwd=cwd, out=out, pipelines=pipelines, captured=captured)
+        _walk_pipeline(node, cwd=cwd, out=out, pipelines=pipelines, diverted=diverted)
     elif node.kind == "list":
-        _walk_list(node, cwd=cwd, out=out, pipelines=pipelines, captured=captured)
+        _walk_list(node, cwd=cwd, out=out, pipelines=pipelines, diverted=diverted)
     else:
         # Loop bodies too: ``for f in *; do cat $f; done`` is still Read's job.
         for child in _children(node):
@@ -663,7 +666,7 @@ def _walk(
                 cwd=cwd,
                 out=out,
                 pipelines=pipelines,
-                captured=captured,
+                diverted=diverted,
                 sink=sink,
             )
 
@@ -676,7 +679,7 @@ def _walk_list(
     cwd: str | None,
     out: list[Invocation],
     pipelines: Iterator[int],
-    captured: bool,
+    diverted: bool,
 ) -> None:
     """Walk ``A && B ; C``, carrying each ``cd`` into what follows it."""
     here = before = cwd
@@ -686,22 +689,24 @@ def _walk_list(
                 here = before
             continue
         if part.kind == "command":
-            command = _command(part, cwd=here, pipeline=-1)
-            if command.exe == "cd" and not command.captures_stdout:
+            command = _command(part)
+            if command.exe == "cd" and not command.diverts_output:
                 before = here
                 here = _cd(here, command.args)
                 continue
         before = here
-        _walk(part, cwd=here, out=out, pipelines=pipelines, captured=captured)
+        _walk(part, cwd=here, out=out, pipelines=pipelines, diverted=diverted)
 
 
+# Only the last stage's output reaches an enclosing redirect, whether that stage
+# is a command or a compound; every earlier stage writes into the next.
 def _walk_pipeline(
     node: Node,
     *,
     cwd: str | None,
     out: list[Invocation],
     pipelines: Iterator[int],
-    captured: bool,
+    diverted: bool,
 ) -> None:
     """Walk ``A | B | C``, linking each stage to its neighbours."""
     pipeline = next(pipelines)
@@ -719,14 +724,15 @@ def _walk_pipeline(
                 piped_into=after,
             )
             continue
-        command = _command(stages[i], cwd=cwd, pipeline=pipeline)
+        command = _command(stages[i])
         if command.exe:
-            # Only the last stage's output reaches an enclosing redirect.
-            last = i == len(stages) - 1
             linked[i] = replace(
                 command,
+                cwd=cwd,
+                pipeline=pipeline,
                 piped_into=after,
-                captures_stdout=command.captures_stdout or (captured and last),
+                diverts_output=command.diverts_output
+                or (diverted and i == len(stages) - 1),
             )
     previous: Invocation | None = None
     for i, stage in enumerate(stages):
@@ -739,13 +745,14 @@ def _walk_pipeline(
             _walk_substitutions(stage, cwd=cwd, out=out, pipelines=pipelines)
         else:
             # What runs inside a compound stage feeds what the stage feeds.
+            last = i == len(stages) - 1
             _walk(
                 stage,
                 cwd=cwd,
                 out=out,
                 pipelines=pipelines,
-                captured=captured,
-                sink=linked[i + 1] if i + 1 < len(stages) else None,
+                diverted=diverted and last,
+                sink=None if last else linked[i + 1],
             )
 
 
@@ -764,31 +771,25 @@ def _walk_substitutions(
             _walk(child, cwd=cwd, out=out, pipelines=pipelines)
 
 
-def _command(node: Node, *, cwd: str | None, pipeline: int) -> Invocation:
-    """Return a ``command`` node as an ``Invocation``, not yet linked."""
+def _command(node: Node) -> Invocation:
+    """Return a ``command`` node as an ``Invocation``, not yet placed or linked."""
     env: dict[str, str] = {}
     words: list[str] = []
-    captures = expands = False
+    diverts = expands = False
     for part in node.parts:
         if part.kind == "redirect":
-            # Only a redirect of stdout hides output; ``2>&1`` does not.
-            captures |= part.type in {">", ">>", ">&", ">|"} and part.input in {None, 1}
+            diverts |= _diverts(part)
         elif part.kind == "assignment" and not words:
             key, _, value = part.word.partition("=")
             env[key] = value
         elif part.kind == "word":
             words.append(part.word)
-            expands |= any(
-                sub.kind != "tilde"
-                for sub in (part.parts if hasattr(part, "parts") else ())
-            )
+            expands |= any(sub.kind != "tilde" for sub in part.parts)
     return Invocation(
         exe=words[0] if words else "",
         args=tuple(words[1:]),
-        cwd=cwd,
-        pipeline=pipeline,
         env_prefix=env,
-        captures_stdout=captures,
+        diverts_output=diverts,
         expands=expands,
     )
 
@@ -796,34 +797,43 @@ def _command(node: Node, *, cwd: str | None, pipeline: int) -> Invocation:
 # Bare ``cd`` goes to ``$HOME`` and ``cd -`` to ``$OLDPWD``, neither in the text.
 def _cd(cwd: str | None, args: tuple[str, ...]) -> str | None:
     """Return where a ``cd`` with ``args`` leaves the shell."""
-    paths = [arg for arg in args if not arg.startswith("-") or arg == "-"]
+    paths = operands(args)
     if not paths or paths[0] == "-":
         return None
     return resolve(cwd, paths[0])
 
 
-def _redirects_stdout(node: Node) -> bool:
-    """Return whether a compound node sends its output to a file."""
-    return hasattr(node, "redirects") and any(
-        r.type in {">", ">>", ">&", ">|"} and r.input in {None, 1}
-        for r in node.redirects
+def _diverts(redirect: Node) -> bool:
+    """Return whether ``redirect`` writes a file or keeps stdout off the screen."""
+    if redirect.type in {"<", "<<", "<<-", "<<<", "<&"}:
+        return False
+    return redirect.input in {None, 1} or not _drops_or_merges(redirect)
+
+
+# An input redirect is neither, so ``ReadOnly`` counts ``<`` and a heredoc as
+# writing: a wrong ``False`` only serializes, so only what is known safe passes.
+def _drops_or_merges(redirect: Node) -> bool:
+    """Return whether ``redirect`` sends output to ``/dev/null`` or another descriptor."""
+    output = redirect.output
+    return redirect.type in {">", ">>", ">|", ">&", "&>", "&>>"} and (
+        isinstance(output, int)
+        or (not isinstance(output, str) and output.word == "/dev/null")
     )
 
 
 # `bashlex` hangs children on ``parts``, ``list``, or ``command``, by construct.
 def _children(node: Node) -> list[Node]:
     """Return every node directly under ``node``."""
-    out = [
+    return [
         *(node.parts if hasattr(node, "parts") else ()),
         *(node.list if hasattr(node, "list") else ()),
         *((node.command,) if hasattr(node, "command") else ()),
     ]
-    return [child for child in out if child is not node and hasattr(child, "kind")]
 
 
 def _sink_blocks(sink: Invocation, *, counted: bool) -> bool:
     """Return whether ``sink`` does more to what flows into it than cut it."""
-    if sink.captures_stdout:
+    if sink.diverts_output:
         return True
     if _passes_through(sink.exe):
         return False
@@ -870,9 +880,10 @@ def _cd_to(node: Node, cwd: str) -> bool:
     words = node.parts
     if len(words) != 2 or words[0].word != "cd":
         return False
-    # A word bash fills in, ``~`` included, names a place the text does not say.
+    # A word bash fills in, ``~`` included, names a place the text does not say;
+    # each fill-in, a tilde too, is one of the word's parts.
     target = words[1]
-    if getattr(target, "parts", ()) or target.word.startswith("~"):
+    if target.parts:
         return False
     here = posixpath.normpath(cwd)
     return posixpath.normpath(PurePosixPath(here) / target.word) == here

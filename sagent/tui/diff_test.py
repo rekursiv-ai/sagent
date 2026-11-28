@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, Final
+
 import io
 import re
 
 from rich.console import Console
+from rich.style import Style
 
 import pytest
 
-from sagent.session.types import FileEditResult, FileWriteResult, Splice
+from sagent.journal.types import Splice
+from sagent.lib.userdirs import config_dir
 from sagent.tui.diff import (
     DiffStyle,
     highlight_source,
@@ -17,6 +21,12 @@ from sagent.tui.diff import (
     splice_diff,
     write_diff,
 )
+from sagent.tui.theme import load_theme
+from sagent.tui.types import Sticky
+
+
+if TYPE_CHECKING:
+    from sagent.tui.theme import Theme
 
 
 _ADDED = "48;2;34;92;43"
@@ -24,6 +34,14 @@ _REMOVED = "48;2;122;41;54"
 _ADDED_WORD = "48;2;56;166;96"
 _REMOVED_WORD = "48;2;179;89;107"
 _GUTTER = "38;2;160;160;160"
+
+_CONTRAST: Final = DiffStyle(
+    added="on rgb(34,92,43)",
+    removed="on rgb(122,41,54)",
+    added_word="on rgb(56,166,96)",
+    removed_word="on rgb(179,89,107)",
+    gutter="rgb(160,160,160)",
+)
 
 
 def _plain(diff: str, *, path: str = "", width: int = 40) -> list[str]:
@@ -37,9 +55,12 @@ def _ansi(
     diff: str,
     *,
     path: str = "",
-    style: DiffStyle | None = None,
+    style: DiffStyle | None = _CONTRAST,
     width: int = 40,
+    lines: tuple[int, int] | None = None,
+    theme: Theme | None = None,
 ) -> list[str]:
+    """Render with explicit contrast colors, or ``style=None`` for theme defaults."""
     out = io.StringIO()
     console = Console(
         file=out,
@@ -47,7 +68,15 @@ def _ansi(
         color_system="truecolor",
         force_terminal=True,
     )
-    render_diff(console, diff, row_indent="  ", path=path, style=style)
+    render_diff(
+        console,
+        diff,
+        row_indent="  ",
+        path=path,
+        style=style,
+        lines=lines,
+        theme=theme,
+    )
     return out.getvalue().splitlines()
 
 
@@ -73,7 +102,7 @@ def test_every_row_starts_with_the_row_indent() -> None:
     out = io.StringIO()
     console = Console(file=out, width=20, color_system=None, highlight=False)
     diff = "@@ -0,0 +1,3 @@\n+a\n+" + "b" * 20 + "\n+c\n"
-    render_diff(console, diff, row_indent="     ", lines=(2, 0))
+    render_diff(console, diff, row_indent="     ", path="", lines=(2, 0))
     assert [row.rstrip() for row in out.getvalue().splitlines()] == [
         "     1 a",
         "     2 " + "b" * 13,
@@ -258,7 +287,10 @@ def test_the_style_picks_the_colors() -> None:
 
 
 def test_a_threshold_of_one_marks_words_in_any_change() -> None:
-    rows = _ansi("@@ -1 +1 @@\n-alpha\n+omega\n", style=DiffStyle(word_threshold=1.0))
+    rows = _ansi(
+        "@@ -1 +1 @@\n-alpha\n+omega\n",
+        style=DiffStyle(word_threshold=1.0, removed_word="on rgb(179,89,107)"),
+    )
     assert _styled(rows[0], _REMOVED_WORD) == "alpha"
 
 
@@ -314,6 +346,35 @@ def test_an_inserted_line_does_not_stop_the_pairing_after_it() -> None:
     assert _styled(rows[1], _REMOVED_WORD) == "b"
 
 
+@pytest.mark.parametrize(
+    ("diff", "row", "word"),
+    [
+        (
+            "@@ -1,2 +1,3 @@\n-same\n-alpha one\n+same\n+alpha two\n+beta three\n",
+            3,
+            "two",
+        ),
+        (
+            "@@ -1,3 +1,2 @@\n-same\n-alpha one\n-beta three\n+same\n+alpha two\n",
+            4,
+            "two",
+        ),
+        (
+            "@@ -1,3 +1,3 @@\n-same\n-alpha one\n-beta one\n+same\n+alpha two\n+beta two\n",
+            5,
+            "two",
+        ),
+    ],
+    ids=["more-added", "more-removed", "two-pairs"],
+)
+def test_lines_after_a_twin_pair_with_the_lines_across_from_them(
+    diff: str,
+    row: int,
+    word: str,
+) -> None:
+    assert _styled(_ansi(diff)[row], _ADDED_WORD) == word
+
+
 def test_the_file_name_picks_the_highlighting() -> None:
     diff = "@@ -1 +1 @@\n-def foo(): pass\n+def bar(): pass\n"
     assert _ansi(diff, path="x.py") != _ansi(diff, path="x.unknownext")
@@ -344,17 +405,13 @@ def test_highlight_source_is_plain_for_an_unknown_language_or_no_code() -> None:
 
 
 def test_splice_diff_numbers_each_hunk_for_the_file_after_the_edit() -> None:
-    result = FileEditResult(
-        call_id="1",
-        path="a.py",
-        edits=(
-            Splice(before="a\nb", after="c", start=3),
-            Splice(before="", after="x\ny", start=10),
-            Splice(after="z"),
-            Splice(before="w", start=20),
-        ),
+    edits = (
+        Splice(before="a\nb", after="c", start=3),
+        Splice(before="", after="x\ny", start=10),
+        Splice(after="z"),
+        Splice(before="w", start=20),
     )
-    assert splice_diff(result).split("\n") == [
+    assert splice_diff(edits).split("\n") == [
         "@@ -3,2 +3,1 @@",
         "-a",
         "-b",
@@ -370,20 +427,19 @@ def test_splice_diff_numbers_each_hunk_for_the_file_after_the_edit() -> None:
 
 
 def test_an_edit_with_no_splices_is_an_empty_diff() -> None:
-    assert splice_diff(FileEditResult(call_id="1", path="a.py")) == ""
+    assert splice_diff(()) == ""
 
 
 def test_a_write_is_a_diff_adding_every_line_from_one() -> None:
-    write = FileWriteResult(call_id="1", path="a.py", content="a\nb\n")
-    assert write_diff(write) == "@@ -0,0 +1,2 @@\n+a\n+b"
-    assert write_diff(FileWriteResult(call_id="2")) == "@@ -0,0 +1,0 @@"
+    assert write_diff("a\nb\n") == "@@ -0,0 +1,2 @@\n+a\n+b"
+    assert write_diff("") == "@@ -0,0 +1,0 @@"
 
 
 def test_a_cut_diff_keeps_its_head_and_tail_and_counts_every_line() -> None:
     diff = "@@ -0,0 +1,5 @@\n+a\n+b\n+c\n+d\n+e"
     out = io.StringIO()
     console = Console(file=out, width=40, color_system=None, highlight=False)
-    render_diff(console, diff, row_indent="  ", lines=(1, 2))
+    render_diff(console, diff, row_indent="  ", path="", lines=(1, 2))
     assert [row.rstrip() for row in out.getvalue().splitlines()] == [
         "  1 a",
         "    ⋯ 2 lines ⋯",
@@ -391,6 +447,201 @@ def test_a_cut_diff_keeps_its_head_and_tail_and_counts_every_line() -> None:
         "  5 e",
     ]
     assert _plain(diff) == [f"  {i} {c}" for i, c in enumerate("abcde", 1)]
+
+
+def test_a_diff_of_only_headers_prints_nothing() -> None:
+    assert _plain("--- a\n+++ b\n@@ -1,0 +1,0 @@\n") == []
+
+
+def test_the_margin_widens_with_the_largest_number_on_either_side() -> None:
+    assert _plain("@@ -9 +8 @@\n-a\n+b\n c\n") == [
+        "  9 a",
+        "  8 b",
+        "  9 c",
+    ]
+    assert _plain("@@ -10 +8 @@\n-a\n+b\n") == ["  10 a", "   8 b"]
+    assert _plain("@@ -8 +9 @@\n+a\n b\n") == ["   9 a", "  10 b"]
+
+
+def test_a_lines_cut_that_would_keep_every_line_cuts_none() -> None:
+    out = io.StringIO()
+    console = Console(file=out, width=40, color_system=None, highlight=False)
+    render_diff(
+        console,
+        "@@ -0,0 +1,2 @@\n+a\n+b",
+        row_indent="",
+        path="",
+        lines=(1, 1),
+    )
+    assert [row.rstrip() for row in out.getvalue().splitlines()] == ["1 a", "2 b"]
+
+
+def test_a_fill_widens_to_the_longest_line_less_its_sigil() -> None:
+    rows = _ansi(f"@@ -1 +1 @@\n-a\n+{'b' * 98}\n", width=200)
+    assert [len(_visible(r)) for r in rows] == [102, 102]
+
+
+def test_a_turn_s_earlier_width_is_kept() -> None:
+    out = io.StringIO()
+    console = Console(
+        file=out,
+        width=200,
+        color_system="truecolor",
+        force_terminal=True,
+    )
+    sticky = Sticky()
+    for diff in (f"@@ -1 +1 @@\n+{'b' * 100}\n", "@@ -1 +1 @@\n+a\n"):
+        render_diff(console, diff, row_indent="  ", path="", sticky=sticky)
+    assert [len(_visible(r)) for r in out.getvalue().splitlines()] == [104, 104]
+
+
+def test_the_cut_marker_is_dim() -> None:
+    out = io.StringIO()
+    console = Console(file=out, width=40, color_system="truecolor", force_terminal=True)
+    render_diff(
+        console,
+        "@@ -0,0 +1,3 @@\n+a\n+b\n+c",
+        row_indent="",
+        path="",
+        lines=(1, 1),
+    )
+    assert ("2", "⋯ 1 lines ⋯") in _segments(out.getvalue().splitlines()[1])
+
+
+def test_a_wrapped_changed_line_keeps_its_background_under_the_number() -> None:
+    rows = _ansi(f"@@ -1 +1 @@\n+{'b' * 150}\n", width=200)
+    assert _styled(rows[1], _ADDED).startswith("  ")
+    assert not _styled(rows[1], _ADDED).startswith("    ")
+
+
+def test_a_context_line_is_padded_with_no_background() -> None:
+    (row,) = _ansi("@@ -1 +1 @@\n context\n")
+    assert _visible(row).rstrip() == "  1 context"
+    assert "\x1b[48" not in row
+
+
+def test_a_changed_word_and_the_rest_of_its_line_each_keep_their_own_color() -> None:
+    _, added = _ansi("@@ -1 +1 @@\n-a b c d e\n+a b X d e\n")
+    assert _styled(added, _ADDED_WORD) == "X"
+    assert _styled(added, _ADDED).startswith("1 a b  d e")
+
+
+def test_an_unchanged_twin_prints_as_a_changed_line() -> None:
+    rows = _ansi("@@ -1,2 +1,2 @@\n-same\n-tail b\n+same\n+tail c\n")
+    assert _styled(rows[0], _REMOVED).startswith("1 same")
+    assert _styled(rows[2], _ADDED).startswith("1 same")
+
+
+def test_a_trailing_space_in_a_line_is_kept() -> None:
+    assert _plain("@@ -1 +1 @@\n+a  \n+b\n", path="x.py")[0] == "  1 a"
+    assert highlight_source("x  \n", "python").plain == "x  "
+    assert highlight_source("x\n\n", "python").plain == "x"
+
+
+def _wide(words: int, last: str) -> str:
+    # Its first word differs too, so no run of the alike ones starts both lines.
+    return " ".join([last, *["a"] * words, last])
+
+
+@pytest.mark.parametrize("words", [120])
+def test_a_long_line_s_one_changed_word_is_found_among_many_alike(words: int) -> None:
+    # Two hundred tokens or more is where difflib's autojunk would junk the
+    # common ones and match nothing.
+    rows = _ansi(f"@@ -1 +1 @@\n-{_wide(words, 'b')}\n+{_wide(words, 'c')}\n")
+    assert "".join(_styled(row, _ADDED_WORD) for row in rows) == "cc"
+
+
+def test_a_long_run_of_alike_lines_still_pairs_the_one_that_changed() -> None:
+    # Junking the two hundred alike lines would pair every line off by one.
+    same = "-s\n" * 205
+    diff = f"@@ -1 +1 @@\n{same}-tail value b\n+new\n{same.replace('-', '+')}+tail value c\n"
+    rows = _ansi(diff, lines=(0, 1))
+    assert _styled(rows[-1], _ADDED_WORD) == "c"
+
+
+def test_default_diff_restores_original_line_and_word_backgrounds() -> None:
+    diff = "@@ -1 +1 @@\n-value = 1 + 2\n+value = 1 + 3"
+    assert _ansi(diff, path="x.py", style=None) == _ansi(
+        diff,
+        path="x.py",
+        style=_CONTRAST,
+    )
+    removed, added = _ansi(diff, style=None)
+    assert _styled(removed, _REMOVED_WORD) == "2"
+    assert _styled(added, _ADDED_WORD) == "3"
+    assert _styled(removed, _GUTTER) == "1 "
+    assert _styled(added, _GUTTER) == "1 "
+
+
+def test_terminal_diff_has_semantic_ansi_colors_without_backgrounds() -> None:
+    rows = _ansi(
+        "@@ -1 +1 @@\n-value = 1 + 2\n+value = 1 + 3",
+        path="x.py",
+        style=None,
+        theme=load_theme("terminal"),
+    )
+    codes = {
+        int(part)
+        for row in rows
+        for code, _ in _segments(row)
+        for part in code.split(";")
+    }
+    assert not ({38, 48, *range(40, 48), *range(100, 108)} & codes)
+    assert "3" in _visible(rows[1])
+
+
+@pytest.mark.parametrize("name", ["terminal", "light", "dark"])
+@pytest.mark.parametrize("paired", [False, True])
+def test_changed_gutters_keep_the_change_color_over_base_text(
+    name: str,
+    paired: bool,
+) -> None:
+    theme = load_theme(name)
+    before, after = ("value = 1", "value = 2") if paired else ("old", "new")
+    rows = _ansi(
+        f"@@ -1 +1 @@\n-{before}\n+{after}",
+        style=None,
+        theme=theme,
+    )
+    for row, role in zip(rows, ("removed", "added"), strict=True):
+        color = theme.style(role).color
+        assert color is not None
+        codes = color.get_ansi_codes()
+        assert _styled(row, ";".join(codes)).startswith("1 ")
+
+
+def test_custom_diff_theme_marks_lines_and_changed_words() -> None:
+    themes = config_dir() / "rekursiv-ai" / "sagent" / "themes"
+    themes.mkdir(parents=True)
+    (themes / "diff.yaml").write_text(
+        "preset: terminal\nstyles:\n  added: cyan\n  removed: magenta\n"
+        "  added_word: bold cyan\n  removed_word: bold magenta\n",
+    )
+    removed, added = _ansi(
+        "@@ -1 +1 @@\n-value = 1 + 2\n+value = 1 + 3",
+        style=None,
+        theme=load_theme("diff"),
+    )
+    assert _styled(removed, "1;35") == "2"
+    assert _styled(added, "1;36") == "3"
+    assert "value = 1 + " in _styled(removed, "35")
+    assert "value = 1 + " in _styled(added, "36")
+
+
+@pytest.mark.parametrize("language", ["python", "text", "unknown-language"])
+def test_source_inherits_custom_text_and_syntax_roles(language: str) -> None:
+    themes = config_dir() / "rekursiv-ai" / "sagent" / "themes"
+    themes.mkdir(parents=True)
+    (themes / "source.yaml").write_text(
+        "preset: terminal\nstyles:\n  text: magenta\n  keyword: cyan\n",
+    )
+    text = highlight_source("sample", language, theme=load_theme("source"))
+    console = Console(file=io.StringIO())
+    assert text.plain == "sample"
+    assert text.get_style_at_offset(console, 0).color == Style.parse("magenta").color
+    if language == "python":
+        token = highlight_source("return", language, theme=load_theme("source"))
+        assert token.get_style_at_offset(console, 0).color == Style.parse("cyan").color
 
 
 if __name__ == "__main__":

@@ -2,8 +2,10 @@
 
 A skill is ``<name>/SKILL.md`` under a skills directory: ``.sagent/skills`` in
 the directory the agent started in and each parent, the nearest first, then the
-user's ``data_dir() / "rekursiv-ai" / "sagent" / "skills"``. A name found twice
-is the first one found. The file's YAML frontmatter gives its ``name`` and the
+user's ``data_dir() / "rekursiv-ai" / "sagent" / "skills"``, then sagent's own. A
+name found twice is the first one found. A project's skills are read with its
+``Project`` tier of AGENTS.md files, the user's with its ``User`` tier
+(``agents_md.Tier``); sagent's own always. The file's YAML frontmatter gives its ``name`` and the
 ``description`` saying when to use it; a skill's directory may hold more skills.
 
 The skills visible from where the agent started ride in this tool's reminder, so
@@ -13,16 +15,16 @@ body, whole. A ``cd`` changes neither: the list stays as the window first read i
 Typical usage example:
 
   skill = Skill()
-  result = await skill.call(context, {"skill": "tdd", "args": "the parser"})
+  result = await settled(skill.call(context, {"skill": "tdd", "args": "the parser"}))
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from html import escape
 from importlib.resources import files
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Literal
+from xml.sax.saxutils import escape
 
 import asyncio
 import logging
@@ -32,11 +34,17 @@ from treekle import ReadError, from_plain
 
 import yaml
 
-from sagent.agent.agents_md import frontmatter
+from sagent.agent.agents_md import TIERS, Tier, frontmatter
+from sagent.journal.types import SkillResult
 from sagent.lib.userdirs import data_dir
-from sagent.session.types import UncategorizedToolResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import parse, schema_of
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -86,6 +94,21 @@ class SkillInfo:
     path: Path
     """Its ``SKILL.md``."""
 
+    def block(self, args: str = "") -> str:
+        """Return the body, and ``args``, in the ``<skill>`` block a load returns.
+
+        Args:
+          args: Text passed to the skill; ``""`` for none.
+
+        Returns:
+          block: Both escaped, so neither can close the block early.
+
+        """
+        body = escape(self.body)
+        if args:
+            body += f"\n\nArguments: {escape(args)}"
+        return f"<skill name='{self.name}' source='{self.source}'>\n{body}\n</skill>"
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Skill:
@@ -102,7 +125,7 @@ class Skill:
     description = (files(__package__) / "assets" / "skill.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     user_dir: Path = field(
         default_factory=lambda: data_dir() / "rekursiv-ai" / "sagent" / "skills",
@@ -115,10 +138,11 @@ class Skill:
     """The skills sagent ships, found last: a project's or the user's of the same
     name is found first."""
 
-    additional_dirs: tuple[Path, ...] = ()
-    """Extra skill roots supplied by a frontend or workspace profile."""
-
     display: ToolDisplay = field(default=ToolDisplay())
+
+    tiers: frozenset[Tier] = TIERS
+    """The tiers read, as ``AgentsMdConfig.tiers`` names them: ``Project`` for the
+    working directory's and its parents', ``User`` for the user's."""
 
     _scans: dict[Path, _Scan] = field(
         default_factory=dict[Path, "_Scan"],
@@ -147,18 +171,21 @@ class Skill:
         scan = self._scans.get(resolved)
         if scan is not None and all(_stamp(p) == s for p, s in scan.stamps):
             return list(scan.skills)
+        user: list[tuple[Path, Source]] = (
+            [(self.user_dir, "user")] if "User" in self.tiers else []
+        )
         roots: list[tuple[Path, Source]] = [
             *(
                 (d / ".sagent" / "skills", "project")
                 for d in (resolved, *resolved.parents)
+                if "Project" in self.tiers
             ),
-            *((directory, "user") for directory in self.additional_dirs),
-            (self.user_dir, "user"),
+            *user,
             (self.builtin_dir, "builtin"),
         ]
         visited: set[Path] = set()
         stamps: list[tuple[Path, _Stamp]] = []
-        skipped: list[str] = []
+        skipped: list[Path] = []
         found: dict[str, SkillInfo] = {}
         for root, source in roots:
             for info in _skills_under(root, source, visited, stamps, skipped):
@@ -170,14 +197,14 @@ class Skill:
         )
         return list(found.values())
 
-    def skipped(self, context: ToolContext) -> tuple[str, ...]:
-        """Return why each skill visible from where the agent started was left unread.
+    def skipped(self, context: ToolContext) -> tuple[Path, ...]:
+        """Return each skill visible from where the agent started that was left unread.
 
         Args:
           context: The calling agent's state; its ``origin`` finds the skills.
 
         Returns:
-          skipped: One line per ``SKILL.md`` whose frontmatter will not parse.
+          skipped: Each ``SKILL.md`` whose frontmatter will not parse.
 
         """
         self.discover(context.origin)
@@ -220,11 +247,11 @@ class Skill:
             ],
         )
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[SkillResult, str, str]:
         """Return the named skill's body, and ``args``, in a ``<skill>`` block.
 
         Args:
@@ -232,24 +259,28 @@ class Skill:
           arguments: What the model passed, as ``Skill.Arguments``.
 
         Returns:
-          result: The body, escaped so it cannot close its block early.
+          streaming_result: The body, escaped so it cannot close its block early.
 
         Raises:
           ValueError: No skill visible from ``cwd`` has the name.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[SkillResult, str, str]:
         a = parse(arguments, Skill.Arguments)
         skills = await asyncio.to_thread(self.discover, context.origin)
         match = next((s for s in skills if s.name == a.skill), None)
         if match is None:
             names = ", ".join(s.name for s in skills) or "(none)"
             raise ValueError(f"Unknown skill {a.skill!r}. Available: {names}.")
-        body = escape(match.body, quote=False)
-        if a.args:
-            body += f"\n\nArguments: {escape(a.args, quote=False)}"
-        return UncategorizedToolResult(
-            call_id="",
-            content=f"<skill name='{match.name}' source='{match.source}'>\n{body}\n</skill>",
+        return ToolOutput(
+            stdout=(match.block(a.args),),
+            result=SkillResult(skill=match.name),
         )
 
 
@@ -260,24 +291,20 @@ def _skills_under(
     source: Source,
     visited: set[Path],
     stamps: list[tuple[Path, _Stamp]],
-    skipped: list[str],
+    skipped: list[Path],
 ) -> Iterator[SkillInfo]:
     """Yield every skill below ``root``, depth first, in name order; stamp each path read."""
-    resolved_root = root.resolve()
-    if resolved_root in visited:
-        return
-    visited.add(resolved_root)
     # Stamped before reading: a write landing between them then shows as a change.
     stamps.append((root, _stamp(root)))
-    # Support skill directories that place a SKILL.md directly at the
-    # configured root, as well as nested <root>/<name>/SKILL.md structures.
-    direct_skill = root / "SKILL.md"
-    if direct_skill.is_file():
-        stamps.append((direct_skill, _stamp(direct_skill)))
-        info = _load(root, source, skipped)
+    for child in _subdirs(root):
+        resolved = child.resolve()
+        if resolved in visited:
+            continue
+        visited.add(resolved)
+        stamps.append((child / "SKILL.md", _stamp(child / "SKILL.md")))
+        info = _load(child, source, skipped)
         if info is not None:
             yield info
-    for child in _subdirs(root):
         yield from _skills_under(child, source, visited, stamps, skipped)
 
 
@@ -301,26 +328,33 @@ def _subdirs(directory: Path) -> list[Path]:
         return []
 
 
-def _load(directory: Path, source: Source, skipped: list[str]) -> SkillInfo | None:
+def _load(
+    directory: Path,
+    source: Source,
+    skipped: list[Path],
+) -> SkillInfo | None:
     """Return the skill ``directory/SKILL.md`` holds; ``None`` for none or a bad one."""
     path = directory / "SKILL.md"
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_bytes().decode()
     except FileNotFoundError:
         return None
     except (OSError, UnicodeDecodeError):
         logger.warning("Skipping unreadable skill %s.", path)
         return None
     try:
-        meta, body = frontmatter(raw, source=str(path))
+        meta, body = frontmatter(raw)
     except yaml.YAMLError as e:
-        why = f"Skipping skill {path}: its frontmatter will not parse: {e}"
-        logger.warning(why)
-        skipped.append(why)
+        logger.warning(
+            "Skipping skill %s: its frontmatter will not parse: %s",  # pragma: no mutate[diagnostic-text] -- Only an operator reads this log line; a test reads only its path and line.
+            path,
+            e,
+        )
+        skipped.append(path)
         return None
     try:
-        name = from_plain(meta.get("name"), str, default="") or directory.name
-        description = from_plain(meta.get("description"), str, default="")
+        name = from_plain(meta.get("name"), str, default=None) or directory.name
+        description = from_plain(meta.get("description"), str, default=None) or ""
     except ReadError:
         logger.warning(
             "Skipping skill with a non-text name or description at %s.",
@@ -353,5 +387,5 @@ class _Scan:
 
     skills: tuple[SkillInfo, ...]
     stamps: tuple[tuple[Path, _Stamp], ...]
-    skipped: tuple[str, ...]
-    """Why each ``SKILL.md`` left unread was."""
+    skipped: tuple[Path, ...]
+    """Each ``SKILL.md`` left unread: its frontmatter would not parse."""

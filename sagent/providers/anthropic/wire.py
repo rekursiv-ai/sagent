@@ -19,15 +19,30 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import base64
+import contextlib
 import math
 import re
 import time
 
 from treekle import ReadError, from_plain, immutable, json_loads, mutable
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    ContextClear,
+    ContextCompaction,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    labeled_text,
+)
 from sagent.model import image
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
@@ -41,25 +56,14 @@ from sagent.model.exceptions import (
 )
 from sagent.model.types import Response, TextChunk
 from sagent.providers.types import UsageWindow
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AssistantMessage,
-    ContextClear,
-    SystemMessage,
-    Thinking,
-    ToolCall,
-    ToolResult,
-    TurnContext,
-    UserMessage,
-)
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping, Sequence
 
+    from sagent.journal.types import Attachment, SessionRecord
     from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
     from sagent.model.types import Request
-    from sagent.session.types import Attachment, SessionRecord
 
 
 __all__ = [
@@ -116,12 +120,20 @@ def encode(
             }
             for tool in request.tools
         ]
-    if settings.thinking_budget != "none":
-        body["thinking"] = _thinking(settings, reply=reply)
+    body["thinking"] = _thinking(settings, reply=reply)
     if settings.thinking_output == "redacted":
         betas.append("redact-thinking-2026-02-12")
     edits = _context_edits(settings=settings, cache_expired=cache_expired)
-    if edits:
+    # A summary the API wrote is read back only under its beta, as it is asked for.
+    if request.summarize or any(
+        isinstance(r, ContextCompaction) and "signature" in r.block
+        for r in request.records
+    ):
+        betas.append("compact-2026-09-04")
+    if request.summarize:
+        # The API refuses ``compaction`` beside ``context_management``.
+        body["compaction"] = {"type": "summarize"}
+    elif edits:
         body["context_management"] = {"edits": edits}
         betas.append("context-management-2025-06-27")
     if settings.thinking_effort != "none":
@@ -248,8 +260,9 @@ async def events(lines: AsyncIterator[str]) -> AsyncIterator[dict[str, object]]:
     # ``type``, so the ``event:`` lines are redundant.
     data: list[str] = []
     async for line in lines:
+        # The space after ``data:`` is left in: JSON reads it as whitespace.
         if line.startswith("data:"):
-            data.append(line.removeprefix("data:").lstrip())
+            data.append(line.removeprefix("data:"))
         elif not line and data:
             yield json_loads("\n".join(data), dict[str, object])
             data = []
@@ -272,6 +285,8 @@ class StreamReader:
         self._blocks: dict[int, _Block] = {}
         self._usage: dict[str, object] = {}
         self._stop_reason = ""
+        self._summary: dict[str, object] = {}
+        self._stop_details = ""
 
     @property
     def stop_reason(self) -> str:
@@ -293,11 +308,15 @@ class StreamReader:
         """
         kind = event.get("type")
         if kind == "message_start":
-            self._usage |= _object(_object(event.get("message")).get("usage"))
+            self._usage = _object(_object(event.get("message")).get("usage"))
         elif kind == "content_block_start":
             start = _object(event.get("content_block"))
+            # A summary arrives whole, in its start event.
+            if start.get("type") == "compaction":
+                self._summary = start
+                return None
             self._blocks[from_plain(event.get("index"), int, default=0)] = _Block(
-                kind=str(start.get("type") or ""),
+                kind=start.get("type"),
                 call_id=str(start.get("id") or ""),
                 name=str(start.get("name") or ""),
                 sealed=str(start.get("data") or ""),
@@ -317,8 +336,13 @@ class StreamReader:
                     ),
                 )
         elif kind == "message_delta":
-            self._stop_reason = str(
-                _object(event.get("delta")).get("stop_reason") or "",
+            delta = _object(event.get("delta"))
+            self._stop_reason = str(delta.get("stop_reason") or "")
+            details = _object(delta.get("stop_details"))
+            self._stop_details = ": ".join(
+                str(details[key])
+                for key in ("category", "explanation")
+                if details.get(key)
             )
             self._usage |= _object(event.get("usage"))
         elif kind == "error":
@@ -351,6 +375,8 @@ class StreamReader:
             ]
             * tokens,
             stop_reason=self._stop_reason,
+            summary=immutable(self._summary),
+            stop_details=self._stop_details,
         )
 
     def _tokens(self) -> TokenCount:
@@ -379,14 +405,14 @@ def to_exception(
     status: int,
     *,
     body: object,
-    headers: Mapping[str, str] | None = None,
+    headers: Mapping[str, str] = MappingProxyType({}),
 ) -> Exception:
     """Return the exception an error reply, or an in-stream ``error`` event, means.
 
     Args:
       status: The HTTP status; ``0`` for an in-stream event.
       body: The reply's JSON, or its text when it was not JSON.
-      headers: The reply's headers, which may advise a wait.
+      headers: The reply's headers, which may advise a wait; none for an event.
 
     Returns:
       error: The most specific exception that fits.
@@ -404,19 +430,20 @@ def to_exception(
         return ContextOverflowError(text)
     if kind == "invalid_request_error" and _blocked(lower):
         return RefusedError(text)
-    if _out_of_credit(lower):
+    # A spent monthly cap is a 429 too, with no ``retry-after``, until the month turns.
+    spent_cap = _object(fields.get("details")).get("error_code")
+    if spent_cap == "enforced_spend_limit_reached" or _out_of_credit(lower):
         return BillingError(text)
     if status in (401, 403) or kind in ("authentication_error", "permission_error"):
         return AuthError(text)
-    wait_sec = _retry_after(headers or {}, rate_limited=status == 429)
+    wait_sec = _retry_after(headers, rate_limited=status == 429)
     if status == 429 or kind == "rate_limit_error":
-        lower = {key.lower(): value for key, value in (headers or {}).items()}
-        claim = (
-            lower.get("anthropic-ratelimit-unified-representative-claim", "")
-            if _stopped(lower)
-            else ""
+        lower = {key.lower(): value for key, value in headers.items()}
+        return RateLimitedError(
+            text,
+            retry_after_sec=wait_sec,
+            limit=_limit(lower) if _stopped(lower) else "",
         )
-        return RateLimitedError(text, retry_after_sec=wait_sec, limit=_limit(claim))
     if (
         status in (408, 409)
         or status >= 500
@@ -433,12 +460,30 @@ def rate_limits(headers: Mapping[str, str]) -> tuple[UsageWindow, ...]:
       headers: The reply's headers.
 
     Returns:
-      windows: The 5-hour and 7-day windows reported; ``()`` for an API key.
+      windows: A subscription's 5-hour and 7-day windows; an API key's
+        ``requests``, ``tokens``, ``input-tokens`` and ``output-tokens`` buckets,
+        each spent when none remain; ``()`` when none is reported.
 
     """
     lower = {key.lower(): value for key, value in headers.items()}
     overall = lower.get("anthropic-ratelimit-unified-status")
     windows: list[UsageWindow] = []
+    for bucket in ("requests", "tokens", "input-tokens", "output-tokens"):
+        prefix = f"anthropic-ratelimit-{bucket}"
+        limit = _number(lower.get(f"{prefix}-limit"))
+        remaining = _number(lower.get(f"{prefix}-remaining"))
+        if remaining is None:
+            continue
+        windows.append(
+            UsageWindow(
+                label=bucket,
+                utilization=min(max(1.0 - remaining / limit, 0.0), 1.0)
+                if limit is not None and limit > 0
+                else None,
+                resets_at=_instant(lower.get(f"{prefix}-reset")),
+                blocked=remaining <= 0,
+            ),
+        )
     for label in ("5h", "7d"):
         prefix = f"anthropic-ratelimit-unified-{label}"
         utilization = _number(lower.get(f"{prefix}-utilization"))
@@ -481,6 +526,10 @@ def _messages(
             "redacted_thinking",
         ):
             blocks.append({"type": "text", "text": "."})
+        # And a user turn with anything before its tool results: a note or a
+        # message taped among a turn's results is read after them.
+        if role == "user":
+            blocks.sort(key=lambda block: block["type"] != "tool_result")
     if turns:
         blocks = turns[-1][1]
         blocks[-1] = {**blocks[-1], "cache_control": _cache_mark(settings)}
@@ -495,23 +544,25 @@ def _blocks(
 ) -> list[tuple[str, dict[str, object]]]:
     """Return the role and blocks ``record`` becomes; none for bookkeeping records."""
     match record:
-        case UserMessage(content=text, attachments=attachments):
+        # Anthropic's own summary goes back as it came, in place of what it replaced.
+        case ContextCompaction(block=block) if "signature" in block:
+            written: dict[str, object] = {**mutable(block)}
+            return [("assistant", written)]
+        # Whoever is named is named: another agent, or a person not the session's user.
+        case UserMessage() | AgentMessage():
             return [
                 ("user", block)
-                for block in content(text or "", attachments, limits=limits)
-            ]
-        case AgentToAgentMessage(content=text, sender=sender, attachments=attachments):
-            body = text if text is not None else ""
-            labeled = f"[from {sender}]: {body}" if sender is not None else body
-            return [
-                ("user", block)
-                for block in content(labeled, attachments, limits=limits)
+                for block in content(
+                    labeled_text(record),
+                    record.attachments,
+                    limits=limits,
+                )
             ]
         # A harness note is no one's turn; it rides the user side, marked.
         case SystemMessage(content=str() as text) if text:
             note = f"<system-reminder>\n{text}\n</system-reminder>"
             return [("user", {"type": "text", "text": note})]
-        case TurnContext() if record.text():
+        case SessionContext() if record.text():
             note = f"<system-reminder>\n{record.text()}\n</system-reminder>"
             return [("user", {"type": "text", "text": note})]
         case AssistantMessage(content=str() as text) if text:
@@ -519,7 +570,7 @@ def _blocks(
         # Anthropic accepts thinking back only with its own signature, and
         # rejects the request over any other. Gemini's reasoning has no seal;
         # OpenAI seals its own beside its reasoning id. Both are left out.
-        case Thinking(extra=extra) if "reasoning_id" in extra:
+        case Thinking(reasoning_id=str()):
             return []
         case Thinking(content=str() as text, encrypted=str() as signature):
             return [
@@ -538,11 +589,11 @@ def _blocks(
                 "input": mutable(arguments),
             }
             return [("assistant", call)]
-        case ToolResult():
+        case ToolMessage():
             result: dict[str, object] = {
                 "type": "tool_result",
                 "tool_use_id": _wire_id(record.call_id, ids=ids),
-                "is_error": record.is_error is True,
+                "is_error": record.is_error,
             }
             blocks = content(record.text(), record.attachments, limits=limits)
             if blocks:
@@ -574,6 +625,9 @@ def _cache_mark(settings: ModelSettings) -> dict[str, object]:
 
 
 def _thinking(settings: ModelSettings, *, reply: int) -> dict[str, object]:
+    # Omitting ``thinking`` is not off: Claude 5 models think adaptively unasked.
+    if settings.thinking_budget == "none":
+        return {"type": "disabled"}
     if settings.thinking_budget == "auto":
         thinking: dict[str, object] = {"type": "adaptive"}
     else:
@@ -645,7 +699,7 @@ def _upload(
 class _Block:
     """One content block of a reply, as its fragments arrive."""
 
-    kind: str
+    kind: object
     parts: list[str] = field(default_factory=list[str])
     """Text, thinking, or a tool call's argument JSON, in arrival order."""
 
@@ -730,7 +784,6 @@ def _object(value: object) -> dict[str, object]:
 def _blocked(message: str) -> bool:
     signals = (
         "content filtering policy",
-        "safeguards flagged",
         "usage policy",
         "cyber-related safeguards",
     )
@@ -765,12 +818,10 @@ def _retry_after(headers: Mapping[str, str], *, rate_limited: bool) -> float:
     seconds = _number(raw)
     if seconds is not None:
         return seconds
-    try:
-        return (
-            0.0 if raw is None else parsedate_to_datetime(raw).timestamp() - time.time()
-        )
-    except (TypeError, ValueError):
-        return 0.0
+    if raw is not None:
+        with contextlib.suppress(ValueError):
+            return parsedate_to_datetime(raw).timestamp() - time.time()
+    return 0.0
 
 
 # The unified headers are on every reply, as when the window rolls over, and
@@ -781,14 +832,25 @@ def _stopped(lower: Mapping[str, str]) -> bool:
     return status is None or _blocking(status)
 
 
-def _limit(claim: str) -> str:
-    """Return a spent window's name: ``seven_day_opus`` is ``weekly Opus``; else ``""``."""
+def _limit(lower: Mapping[str, str]) -> str:
+    """Return the claimed window's name: ``seven_day_opus`` is ``weekly Opus``; else ``""``."""
+    claim = lower.get("anthropic-ratelimit-unified-representative-claim")
     for window, name in (("five_hour", "5-hour"), ("seven_day", "weekly")):
         if claim == window:
             return name
-        if claim.startswith(f"{window}_"):
+        if claim is not None and claim.startswith(f"{window}_"):
             return f"{name} {claim.removeprefix(f'{window}_').capitalize()}"
     return ""
+
+
+def _instant(raw: str | None) -> float | None:
+    """Return an RFC 3339 time, as an API key's bucket resets, in epoch seconds."""
+    if raw is None:
+        return None
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return None
 
 
 def _number(raw: str | None) -> float | None:

@@ -4,8 +4,9 @@ A terminal on stdin opens the interactive screen; anything else is read to
 its end as one prompt, answered, and printed. Sessions are journaled under
 the per-project directory and resumable by id, from this directory or any.
 
-``run`` builds its console while stdout is patched: Rich keeps the stream it
-was built with, and only the patched one prints above the prompt.
+``run`` prints through one ``Screen`` over the patched stdout, above the prompt:
+its console writes there, and so do ``sys.stdout`` and ``sys.stderr`` until the
+session ends.
 
 Examples:
   python -m sagent                                   # interactive
@@ -32,6 +33,7 @@ last, so what the model's name says wins. Every action the shell may run,
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
@@ -40,6 +42,7 @@ import argparse
 import asyncio
 import contextlib
 import functools
+import hashlib
 import itertools
 import logging
 import math
@@ -53,62 +56,63 @@ from treekle import from_plain, json_dumps, json_loads
 from wesearch.fetch import FetchSession
 
 from sagent.agent.agent import Agent, NoShrinker, default_system_prompt
-from sagent.agent.agents_md import AgentsMdConfig
-from sagent.agent.compactor import SummaryCompactor
-from sagent.agent.default_tools import (
-    built_in_tool_builders,
-    register_builtin_tool_classes,
-)
-from sagent.agent.pruner import Pruner
+from sagent.agent.agents_md import TIERS, AgentsMdConfig
+from sagent.agent.compaction.compactor import SummaryCompactor
+from sagent.agent.compaction.pruner import Pruner
 from sagent.agent.team import Team
-from sagent.lib.files.owner_only import open_private
-from sagent.lib.userdirs import data_dir, state_dir
-from sagent.providers.catalog import ModelCatalog, default_provider
-from sagent.providers.table import ModelTags
-from sagent.runtime import types
-from sagent.session.host import AgentSession
-from sagent.session.jsonl import JournalInUseError, JsonlJournal
-from sagent.session.legacy_journal import (
+from sagent.host import daemon
+from sagent.host.shared import host_gate
+from sagent.host.strings import ServeDirs
+from sagent.journal.jsonl import JournalInUseError, JsonlJournal
+from sagent.journal.legacy_journal import (
     find_old,
     is_legacy,
     upgrade,
 )
-from sagent.session.projects import (
+from sagent.journal.projects import (
     find_sessions,
     latest_session,
     list_sessions,
     new_session_path,
     project_dir,
+    unused_session_path,
 )
-from sagent.session.types import ToolCall, ToolResult
+from sagent.journal.types import (
+    Failed,
+    ModelIdle,
+    Succeeded,
+    ToolCall,
+    ToolMessage,
+)
+from sagent.lib.asyncio_stalls import watch_stalls
+from sagent.lib.files.owner_only import open_private
+from sagent.lib.posix.attach import attach, viewers
+from sagent.lib.posix.host import launch
+from sagent.lib.posix.pids import (
+    children,
+    controlling_terminal,
+    lock_holder,
+    locked,
+    unlocked_within,
+)
+from sagent.lib.posix.relay import real_fd, terminal_size
+from sagent.lib.posix.sockets import accepts, socket_address
+from sagent.lib.userdirs import config_dir, data_dir, state_dir
+from sagent.providers.anthropic.cli import AnthropicCLI
+from sagent.providers.catalog import ModelCatalog, default_provider
+from sagent.providers.login import Logins
+from sagent.providers.table import ModelTags
+from sagent.runtime import types
 from sagent.settings.exceptions import SettingError
 from sagent.settings.flags import flags
 from sagent.settings.harvest import harvest
 from sagent.settings.match import match
-from sagent.tools.agent_self import AgentSelf
-from sagent.tools.agent_send import AgentSend
 from sagent.tools.agent_spawn import AgentSpawn
-from sagent.tools.background_task import BackgroundTask
-from sagent.tools.bash import Bash
-from sagent.tools.edit import Edit
-from sagent.tools.glob_tool import Glob
-from sagent.tools.grep import Grep
-from sagent.tools.list import List
+from sagent.tools.builtin import TOOLS, builders
 from sagent.tools.mcp import McpServer, McpSession, servers
 from sagent.tools.mcp_settings import add_config_arguments
-from sagent.tools.memory import Memory
-from sagent.tools.paper_author import PaperAuthor
-from sagent.tools.paper_details import PaperDetails
-from sagent.tools.paper_fetch import PaperFetch
-from sagent.tools.paper_search import PaperSearch
-from sagent.tools.play_audio import PlayAudio
-from sagent.tools.read import Read
-from sagent.tools.session import Session
-from sagent.tools.skill import Skill
-from sagent.tools.web_fetch import WebFetch
-from sagent.tools.web_search import WebSearch
-from sagent.tools.write import Write
-from sagent.tui.console import ConsolePrinter, Screen
+from sagent.tools.remote import Link, RemoteSession, local_link, saved, tls_link
+from sagent.tools.types import ToolContext
 from sagent.tui.prompt import (
     OPEN_TREE,
     Input,
@@ -117,76 +121,69 @@ from sagent.tui.prompt import (
     prompt_text,
     repaint_on_change,
 )
-from sagent.tui.render import error_text, login_text, suspended_text
+from sagent.tui.render import (
+    error_text,
+    login_text,
+    logins_spent_text,
+    suspended_text,
+)
 from sagent.tui.slash import (
     Commands,
     apply_setting,
     help_text,
     owners_without_agent,
 )
-from sagent.tui.tree import pick
-from sagent.tui.types import CommandOutput, Frame
-from sagent.tui.views import Views
-from sagent.tui.welcome import print_welcome
-
-
-# Keep the established eager imports above explicit. The tool modules have
-# circular Agent/Team dependencies, so changing their import order can alter
-# async resource cleanup; the shared registry owns construction, not preload.
-_BUILT_IN_TOOL_MODULES = (
-    AgentSelf,
-    AgentSend,
-    AgentSpawn,
-    BackgroundTask,
-    Bash,
-    Edit,
-    Glob,
-    Grep,
-    List,
-    Memory,
-    PaperAuthor,
-    PaperDetails,
-    PaperFetch,
-    PaperSearch,
-    PlayAudio,
-    Read,
-    Session,
-    Skill,
-    WebFetch,
-    WebSearch,
-    Write,
-)
-register_builtin_tool_classes(_BUILT_IN_TOOL_MODULES)
+from sagent.tui.theme import ThemeState
+from sagent.tui.types import CommandOutput, Frame, ThinkingView
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+    from collections.abc import (
+        AsyncGenerator,
+        Awaitable,
+        Callable,
+        Generator,
+        Iterable,
+        Mapping,
+    )
 
     from prompt_toolkit import PromptSession
     from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
     from prompt_toolkit.history import FileHistory
     from prompt_toolkit.key_binding import DynamicKeyBindings
     from prompt_toolkit.patch_stdout import StdoutProxy
-    from prompt_toolkit.styles import Style
-    from rich.console import Console
+    from prompt_toolkit.styles import DynamicStyle
     from treekle import PlainTree
 
+    from sagent.agent.agents_md import Tier
     from sagent.agent.types import (
         Agent as AgentProtocol,
         Factory,
         Shrinker,
     )
+    from sagent.journal.projects import SessionInfo
     from sagent.model.types import Response
     from sagent.providers.types import (
         Model,
         ModelCatalog as Catalog,
     )
-    from sagent.session.projects import SessionInfo
     from sagent.settings.types import Setting
     from sagent.tools.types import Tool
+    from sagent.tui.console import ConsolePrinter, Screen, terminal_console
+    from sagent.tui.tree import pick
+    from sagent.tui.views import Views
+    from sagent.tui.welcome import print_welcome
 else:
     from wrapt import lazy_import
 
+    # The screen: ``opened`` builds a headless agent too, for a caller that never
+    # draws. These bring ``markdown_it``, ``rich`` and ``prompt_toolkit``.
+    ConsolePrinter = lazy_import("sagent.tui.console", "ConsolePrinter")
+    Screen = lazy_import("sagent.tui.console", "Screen")
+    terminal_console = lazy_import("sagent.tui.console", "terminal_console")
+    pick = lazy_import("sagent.tui.tree", "pick")
+    Views = lazy_import("sagent.tui.views", "Views")
+    print_welcome = lazy_import("sagent.tui.welcome", "print_welcome")
     PromptSession = lazy_import("prompt_toolkit", "PromptSession")  # 80 ms cold.
     AutoSuggestFromHistory = lazy_import(
         "prompt_toolkit.auto_suggest",
@@ -195,13 +192,18 @@ else:
     FileHistory = lazy_import("prompt_toolkit.history", "FileHistory")
     DynamicKeyBindings = lazy_import("prompt_toolkit.key_binding", "DynamicKeyBindings")
     StdoutProxy = lazy_import("prompt_toolkit.patch_stdout", "StdoutProxy")
-    Style = lazy_import("prompt_toolkit.styles", "Style")
-    Console = lazy_import("rich.console", "Console")  # 60 ms cold.
+    DynamicStyle = lazy_import("prompt_toolkit.styles", "DynamicStyle")
 
 
 __all__ = [
+    "Flags",
+    "OpenAgent",
+    "StartError",
     "main",
+    "opened",
+    "parse_flags",
     "run",
+    "signals",
 ]
 
 
@@ -216,28 +218,9 @@ def main() -> int:
 
     """
     argv = sys.argv[1:]
-    if argv and argv[0] in ("daemon", "server"):
-        # Keep the server's provider imports out of the normal terminal startup.
-        from sagent.server.server import main as daemon_server  # noqa: PLC0415
-
-        return daemon_server(argv[1:])
-    if argv and not argv[0].startswith("-"):
-        command = _action(argv)
-    else:
-        parser = argparse.ArgumentParser(
-            description=(__doc__ or "").strip(),
-            formatter_class=argparse.RawDescriptionHelpFormatter,
-            allow_abbrev=False,
-        )
-        static = _add_arguments(parser)
-        try:
-            rest, given = flags(argv, static=static)
-        except ValueError as e:
-            parser.error(str(e))
-        command = _main(cast("Flags", parser.parse_args(rest)), given=given)
     try:
-        return asyncio.run(command)
-    # ``_signals`` answers the first SIGINT by cancelling the run, which
+        return _run(argv)
+    # ``signals`` answers the first SIGINT by cancelling the run, which
     # ``asyncio.run`` re-raises as ``CancelledError``: uncaught, a Ctrl+C
     # printed a traceback and exited 1.
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -258,6 +241,7 @@ class Flags(Protocol):
     max_budget_usd: float | None
     max_tool_call_rounds: int | None
     session: Path | None
+    hosted_session: Path | None
     ephemeral: bool
     resume: str | None
     continue_: bool
@@ -266,6 +250,7 @@ class Flags(Protocol):
     resume_limit: int
     resume_persistent: bool
     add_dir: list[Path]
+    directives: frozenset[Tier]
     mcp_config: list[str]
     strict_mcp_config: bool
     history: Path | None
@@ -274,15 +259,232 @@ class Flags(Protocol):
     log_level: str | None
 
 
+def parse_flags(argv: Sequence[str]) -> tuple[Flags, Sequence[tuple[str, str]]]:
+    """Parse ``argv`` as ``sagent`` does: its flags, and the settings given as flags.
+
+    Args:
+      argv: The command line, without the program.
+
+    Returns:
+      flags: The flags argparse knows.
+      given: Each setting given as ``--NAME VALUE``, its name and value, in order.
+
+    """
+    # No ``allow_abbrev``: ``flags`` takes every word argparse does not know as a
+    # setting, so an abbreviation never reaches argparse to be expanded.
+    parser = argparse.ArgumentParser(
+        description=(__doc__ or "").strip(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    static = _add_arguments(parser)
+    try:
+        rest, given = flags(argv, static=static)
+    except ValueError as e:
+        parser.error(str(e))
+    return cast("Flags", parser.parse_args(rest)), given
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class OpenAgent:
+    """An agent ``opened`` built and opened, and what its screen is built on."""
+
+    agent: Agent
+    catalog: ModelCatalog
+    team: Team
+    remote: RemoteSession
+    """The machines whose tools the agent reaches."""
+
+    links: Sequence[Link]
+    """The links sagent built ``remote`` with: each saved host's, then this machine's
+    daemon's, which is left out when opened with ``use_daemon=False``."""
+
+    screen: ThinkingView
+    """Whether reasoning shows, as ``--screen.thinking`` left it."""
+
+    theme: ThemeState
+
+
+class StartError(Exception):
+    """The agent could not be built; the text says why, as ``Error: ...`` prints it."""
+
+
+@contextlib.asynccontextmanager
+async def opened(
+    flags: Flags,
+    *,
+    given: Sequence[tuple[str, str]],
+    interactive: bool,
+    user: str | None,
+    use_daemon: bool = True,
+    tools: Sequence[Tool] = (),
+) -> AsyncGenerator[OpenAgent]:
+    """Build the agent ``flags`` and the settings ``given`` describe, and open it.
+
+    Args:
+      flags: The parsed flags.
+      given: Each setting given as a flag, as :func:`parse_flags` returns it.
+      interactive: Whether a person watches at a terminal: the welcome prints, logs
+        go to the session's ``.log`` file, and a long rate limit is waited out.
+      user: Whose session it is, as the caller knows them from a sign-in of its
+        own; the model is told, and a message that names them needs no label.
+        ``None`` tells the model no name: sagent itself holds a model login, and no
+        identity of the person.
+      use_daemon: Whether to start this machine's sagent daemon and link it, which
+        carries messages between the agents of the sessions on this machine. Without,
+        none is started and none is linked.
+      tools: Tools of the caller's own, such as ``tool(function, name=...)`` makes,
+        offered after sagent's and the MCP servers'. ``--tools`` chooses among them
+        as among the others. Each object is shared, not copied: the agent, its
+        children and its watcher all call it.
+
+    Yields:
+      opened: The agent, open, with its persistent children started again.
+
+    Raises:
+      StartError: A flag or a setting does not hold, a server would not start, or
+        two tools have one name.
+      JournalInUseError: Another process holds the journal.
+
+    """
+    cwd = Path.cwd()
+    screen = _Screen()
+    theme = ThemeState()
+    Logins(AnthropicCLI.default_login_path(), own_directory=True).move_in()
+    async with (
+        ModelCatalog() as catalog,
+        Team(catalog=catalog) as team,
+        FetchSession() as fetch,
+        contextlib.AsyncExitStack() as servers_stack,
+    ):
+        try:
+            name = _provider_name(catalog, flags.allow_providers)
+            model = catalog.model("default", current=name)
+            wanted = _wanted(
+                servers(cwd, flags=flags.mcp_config, strict=flags.strict_mcp_config),
+                tools=flags.tools,
+            )
+            remotes = saved()
+            # Checked before the journal is made, so a mistyped name leaves no
+            # session behind; a server's own tools are known only once it connects.
+            _chosen_tools(
+                flags,
+                known=[
+                    *_tool_names(built=TOOLS, given=[t.name for t in tools]),
+                    *(n for n in flags.tools or () if any(s.names(n) for s in wanted)),
+                ],
+            )
+        except (KeyError, OSError, ValueError) as e:
+            raise StartError(error_text(e)) from e
+        path = _session_path(flags, cwd=cwd, interactive=interactive)
+        serve = ServeDirs(
+            secrets=config_dir() / "rekursiv-ai" / "secrets" / "sagent" / "serve",
+            state=state_dir() / "rekursiv-ai" / "sagent" / "serve",
+        )
+        if use_daemon:
+            _ = await daemon.ensure(serve)
+        catalog.gate = fetch.gate = host_gate()
+        links = [tls_link(r) for r in remotes]
+        if use_daemon:
+            links.append(local_link(socket_address(serve.state / "daemon.sock")))
+        remote = RemoteSession(links, journal=path, team=team)
+        # Before the servers connect: at a terminal, what they log must reach the
+        # session's file, not overlay the screen.
+        _logging(flags.log_level, path=path, interactive=interactive)
+        # From here a start error first closes what is open, as returning did before
+        # this raised: an exit told of the error could swallow it, and a generator
+        # that neither yields nor raises fails as one that "didn't yield".
+        try:
+            mcp = await servers_stack.enter_async_context(McpSession(wanted))
+            _ = await servers_stack.enter_async_context(remote)
+            chosen = _tools(
+                flags,
+                cwd=cwd,
+                team=team,
+                remote=remote,
+                mcp=mcp.tools(),
+                tools=tools,
+            )
+        except ValueError as e:
+            await servers_stack.aclose()
+            raise StartError(error_text(e)) from e
+        journal = JsonlJournal(path) if path is not None else None
+        agent = _agent(
+            flags,
+            model=model,
+            tools=chosen,
+            journal=journal,
+            tool_context=ToolContext(cwd=cwd, fetch_session=fetch),
+            interactive=interactive,
+            user=user,
+        )
+        async with contextlib.AsyncExitStack() as stack:
+            if journal is not None:
+                try:
+                    await stack.enter_async_context(journal)
+                except JournalInUseError:
+                    await servers_stack.aclose()
+                    raise
+            # What the session stood comes back first; the flags apply on top.
+            try:
+                await agent.recall(catalog)
+                # The team signs in as the session did, until a flag says otherwise.
+                catalog.use_account(agent.account)
+                system = _system(flags)
+                if system is not None:
+                    agent.system_prompt = system
+                label = team.join(agent, label=flags.name)
+                commands = Commands(
+                    agent,
+                    catalog=catalog,
+                    team=team,
+                    print_output=_dropped,
+                    screen=screen,
+                    panes=Panes(),
+                    theme=theme,
+                )
+                await _configure(
+                    harvest(commands.owners()),
+                    catalog=catalog,
+                    given=given,
+                )
+            except ValueError as e:
+                await stack.aclose()
+                await servers_stack.aclose()
+                raise StartError(error_text(e)) from e
+            if interactive:
+                print_welcome(folder=cwd, theme=theme.current)
+                described = ModelTags.from_settings(
+                    agent.model.capability,
+                    agent.model.settings,
+                    provider=agent.model.provider.name,
+                    account=catalog.account,
+                )
+                sys.stderr.write(f"[/model] {described}\n")
+            await stack.enter_async_context(agent)
+            spawn = agent.tools.get("AgentSpawn")
+            if flags.resume_persistent and isinstance(spawn, AgentSpawn):
+                await spawn.resume(label)
+            yield OpenAgent(
+                agent=agent,
+                catalog=catalog,
+                team=team,
+                remote=remote,
+                links=links,
+                screen=screen,
+                theme=theme,
+            )
+
+
 async def run(
     agent: AgentProtocol,
     *,
     catalog: Catalog,
     team: Team | None = None,
-    session: AgentSession | None = None,
     history: Path | None = None,
     show_thinking: bool = False,
     print_batch_sec: float = 0.2,
+    theme: ThemeState | None = None,
+    commands: Callable[..., Commands] | None = None,
 ) -> None:
     """Show ``agent``'s session and take what the user types, until they quit.
 
@@ -290,18 +492,17 @@ async def run(
       agent: An open agent.
       catalog: Where the model's settings find models.
       team: The agents ``/send``, ``/halt`` and ``/kill`` may reach by label.
-      session: Optional shared native session handle for configured frontends.
       history: The input history; the per-user one when omitted.
       show_thinking: Whether reasoning shows; ``/screen.thinking`` flips it.
       print_batch_sec: How long prints above the prompt gather into one repaint;
         quitting waits out the last one.
+      theme: The screen's shared theme; terminal-native when omitted.
+      commands: Builds each view's commands, as ``Views`` takes it; ``Commands``
+        when omitted. Another front end on the same agent passes its own to run its
+        lines on the commands the screen runs what is typed on.
 
     """
-    if session is not None:
-        agent = session.agent
-        catalog = session.catalog
-        team = session.team
-
+    theme = theme if theme is not None else ThemeState()
     path = (
         history
         if history is not None
@@ -313,16 +514,18 @@ async def run(
     os.close(open_private(path, os.O_WRONLY))
     # Not ``patch_stdout``: it builds its proxy with no way to set the batch time.
     # Whatever else writes to the terminal, such as a library's warning, goes through
-    # the printer's screen, so a result below it names its call again.
+    # the printer's screen, so a result below it names its call again. A stall past
+    # a frame logs the code holding the loop, which a keystroke waits behind.
     with (
+        watch_stalls(threshold_sec=0.05),
         StdoutProxy(sleep_between_writes=print_batch_sec, raw=True) as proxy,
         contextlib.redirect_stdout(screen := Screen(proxy)),
         contextlib.redirect_stderr(screen),
     ):
         printer = ConsolePrinter(
-            Console(stderr=True),
+            terminal_console(screen),
             show_thinking=show_thinking,
-            screen=screen,
+            theme=theme,
         )
 
         def shown() -> int:
@@ -338,8 +541,9 @@ async def run(
             team=team,
             printer=printer,
             catalog=catalog,
-            commands=Commands,
+            commands=commands if commands is not None else Commands,
             switched=lambda: setattr(source, "panes", views.current.panes),
+            theme=theme,
         )
         session = _prompt_session(views, entry=entry, history=path)
         source = PromptSource(session, panes=views.current.panes, notice=printer.note)
@@ -364,9 +568,10 @@ async def run(
                 try:
                     if await views.current.commands(line):
                         break
+                    session.app.invalidate()
                 except Exception as e:
                     logger.warning("command %r failed", line, exc_info=True)
-                    printer.error(error_text(e))
+                    printer.error(error_text(e), prose=True)
         finally:
             for task in background:
                 task.cancel()
@@ -381,7 +586,7 @@ async def run(
             "sagent --resume-all": "pick one anywhere",
         }
         column = max(map(len, ways)) + 3
-        # The printer wrote through the proxy, closed by now with the prompt.
+        # The printer's screen writes to the proxy, closed by now with the session.
         sys.stderr.write(
             "\n".join(
                 ["Resume this session with:"]
@@ -389,6 +594,38 @@ async def run(
             )
             + "\n",
         )
+
+
+# Public, so another front end on ``opened`` answers signals as this one does.
+@contextlib.contextmanager
+def signals() -> Generator[None]:
+    """Cancel the running task on the first SIGINT or SIGTERM; exit on the second.
+
+    Yields:
+      None: While the block runs, the two signals are answered here.
+
+    """
+    loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
+    assert isinstance(task, asyncio.Task)
+    hits = 0
+
+    def handle() -> None:
+        nonlocal hits
+        hits += 1
+        if hits > 1:
+            os._exit(1)
+        task.cancel()
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError):
+            loop.add_signal_handler(sig, handle)
+    try:
+        yield
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with contextlib.suppress(NotImplementedError, RuntimeError):
+                loop.remove_signal_handler(sig)
 
 
 def _prompt_session(views: Views, *, entry: Input, history: Path) -> PromptSession[str]:
@@ -401,13 +638,7 @@ def _prompt_session(views: Views, *, entry: Input, history: Path) -> PromptSessi
         auto_suggest=AutoSuggestFromHistory(),
         bottom_toolbar=views.toolbar,
         key_bindings=DynamicKeyBindings(lambda: views.current.keys),
-        style=Style.from_dict(
-            {
-                "bottom-toolbar": "fg:ansibrightblack noreverse bg:default",
-                "queued_input_pane": "fg:ansibrightblack",
-                "input_pane": "bold",
-            },
-        ),
+        style=DynamicStyle(views.theme.prompt_style),
     )
 
 
@@ -422,11 +653,44 @@ async def _tree(views: Views) -> None:
             focused=views.current.label,
             stop=views.stop,
             cancel=views.cancel,
+            theme=views.theme.current,
         )
     finally:
         views.release(show=picked is None or picked == views.current.label)
     if picked is not None and picked in views.lineage:
         views.focus(picked)
+
+
+def _run(argv: list[str]) -> int:
+    """Run what ``argv`` names: an action, a session here, or one at its host."""
+    if argv[:1] == ["daemon"]:
+        return daemon.main(argv[1:])
+    if argv and not argv[0].startswith("-"):
+        return asyncio.run(_action(argv))
+    parsed, given = parse_flags(argv)
+    journal = _hosted_journal(parsed)
+    if journal is None:
+        return asyncio.run(_main(parsed, given=given))
+    _ = asyncio.run(
+        daemon.ensure(
+            ServeDirs(
+                secrets=config_dir() / "rekursiv-ai" / "secrets" / "sagent" / "serve",
+                state=state_dir() / "rekursiv-ai" / "sagent" / "serve",
+            ),
+        ),
+    )
+    return _resume(
+        journal,
+        command=[
+            sys.executable,
+            "-P",
+            "-m",
+            "sagent",
+            *argv,
+            "--hosted-session",
+            str(journal),
+        ],
+    )
 
 
 # A setting is no flag here: ``flags`` hands argparse only what this knows.
@@ -478,6 +742,12 @@ def _session_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
             action="store_true",
             help="Resume the latest session of any directory.",
         ),
+        # The journal the terminal that started the host already picked.
+        parser.add_argument(
+            "--hosted-session",
+            type=Path,
+            help=argparse.SUPPRESS,
+        ),
         parser.add_argument(
             "--resume-limit",
             type=_positive_int,
@@ -522,14 +792,7 @@ def _session_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
 def _run_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
     """Register what builds the agent: its tools, prompt, caps, and helpers."""
     return [
-        parser.add_argument(
-            "--allow-providers",
-            default=os.environ.get("SAGENT_ALLOW_PROVIDERS", ""),
-            metavar="LIST",
-            help="Comma-separated providers this agent and the agents it spawns"
-            " may use; $SAGENT_PROVIDER joins them. Default:"
-            " $SAGENT_ALLOW_PROVIDERS, else every provider.",
-        ),
+        _allow_providers_argument(parser),
         parser.add_argument(
             "--name",
             default="Agent",
@@ -561,8 +824,8 @@ def _run_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
             "--prune",
             action=argparse.BooleanOptionalAction,
             default=True,
-            help="Drop old tool output once that costs less than keeping it cached"
-            " (default: on).",
+            help="Note old tool output the model may prune, and drop what it queues"
+            " once that costs less than keeping it cached (default: on).",
         ),
         parser.add_argument(
             "--tools",
@@ -591,128 +854,185 @@ def _run_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:
             metavar="DIR",
             help="More directories whose AGENTS.md files extend the prompt.",
         ),
+        parser.add_argument(
+            "--directives",
+            type=_tiers,
+            default=TIERS,
+            metavar="TIERS",
+            help="The tiers of AGENTS.md files and skills read, comma separated:"
+            " Managed, User, Project, Local. Default: every one. An agent whose"
+            " folders another account writes reads Managed alone.",
+        ),
         *add_config_arguments(parser),
     ]
 
 
+# A session and an action (``sagent login``) narrow the catalog alike.
+def _allow_providers_argument(parser: argparse.ArgumentParser) -> argparse.Action:
+    """Register ``--allow-providers`` on ``parser``."""
+    return parser.add_argument(
+        "--allow-providers",
+        default=os.environ.get("SAGENT_ALLOW_PROVIDERS", ""),
+        metavar="LIST",
+        help="Comma-separated providers this agent and the agents it spawns"
+        " may use; $SAGENT_PROVIDER joins them. Default:"
+        " $SAGENT_ALLOW_PROVIDERS, else every provider.",
+    )
+
+
+# Only a real terminal: a host's pty stands in for this descriptor.
+def _hosted_journal(flags: Flags) -> Path | None:
+    """Return the journal a session at a terminal runs hosted on; ``None`` to run here."""
+    if (
+        flags.ephemeral
+        or flags.hosted_session is not None
+        or not os.isatty(real_fd(sys.stdin))
+    ):
+        return None
+    # Named, not made: the hosted session makes it once its flags check out.
+    return _session_path(
+        flags,
+        cwd=Path.cwd(),
+        interactive=True,
+        mint=unused_session_path,
+    )
+
+
+# Outside any event loop: a prompt read on a worker thread outlives Ctrl+C, and
+# ``asyncio.run`` then waits on it forever.
+def _resume(journal: Path, *, command: Sequence[str]) -> int:
+    """Attach this terminal to ``journal``'s session, starting its host if none runs."""
+    address = _host_address(journal)
+    log = address.with_suffix(".log")
+    if not accepts(address):
+        if locked(journal):
+            status = _take_over(journal)
+            if status is not None:
+                return status
+        ready = launch(
+            address,
+            command,
+            log=log,
+            winsize=terminal_size(real_fd(sys.stdin)),
+            timeout_sec=30.0,
+        )
+        # Not ready also when another terminal's host took the address first.
+        if ready is not True and not accepts(address):
+            why = "did not start in time" if ready is None else "failed to start"
+            sys.stderr.write(f"Error: the session's host {why}; see {log}\n")
+            return 1
+    read_only = _join(journal, address)
+    if read_only is None:
+        return 0
+    return asyncio.run(_attach(journal, address=address, log=log, read_only=read_only))
+
+
+def _host_address(journal: Path) -> Path:
+    """Return the socket the host of ``journal``'s session listens on; one per journal."""
+    hosts = state_dir() / "rekursiv-ai" / "sagent" / "hosts"
+    hosts.mkdir(parents=True, exist_ok=True, mode=0o700)
+    digest = hashlib.blake2b(os.fsencode(journal.resolve()), digest_size=8)
+    return socket_address(hosts / f"{digest.hexdigest()}.sock")
+
+
+# A holder with no host is a sagent from before hosting: nothing can attach to it,
+# so killing it is the only way back in.
+def _take_over(
+    journal: Path,
+    *,
+    term_sec: float = 10.0,
+    kill_sec: float = 10.0,
+) -> int | None:
+    """Offer to kill ``journal``'s holder; ``None`` once free, else the status to exit."""
+    pid = lock_holder(journal)
+    session = journal.parent.name
+    if pid is None:
+        sys.stderr.write(
+            f"Error: session {session} is open in another process,"
+            " which has no host to attach to.\n",
+        )
+        return 1
+    terminal = controlling_terminal(pid) or "no terminal"
+    running = len(children(pid))
+    commands = "command" if running == 1 else "commands"
+    answer = _ask(
+        f"Session {session} is open in pid {pid} ({terminal}, {running} {commands}"
+        " running). [K]ill it and resume / [Q]uit: ",
+    )
+    if answer.strip().lower() not in ("k", "kill"):
+        return 0
+    for sig, seconds in ((signal.SIGTERM, term_sec), (signal.SIGKILL, kill_sec)):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sig)
+        if unlocked_within(journal, seconds=seconds):
+            return None
+    sys.stderr.write(f"Error: pid {pid} still holds session {session}.\n")
+    return 1
+
+
+def _join(journal: Path, address: Path) -> bool | None:
+    """Ask how to join a hosted session; False takes it over, True watches, None leaves."""
+    # None: the host ended in between; the attach then says so.
+    try:
+        count = asyncio.run(viewers(address))
+    except OSError:
+        count = None
+    if count is None or count == 0:
+        return False
+    others = "terminal" if count == 1 else "terminals"
+    answer = _ask(
+        f"Session {journal.parent.name} is attached in {count} other {others}."
+        " [A]ttach here / [R]ead-only / [Q]uit: ",
+    )
+    return {"a": False, "r": True}.get(answer.strip().lower()[:1])
+
+
+async def _attach(journal: Path, *, address: Path, log: Path, read_only: bool) -> int:
+    """Attach this terminal to the host of ``journal``'s session listening at ``address``."""
+    try:
+        status = await attach(address, read_only=read_only, take_over=not read_only)
+    except OSError:
+        sys.stderr.write(
+            f"Error: the session ended before it could attach; see {log}\n",
+        )
+        return 1
+    if status is None:
+        sys.stderr.write(
+            "\n[sagent] Detached; the session runs on. Attach again with:"
+            f" sagent --resume {journal.parent.name}\n",
+        )
+        return 0
+    return status
+
+
+def _ask(question: str) -> str:
+    """Ask ``question`` on stderr; return the line typed, empty at the end of input."""
+    sys.stderr.write(question)
+    sys.stderr.flush()
+    return cast(str, sys.stdin.readline())
+
+
 async def _main(flags: Flags, *, given: Sequence[tuple[str, str]]) -> int:
     """Build the agent from ``flags`` and the settings ``given``; run it until done."""
-    cwd = Path.cwd()
     interactive = sys.stdin.isatty()
-    screen = _Screen()
-    async with (
-        ModelCatalog() as catalog,
-        Team(catalog=catalog) as team,
-        FetchSession() as fetch,
-        contextlib.AsyncExitStack() as servers_stack,
-    ):
-        try:
-            name = _provider_name(catalog, flags.allow_providers)
-            model = catalog.model("default", current=name)
-            wanted = _wanted(
-                servers(cwd, flags=flags.mcp_config, strict=flags.strict_mcp_config),
-                tools=flags.tools,
-            )
-            # Checked before the journal is made, so a mistyped name leaves no
-            # session behind; a server's own tools are known only once it connects.
-            _chosen_tools(
-                flags,
-                known=[
-                    *_builders(cwd=cwd, team=team, session=fetch),
-                    *(n for n in flags.tools or () if any(s.names(n) for s in wanted)),
-                ],
-            )
-        except (KeyError, OSError, ValueError) as e:
-            sys.stderr.write(f"Error: {error_text(e)}\n")
-            return 1
-        path = _journal_path(flags, cwd=cwd, interactive=interactive)
-        if path is not None and is_legacy(path) and not upgrade(path):
-            sys.stderr.write("[resume] nothing to resume; starting fresh.\n")
-            path = new_session_path(project_dir(cwd))
-        # Before the servers connect: at a terminal, what they log must reach the
-        # session's file, not overlay the screen.
-        _logging(flags.log_level, path=path, interactive=interactive)
-        try:
-            mcp = await servers_stack.enter_async_context(McpSession(wanted))
-            tools = _tools(flags, cwd=cwd, team=team, session=fetch, mcp=mcp.tools())
-        except ValueError as e:
-            sys.stderr.write(f"Error: {error_text(e)}\n")
-            return 1
-        if interactive:
-            print_welcome(folder=cwd)
-        journal = JsonlJournal(path) if path is not None else None
-        agent = _agent(
-            flags,
-            model=model,
-            tools=tools,
-            journal=journal,
-            cwd=cwd,
-            interactive=interactive,
-        )
-        async with contextlib.AsyncExitStack() as stack:
-            if journal is not None:
-                try:
-                    await stack.enter_async_context(journal)
-                except JournalInUseError as e:
-                    sys.stderr.write(f"Error: {e}\n")
-                    return 1
-            # What the session stood comes back first; the flags apply on top.
-            try:
-                await agent.recall(catalog)
-                # The team signs in as the session did, until a flag says otherwise.
-                catalog.use_account(agent.account)
-                system = _system(flags)
-                if system is not None:
-                    agent.system_prompt = system
-                commands = Commands(
-                    agent,
-                    catalog=catalog,
-                    say=_dropped,
-                    screen=screen,
-                    panes=Panes(),
-                )
-                await _configure(
-                    harvest(commands.owners()),
-                    catalog=catalog,
-                    given=given,
-                )
-            except ValueError as e:
-                sys.stderr.write(f"Error: {error_text(e)}\n")
-                return 1
-            if interactive:
-                described = ModelTags.from_settings(
-                    agent.model.capability,
-                    agent.model.settings,
-                    provider=agent.model.provider.name,
-                    account=catalog.account,
-                )
-                sys.stderr.write(f"[/model] {described}\n")
-            await stack.enter_async_context(agent)
-            label = team.join(agent, label=flags.name)
-            spawn = agent.tools.get("AgentSpawn")
-            if flags.resume_persistent and isinstance(spawn, AgentSpawn):
-                await spawn.resume(label)
-            with _signals():
+    try:
+        # Sagent holds a model login and no identity of the person at the terminal.
+        async with opened(flags, given=given, interactive=interactive, user=None) as o:
+            with signals():
                 if interactive:
-                    session = AgentSession.attach(
-                        catalog=catalog,
-                        team=team,
-                        agent=agent,
-                        path=path,
+                    await run(
+                        o.agent,
+                        catalog=o.catalog,
+                        team=o.team,
+                        history=flags.history,
+                        show_thinking=o.screen.show_thinking,
+                        theme=o.theme,
                     )
-                    try:
-                        await run(
-                            agent,
-                            catalog=catalog,
-                            team=team,
-                            session=session,
-                            history=flags.history,
-                            show_thinking=screen.show_thinking,
-                        )
-                    finally:
-                        await session.close()
                     return 0
-                return await _headless(agent, flags)
+                return await _headless(o.agent, flags)
+    except (StartError, JournalInUseError) as e:
+        sys.stderr.write(f"Error: {e}\n")
+        return 1
 
 
 # The allow list bounds the team too: a spawned agent finds its models in the same
@@ -737,7 +1057,7 @@ async def _action(argv: Sequence[str]) -> int:
     _logging(os.environ.get("SAGENT_LOG_LEVEL"), path=None, interactive=True)
     try:
         found = await _dispatch(
-            harvest(owners_without_agent(cwd=Path.cwd(), say=_print_to_shell)),
+            harvest(owners_without_agent(cwd=Path.cwd(), print_output=_print_to_shell)),
             argv,
         )
         return await _agent_action(argv) if found is None else found
@@ -751,17 +1071,24 @@ async def _action(argv: Sequence[str]) -> int:
 async def _agent_action(argv: Sequence[str]) -> int:
     """Run the agent's action ``argv`` names, after the setting flags it gives."""
     words = _command_words(argv)
-    named = {a.name for a in Commands.actions() if a.cli}
-    if not any(tuple(words[:n]) in named for n in range(1, len(words) + 1)):
+    named = [a.name for a in Commands.actions() if a.cli]
+    if not any(tuple(words[: len(name)]) == name for name in named):
         return _unknown(argv)
     screen = _Screen()
+    allow = argparse.ArgumentParser(
+        add_help=False,
+        allow_abbrev=False,  # pragma: no mutate[truthiness] -- argparse reads its truth.
+    )
+    _allow_providers_argument(allow)
+    allowed, argv = allow.parse_known_args(argv)
+    Logins(AnthropicCLI.default_login_path(), own_directory=True).move_in()
     async with ModelCatalog() as catalog:
-        name = _provider_name(catalog, os.environ.get("SAGENT_ALLOW_PROVIDERS", ""))
+        name = _provider_name(catalog, cast(str, allowed.allow_providers))
         agent = Agent(model=catalog.model("default", current=name))
         commands = Commands(
             agent,
             catalog=catalog,
-            say=_print_to_shell,
+            print_output=_print_to_shell,
             screen=screen,
             panes=Panes(),
         )
@@ -773,7 +1100,9 @@ async def _agent_action(argv: Sequence[str]) -> int:
             return rest
 
         found = await _dispatch(settings, argv, configure=apply_flags)
-    return _unknown(argv) if found is None else found
+    # Never None: ``settings`` holds each action ``named`` lists, checked above.
+    assert isinstance(found, int)
+    return found
 
 
 def _unknown(argv: Sequence[str]) -> int:
@@ -805,7 +1134,11 @@ async def _dispatch(
             rest = tail if configure is None else await configure(action, tail)
             return (
                 0
-                if await apply_setting(action, shlex.join(rest), say=_print_to_shell)
+                if await apply_setting(
+                    action,
+                    shlex.join(rest),
+                    print_output=_print_to_shell,
+                )
                 else 1
             )
         if not any(a.name[:n] == named for a in actions):
@@ -835,20 +1168,22 @@ def _command_words(argv: Sequence[str]) -> list[str]:
 
 
 # Its own first: a setting's letters may spell an action's option, as ``--out``
-# spells ``model.thinking.output``. One naming nothing is left for the action to refuse.
+# spells ``model.thinking.output``. One naming nothing, or naming an action, is left
+# for the action to refuse. Matched as ``_configure`` matches it: ``--add`` spells
+# ``screen.theme.default.added`` by its letters, yet there names ``mcp.add``.
 def _action_options(
     action: Setting,
     tail: Sequence[str],
     settings: Sequence[Setting],
 ) -> frozenset[str]:
     """Return the ``--NAME`` words of ``tail`` that are ``action``'s, not a setting's."""
-    values = [s for s in settings if s.cli and s.value is not None]
+    cli = [s for s in settings if s.cli]
     before = tail[: tail.index("--")] if "--" in tail else tail
     unnamed = {
         option
         for word in before
         if (option := word.partition("=")[0]).startswith("--")
-        and match(values, option[2:]) is None
+        and ((named := match(cli, option[2:])) is None or named.value is None)
     }
     return action.flags | unnamed
 
@@ -878,8 +1213,9 @@ def _agent(
     model: Model,
     tools: Sequence[Tool],
     journal: JsonlJournal | None,
-    cwd: Path,
+    tool_context: ToolContext,
     interactive: bool,
+    user: str | None,
 ) -> Agent:
     """Return the root agent ``flags`` describe, not yet opened."""
     audits = flags.compactor == "session-audit"
@@ -900,11 +1236,15 @@ def _agent(
         journal=journal,
         compactor=compactor,
         pruner=pruner,
-        cwd=cwd,
+        tool_context=tool_context,
         max_rounds=flags.max_tool_call_rounds,
         max_spend_usd=flags.max_budget_usd,
         persistent_retry=interactive,
-        agents_md=AgentsMdConfig(additional_dirs=tuple(flags.add_dir)),
+        agents_md=AgentsMdConfig(
+            additional_dirs=tuple(flags.add_dir),
+            tiers=flags.directives,
+        ),
+        user=user,
     )
 
 
@@ -984,27 +1324,47 @@ def _tools(
     *,
     cwd: Path,
     team: Team,
-    session: FetchSession,
+    remote: RemoteSession,
     mcp: Sequence[Tool] = (),
+    tools: Sequence[Tool] = (),
 ) -> list[Tool]:
-    """Return the tools ``--tools`` names, MCP servers' among them."""
-    builders = _builders(cwd=cwd, team=team, session=session)
-    served = {t.name: t for t in mcp}
-    names = _chosen_tools(flags, known=[*builders, *served])
-    tools = {
-        name: served[name] if name in served else builders[name]() for name in names
-    }
-    return list(tools.values())
+    """Return the tools ``--tools`` names: sagent's, the MCP servers', ``tools``."""
+    built = builders(cwd=cwd, team=team, remote=remote, tiers=flags.directives)
+    names = _chosen_tools(
+        flags,
+        known=_tool_names(
+            built=built,
+            served=[t.name for t in mcp],
+            given=[t.name for t in tools],
+        ),
+    )
+    made = {t.name: t for t in (*mcp, *tools)}
+    chosen = {name: made[name] if name in made else built[name]() for name in names}
+    return list(chosen.values())
 
 
-def _builders(
+# A name is the model's only way to say which tool it calls, so of two with one
+# name, one would never be called.
+def _tool_names(
     *,
-    cwd: Path,
-    team: Team,
-    session: FetchSession,
-) -> dict[str, Callable[[], Tool]]:
-    """Return how to build each built-in tool, by its name, in their default order."""
-    return built_in_tool_builders(cwd=cwd, team=team, session=session)
+    built: Iterable[str],
+    served: Iterable[str] = (),
+    given: Iterable[str] = (),
+) -> list[str]:
+    """Return sagent's tool names, the MCP servers', then ``given``; raise on a twin."""
+    known: dict[str, str] = {}
+    for source, names in (
+        ("sagent's built-ins", built),
+        ("an MCP server", served),
+        ("opened(tools=...)", given),
+    ):
+        for name in names:
+            if name in known:
+                raise ValueError(
+                    f"tool {name} is given twice: by {known[name]} and by {source}",
+                )
+            known[name] = source
+    return list(known)
 
 
 def _chosen_tools(flags: Flags, *, known: Sequence[str]) -> list[str]:
@@ -1023,11 +1383,34 @@ def _chosen_tools(flags: Flags, *, known: Sequence[str]) -> list[str]:
     return names
 
 
-def _journal_path(flags: Flags, *, cwd: Path, interactive: bool) -> Path | None:
+def _session_path(
+    flags: Flags,
+    *,
+    cwd: Path,
+    interactive: bool,
+    mint: Callable[[Path], Path] = new_session_path,
+) -> Path | None:
+    """Return the journal :func:`_journal_path` picks, an old log upgraded first."""
+    path = _journal_path(flags, cwd=cwd, interactive=interactive, mint=mint)
+    if path is not None and is_legacy(path) and not upgrade(path):
+        sys.stderr.write("[resume] nothing to resume; starting fresh.\n")
+        return mint(project_dir(cwd))
+    return path
+
+
+def _journal_path(
+    flags: Flags,
+    *,
+    cwd: Path,
+    interactive: bool,
+    mint: Callable[[Path], Path] = new_session_path,
+) -> Path | None:
     """Return the journal ``--session``, ``--resume`` and the rest pick; ``None`` for none."""
     here = project_dir(cwd)
     if flags.ephemeral:
         return None
+    if flags.hosted_session is not None:
+        return flags.hosted_session
     if flags.session is not None:
         return flags.session
     found: SessionInfo | None = None
@@ -1056,7 +1439,7 @@ def _journal_path(flags: Flags, *, cwd: Path, interactive: bool) -> Path | None:
         or flags.resume_all
     ):
         sys.stderr.write("[resume] nothing to resume; starting fresh.\n")
-    return new_session_path(here)
+    return mint(here)
 
 
 # This directory first, then every one: a prefix unique here wins even when another
@@ -1093,9 +1476,7 @@ def _pick(sessions: Sequence[SessionInfo], *, cap: int) -> SessionInfo | None:
             f" · {title or '(no user messages)'}\n",
         )
     while True:
-        sys.stderr.write("Resume which? [1] ")
-        sys.stderr.flush()
-        line = sys.stdin.readline()
+        line = _ask("Resume which? [1] ")
         if not line:
             return None
         raw = line.strip()
@@ -1150,32 +1531,6 @@ def _logging(level: str | None, *, path: Path | None, interactive: bool) -> None
     logging.getLogger("sagent").setLevel(level or "DEBUG")
 
 
-@contextlib.contextmanager
-def _signals() -> Generator[None]:
-    """Cancel the running task on the first SIGINT or SIGTERM; exit on the second."""
-    loop = asyncio.get_running_loop()
-    task = asyncio.current_task()
-    assert isinstance(task, asyncio.Task)
-    hits = 0
-
-    def handle() -> None:
-        nonlocal hits
-        hits += 1
-        if hits > 1:
-            os._exit(1)
-        task.cancel()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        with contextlib.suppress(NotImplementedError):
-            loop.add_signal_handler(sig, handle)
-    try:
-        yield
-    finally:
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with contextlib.suppress(NotImplementedError, RuntimeError):
-                loop.remove_signal_handler(sig)
-
-
 async def _headless(agent: AgentProtocol, flags: Flags) -> int:
     """Answer stdin as one prompt; print the reply as ``--output-format`` says."""
     raw = await asyncio.to_thread(sys.stdin.read)
@@ -1189,7 +1544,7 @@ async def _headless(agent: AgentProtocol, flags: Flags) -> int:
                     p := from_plain(
                         json_loads(line, dict[str, object]).get("prompt"),
                         str,
-                        default="",
+                        default="",  # pragma: no mutate[truthiness] -- A falsy prompt is dropped.
                     )
                 )
             ]
@@ -1239,11 +1594,12 @@ def _records(
     tools: Mapping[str, Tool],
 ) -> list[dict[str, PlainTree]]:
     """Return ``event`` as stream-json records; none for an event not streamed."""
-    if isinstance(event, types.ModelResponsePartial):
+    if isinstance(event, types.ModelResponseTextStreamed):
         return [{"descriptor": "text/plain", "content": event.text}]
-    if isinstance(event, types.ModelResponseThinking):
+    if isinstance(event, types.ModelResponseThinkingStreamed):
         return [{"descriptor": "text/x-thinking", "content": event.text}]
-    if isinstance(event, types.ModelResponseComplete):
+    ended = event.outcome if isinstance(event, types.ModelResponseCompleted) else None
+    if isinstance(ended, Succeeded):
         return [
             {
                 "descriptor": "text/x-tool-label",
@@ -1252,30 +1608,42 @@ def _records(
                 if (tool := tools.get(call.name))
                 else call.name,
             }
-            for call in _calls(event.response)
+            for call in _calls(ended.value)
         ]
-    # A detached call streams its stand-in, marked, then its result when it lands.
-    result = event.result if isinstance(event, types.DetachedResult) else event
-    if isinstance(result, ToolResult):
+    # A detached call streams its stand-in, marked, then its result when it lands. A
+    # stand-in is the note it shows; what a call run apart wrote since is pending too,
+    # and shows its output, so it is no stand-in.
+    if isinstance(event, ToolMessage):
         return [
             {
                 "descriptor": "application/x-tool-result",
-                "call_id": result.call_id,
-                "content": result.text(),
-                "is_error": result.is_error,
-                **({} if result.stub is None else {"stub": result.stub}),
+                "call_id": event.call_id,
+                "content": event.text(),
+                "is_error": event.is_error or None,
+                **(
+                    {"stub": event.state}
+                    if event.state == "cancelled"
+                    or (event.state == "pending" and event.shown is not None)
+                    else {}
+                ),
             },
         ]
-    if isinstance(event, types.ModelResponseError):
+    # A turn that failed, not a call: after a call that failed the turn may go on.
+    if isinstance(event, ModelIdle) and isinstance(event.outcome, Failed):
         return [
             {
                 "descriptor": "application/x-error",
-                "content": error_text(event.exception),
+                "content": error_text(event.outcome.exception),
             },
         ]
-    if isinstance(event, types.ModelCallSuspended):
-        return [{"descriptor": "text/x-notice", "content": suspended_text(event)}]
-    if isinstance(event, (types.LoginSwitched, types.LoginsSpent)):
+    if isinstance(event, types.ModelResponseSuspended):
+        notices = (
+            [logins_spent_text(event), suspended_text(event)]
+            if event.reset_at_by_login
+            else [suspended_text(event)]
+        )
+        return [{"descriptor": "text/x-notice", "content": n} for n in notices]
+    if isinstance(event, types.LoginSwitched):
         return [{"descriptor": "text/x-notice", "content": login_text(event)}]
     return []
 
@@ -1283,6 +1651,17 @@ def _records(
 def _calls(response: Response) -> list[ToolCall]:
     """Return the tool calls of a model turn."""
     return [r for r in response.records if isinstance(r, ToolCall)]
+
+
+def _tiers(raw: str) -> frozenset[Tier]:
+    """Parse ``--directives``: tiers of AGENTS.md files, comma separated."""
+    named = [word.strip() for word in raw.split(",") if word.strip()]
+    unknown = sorted(set(named) - TIERS)
+    if unknown or not named:
+        raise argparse.ArgumentTypeError(
+            f"{raw!r} names no tiers of: {', '.join(sorted(TIERS))}",
+        )
+    return frozenset(tier for tier in TIERS if tier in named)
 
 
 def _positive_int(raw: str) -> int:

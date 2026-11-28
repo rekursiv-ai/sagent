@@ -12,6 +12,7 @@ from treekle import ReadError, from_plain, json_dumps, json_loads
 import httpx2
 import pytest
 
+from sagent.journal.types import AssistantMessage, Attachment, UserMessage
 from sagent.model.exceptions import (
     AuthError,
     ContextOverflowError,
@@ -26,8 +27,8 @@ from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.anthropic.cli import AnthropicCLI
 from sagent.providers.catalog import listings
 from sagent.providers.resources import SharedResources
+from sagent.providers.testing import paused_backoff
 from sagent.providers.types import HasLogin, UsageWindow
-from sagent.session.types import AssistantMessage, Attachment, UserMessage
 
 
 if TYPE_CHECKING:
@@ -43,18 +44,13 @@ _REQUEST = Request(system=("Be terse.",), records=(UserMessage(content="hi"),))
 @pytest.fixture(autouse=True)
 def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
 
 
 @pytest.fixture
 def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record each backoff instead of waiting it out."""
-    waits: list[float] = []
-
-    async def sleep(delay_sec: float) -> None:
-        waits.append(delay_sec)
-
-    monkeypatch.setattr(api, "asyncio", SimpleNamespace(sleep=sleep))
-    return waits
+    return paused_backoff(monkeypatch)
 
 
 def _sse(*events: Mapping[str, object]) -> bytes:
@@ -115,9 +111,29 @@ def _body(request: httpx2.Request) -> dict[str, object]:
 @pytest.mark.asyncio
 async def test_credentials_are_the_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await Anthropic().credentials() == {"x-api-key": "sk-test"}
-    monkeypatch.delenv("ANTHROPIC_API_KEY")
-    with pytest.raises(AuthError, match=r"^ANTHROPIC_API_KEY is not set\.$"):
-        await Anthropic().credentials()
+    for unset in ("", None):
+        if unset is None:
+            monkeypatch.delenv("ANTHROPIC_API_KEY")
+        else:
+            monkeypatch.setenv("ANTHROPIC_API_KEY", unset)
+        with pytest.raises(AuthError, match=r"^ANTHROPIC_API_KEY is not set\.$"):
+            await Anthropic().credentials()
+
+
+@pytest.mark.asyncio
+async def test_a_providers_headers_are_made_from_each_request() -> None:
+    """A subscription names the session each request belongs to."""
+    server = _Server(
+        replies=[
+            _ok(),
+            httpx2.Response(200, content=json_dumps({"input_tokens": 1}).encode()),
+        ],
+    )
+    async with _Served(server) as shared:
+        opus = _Tagged(resources=shared)["opus"]
+        await _stream(opus)
+        await opus.count(_REQUEST)
+    assert [sent.headers["x-system"] for sent in server.requests] == ["Be terse."] * 2
 
 
 @pytest.mark.asyncio
@@ -149,6 +165,22 @@ async def test_stream_posts_the_request_and_yields_text_then_the_response() -> N
     assert isinstance(response, Response)
     assert response.records == (AssistantMessage(content="Hello"),)
     assert (response.tokens.request, response.tokens.response) == (3, 1)
+
+
+@pytest.mark.asyncio
+async def test_requests_go_to_the_base_url_given_else_anthropic_base_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://gateway/anthropic/")
+    server = _Server(replies=[_ok(), _ok()])
+    async with _Served(server) as shared:
+        await _stream(Anthropic(resources=shared)["opus"])
+        await _stream(Anthropic(resources=shared, base_url="http://box/X/")["opus"])
+    # Only the trailing slash is dropped, never a path's last letter.
+    assert [str(sent.url) for sent in server.requests] == [
+        "http://gateway/anthropic/v1/messages",
+        "http://box/X/v1/messages",
+    ]
 
 
 @pytest.mark.asyncio
@@ -240,6 +272,90 @@ async def test_retrying_stops_after_five_attempts(slept: list[float]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_reply_with_no_requests_left_holds_the_key_before_a_429(
+    slept: list[float],
+) -> None:
+    # ``paused_backoff``'s clock reads 1_000_000; the bucket refills 20s later.
+    spent = {
+        "anthropic-ratelimit-requests-remaining": "0",
+        "anthropic-ratelimit-requests-reset": "1970-01-12T13:47:00Z",
+    }
+    server = _Server(replies=[_ok(headers=spent), _ok()])
+    async with _Served(server) as shared:
+        opus = Anthropic(resources=shared)["opus"]
+        await _stream(opus)
+        assert slept == []
+        await _stream(opus)
+    assert slept == [pytest.approx(20.0)]
+    assert len(server.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_headers", [False, True])
+async def test_a_quota_recheck_uses_only_the_new_responses_limits(
+    slept: list[float],
+    fresh_headers: bool,
+) -> None:
+    spent = {
+        "anthropic-ratelimit-requests-remaining": "0",
+        "anthropic-ratelimit-requests-reset": "1970-01-17T13:46:40Z",
+    }
+    fresh = (
+        {**spent, "anthropic-ratelimit-requests-remaining": "10"}
+        if fresh_headers
+        else {}
+    )
+    server = _Server(replies=[_ok(headers=spent), _ok(headers=fresh), _ok()])
+    async with _Served(server) as shared:
+        model = Anthropic(resources=shared)["opus"]
+        await _stream(model)
+        with pytest.raises(RateLimitedError, match="cooling down"):
+            await _stream(model)
+        await _stream(model, replace(_REQUEST, recheck_quota=True))
+        await _stream(model)
+    assert len(server.requests) == 3
+    assert slept == []
+
+
+def test_two_keys_of_one_organization_are_paced_as_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anthropic limits the organization; its keys share every limit."""
+    monkeypatch.setenv("ANTHROPIC_ORGANIZATION_ID", "org-1")
+    first = Anthropic().gate_key("opus-5.5")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-other")
+    assert Anthropic().gate_key("opus-5.5") == first
+    monkeypatch.setenv("ANTHROPIC_ORGANIZATION_ID", "org-2")
+    assert Anthropic().gate_key("opus-5.5") != first
+
+
+@pytest.mark.asyncio
+async def test_a_weekly_opus_limit_leaves_sonnet_free(
+    slept: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window named for one family holds that family's model, not the account."""
+    monkeypatch.setattr(wire, "time", SimpleNamespace(time=lambda: 1_000_000.0))
+    opus_spent = {
+        "anthropic-ratelimit-unified-status": "rejected",
+        "anthropic-ratelimit-unified-representative-claim": "seven_day_opus",
+        "anthropic-ratelimit-unified-reset": str(1_000_000 + 3 * 86_400),
+    }
+    weekly = _failed(429, "rate_limit_error", "weekly", headers=opus_spent)
+    server = _Server(replies=[weekly, _ok()])
+    async with _Served(server) as shared:
+        provider = Anthropic(resources=shared)
+        with pytest.raises(RateLimitedError) as opus:
+            await _stream(provider["opus"])
+        assert opus.value.limit == "weekly Opus"
+        await _stream(provider["sonnet"])
+        with pytest.raises(RateLimitedError, match="cooling down"):
+            await _stream(provider["opus"])
+    assert slept == []
+    assert len(server.requests) == 2
+
+
+@pytest.mark.asyncio
 async def test_a_long_advised_wait_is_left_to_the_caller(slept: list[float]) -> None:
     server = _Server(
         replies=[
@@ -261,7 +377,10 @@ async def test_a_long_advised_wait_is_left_to_the_caller(slept: list[float]) -> 
     )
     async with _Served(server) as shared:
         await _stream(Anthropic(resources=shared)["opus"])
-    assert slept == [30.0]
+    # The account's first 429 held it 31s for every caller: this one waits that
+    # out before it sends, then the 30s its own 429 advises.
+    assert slept == [31.0, 30.0]
+    assert len(server.requests) == 2
 
 
 @pytest.mark.asyncio
@@ -424,7 +543,9 @@ async def test_the_cache_lapses_only_after_an_answer_left_idle(
         ("opus-5.0", "opus-5.0"),
         ("claude-opus-4-8", "opus-4.8"),
         ("default", "opus-5.5"),
-        ("best", "fable-5.1"),
+        ("best", "fable-5.2"),
+        ("fable", "fable-5.2"),
+        ("claude-fable-5-2", "fable-5.2"),
         ("everyday", "sonnet-5.5"),
         ("utility", "haiku-5.5"),
     ],
@@ -448,8 +569,8 @@ def test_a_context_tag_selects_its_size() -> None:
 
 def test_iterating_lists_the_sections_models() -> None:
     names = list(Anthropic())
-    assert names[:3] == ["fable-5.1", "fable-5.0", "mythos-5.1"]
-    assert len(names) == 16
+    assert names[:3] == ["fable-5.2", "fable-5.1", "fable-5.0"]
+    assert len(names) == 18
     assert "default" not in names
 
 
@@ -474,11 +595,12 @@ async def test_a_provider_closes_only_resources_it_made() -> None:
 @pytest.mark.parametrize(
     ("model_id", "cutoff"),
     [
-        ("fable-5.1", "June 2026"),
-        ("opus-5.0", "May 2026"),
-        ("opus-4.6", "May 2025"),
-        ("sonnet-4.6", "August 2025"),
-        ("haiku-4.5", "February 2025"),
+        ("fable-5.2", "2026-06-01"),
+        ("fable-5.1", "2026-06-01"),
+        ("opus-5.0", "2026-05-01"),
+        ("opus-4.6", "2025-05-01"),
+        ("sonnet-4.6", "2025-08-01"),
+        ("haiku-4.5", "2025-02-01"),
     ],
 )
 def test_every_row_states_its_published_cutoff(model_id: str, cutoff: str) -> None:
@@ -488,6 +610,7 @@ def test_every_row_states_its_published_cutoff(model_id: str, cutoff: str) -> No
 @pytest.mark.parametrize(
     ("model_id", "rates"),
     [
+        ("fable-5.2", (8.0, 40.0, 10.0, 16.0, 0.2)),
         ("fable-5.1", (10.0, 50.0, 12.5, 20.0, 0.25)),
         ("opus-5.5", (4.0, 20.0, 5.0, 8.0, 0.2)),
         ("sonnet-4.6", (3.0, 15.0, 3.75, 6.0, 0.3)),
@@ -508,12 +631,21 @@ def test_a_row_bills_the_published_standard_card(
     ) == rates
 
 
-def test_only_the_fast_mode_opus_models_offer_priority() -> None:
+def test_only_the_fast_mode_models_offer_priority() -> None:
     table = Anthropic.models()
     fast = {name for name, row in table.items() if "priority" in row.service_tier}
-    assert fast == {"opus-5.5", "opus-5.0", "opus-4.8"}
+    assert fast == {"fable-5.2", "mythos-5.2", "opus-5.5", "opus-5.0", "opus-4.8"}
     card = table["opus-5.0"].prices["priority", 1, date(2026, 10, 22)]
     assert (card.request, card.cache_write, card.cache_read) == (10.0, 12.5, 1.0)
+    # Fast mode's $16 / $80 card, with the caching multipliers on top.
+    card = table["fable-5.2"].prices["priority", 1, date(2026, 11, 9)]
+    assert (
+        card.request,
+        card.response,
+        card.cache_write,
+        card.cache_write_1h,
+        card.cache_read,
+    ) == (16.0, 80.0, 20.0, 32.0, 0.4)
 
 
 def test_dated_and_banded_cards_bill_their_published_rates() -> None:
@@ -528,7 +660,10 @@ def test_dated_and_banded_cards_bill_their_published_rates() -> None:
     assert haiku["auto", 100_001, at].request == 0.5
 
 
-@pytest.mark.parametrize("model_id", ["fable-5.1", "opus-5.5", "sonnet-5.0"])
+@pytest.mark.parametrize(
+    "model_id",
+    ["fable-5.2", "fable-5.1", "opus-5.5", "sonnet-5.0"],
+)
 def test_1m_models_serve_1m(model_id: str) -> None:
     limits = Anthropic.models()[model_id].limits
     assert limits.max_request_tokens == 1_000_000
@@ -552,8 +687,14 @@ def test_small_is_haikus_cheaper_band_and_opus_has_none() -> None:
 @pytest.mark.parametrize(
     ("model_id", "budget"),
     [
-        # ``enabled`` is rejected from 4.7 on: adaptive only.
-        ("fable-5.1", {"none", "auto"}),
+        # ``enabled`` is rejected from 4.7 on: adaptive only. Fable, Mythos, and
+        # the 5.5 models also reject ``disabled``: thinking cannot be turned off.
+        ("fable-5.2", {"auto"}),
+        ("fable-5.1", {"auto"}),
+        ("opus-5.5", {"auto"}),
+        ("sonnet-5.5", {"auto"}),
+        ("haiku-5.5", {"none", "auto"}),
+        ("opus-5.0", {"none", "auto"}),
         ("opus-4.8", {"none", "auto"}),
         ("opus-4.6", {"none", "auto", "fixed"}),
         # The 4.5 generation rejects ``adaptive``.
@@ -566,6 +707,20 @@ def test_each_generation_offers_its_measured_budget_modes(
     budget: set[ThinkingBudget],
 ) -> None:
     assert Anthropic.models()[model_id].thinking_budget == budget
+
+
+def test_thinking_off_is_capped_at_high_effort_only_where_claude_caps_it() -> None:
+    capped = {
+        model_id: row.thinking_off_max_effort
+        for model_id, row in Anthropic.models().items()
+        if row.thinking_off_max_effort is not None
+    }
+    assert capped == {"opus-5.0": "high", "haiku-5.5": "high"}
+    opus = Anthropic.models()["opus-5.0"]
+    with pytest.raises(ValueError, match="allowed: thinking_effort up to 'high'"):
+        opus.check(
+            replace(opus.default, thinking_effort="xhigh", thinking_budget="none"),
+        )
 
 
 def test_xhigh_effort_is_a_4_7_and_later_level() -> None:
@@ -594,7 +749,8 @@ def test_image_limits_and_tokenizer_follow_the_generation(
     assert row.limits.max_image_edge_px == edge_px
     # 10 MB base64-encoded on the wire is 7.5 MB raw.
     assert row.limits.max_image_bytes == 7_500_000
-    assert row.limits.max_request_bytes == 32 * 1024 * 1024
+    # The first-party Messages API takes 128 MB; 32 MB is the cloud platforms'.
+    assert row.limits.max_request_bytes == 128 * 1024 * 1024
 
 
 def test_the_api_offers_both_cache_lifetimes_and_retries_itself() -> None:
@@ -605,6 +761,8 @@ def test_the_api_offers_both_cache_lifetimes_and_retries_itself() -> None:
     assert row.thinking_output == {"none", "text", "redacted"}
     assert row.retries_internally
     assert not row.account_auth
+    # The API joins adjacent user turns: 58 input tokens for two as for one.
+    assert not row.keeps_user_turns_apart
 
 
 def test_the_catalog_is_read_once_per_section() -> None:
@@ -665,6 +823,14 @@ class _Renewing(Anthropic):
     async def reauthenticate(self) -> bool:
         self.renewals += 1
         return True
+
+
+class _Tagged(Anthropic):
+    """A provider whose every request carries its system prompt in a header."""
+
+    @override
+    def headers(self, request: Request) -> dict[str, str]:
+        return {"x-system": request.system[0]}
 
 
 async def _broken(events: tuple[Mapping[str, object], ...]) -> AsyncIterator[bytes]:
@@ -759,6 +925,72 @@ def test_an_attachment_is_billed_by_the_vendor_s_formula() -> None:
         attached,
         limits=model.capability.limits,
     )
+
+
+def _granted(token: str) -> httpx2.Response:
+    answer = json_dumps({"access_token": token, "expires_in": 600}).encode()
+    return httpx2.Response(200, content=answer)
+
+
+@pytest.fixture
+def workload_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_COMMAND", "/bin/echo aws-jwt")
+    monkeypatch.setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_x")
+    monkeypatch.setenv("ANTHROPIC_ORGANIZATION_ID", "org")
+    monkeypatch.setenv("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_x")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_x")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_with_no_key_the_identity_command_supplies_a_bearer_token() -> None:
+    server = _Server(replies=[_granted("short-lived")])
+    async with _Served(server) as shared:
+        headers = await Anthropic(resources=shared).credentials()
+
+    assert headers == {"authorization": "Bearer short-lived"}
+    (sent,) = server.requests
+    assert str(sent.url) == "https://api.anthropic.com/v1/oauth/token"
+    assert json_loads(sent.content, dict[str, object]) == {
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": "aws-jwt",
+        "federation_rule_id": "fdrl_x",
+        "organization_id": "org",
+        "service_account_id": "svac_x",
+        "workspace_id": "wrkspc_x",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_a_stored_key_wins_over_the_identity_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant")
+    server = _Server(replies=[])
+    async with _Served(server) as shared:
+        headers = await Anthropic(resources=shared).credentials()
+
+    assert headers == {"x-api-key": "sk-ant"}
+    assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_a_401_renews_a_workload_identity_token() -> None:
+    server = _Server(replies=[_granted("old"), _granted("new")])
+    async with _Served(server) as shared:
+        anthropic = Anthropic(resources=shared)
+        await anthropic.credentials()
+
+        assert await anthropic.reauthenticate()
+        assert await anthropic.credentials() == {"authorization": "Bearer new"}
+
+
+@pytest.mark.asyncio
+async def test_a_401_cannot_renew_a_stored_key() -> None:
+    assert not await Anthropic().reauthenticate()
 
 
 if __name__ == "__main__":

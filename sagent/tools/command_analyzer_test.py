@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from treekle import PlainTree
@@ -11,7 +11,7 @@ from treekle import PlainTree
 import bashlex
 import pytest
 
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import UncategorizedToolResult
 from sagent.tools import command_analyzer
 from sagent.tools.command_analyzer import (
     Invocation,
@@ -30,6 +30,7 @@ from sagent.tools.command_analyzer import (
     sed_mutates,
 )
 from sagent.tools.display import ToolDisplay
+from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
 
 
 if TYPE_CHECKING:
@@ -60,13 +61,20 @@ class _Peer:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context, arguments
-        return UncategorizedToolResult(call_id="")
+        return ToolOutput(result=UncategorizedToolResult())
 
     def from_shell(
         self,
@@ -240,12 +248,12 @@ def test_an_assignment_after_the_name_sets_no_environment() -> None:
     command = bashlex.ast.node(
         kind="command",
         parts=[
-            bashlex.ast.node(kind="word", word="cat"),
-            bashlex.ast.node(kind="assignment", word="X=1"),
-            bashlex.ast.node(kind="word", word="f"),
+            bashlex.ast.node(kind="word", word="cat", parts=[]),
+            bashlex.ast.node(kind="assignment", word="X=1", parts=[]),
+            bashlex.ast.node(kind="word", word="f", parts=[]),
         ],
     )
-    invocation = _command(command, cwd="", pipeline=0)
+    invocation = _command(command)
     assert (invocation.exe, invocation.args) == ("cat", ("f",))
     assert dict(invocation.env_prefix) == {}
 
@@ -258,38 +266,53 @@ def test_a_pipeline_stage_that_runs_nothing_feeds_nothing() -> None:
 
 
 @pytest.mark.parametrize(
-    ("command", "captures"),
+    ("command", "diverts"),
     [
         ("ls > out", True),
         ("ls >> out", True),
         ("ls >| out", True),
         ("ls 1> out", True),
-        ("ls 2> err", False),
+        ("ls > /dev/null", True),
+        ("ls >&2", True),
+        ("ls 1>&-", True),
+        ("ls &> /dev/null", True),
+        ("ls &> out", True),
+        ("ls &>> out", True),
+        ("ls >& out", True),
+        ("ls <> f", True),
+        ("ls 2> err", True),
+        ("ls 2> /dev/null", False),
         ("ls 2>&1", False),
         ("ls < in", False),
         ("(ls) > out", True),
+        ("(ls) 2> err", True),
+        ("(ls) 2> /dev/null", False),
     ],
 )
-def test_only_a_redirect_of_stdout_captures_it(command: str, captures: bool) -> None:
-    assert _one(command, "ls").captures_stdout is captures
+def test_a_redirect_diverts_output_when_it_writes_a_file_or_hides_stdout(
+    command: str,
+    diverts: bool,
+) -> None:
+    """A tool call writes no file and shows its output: ``2> err`` is no call."""
+    assert _one(command, "ls").diverts_output is diverts
 
 
 def test_only_the_last_stage_reaches_an_enclosing_redirect() -> None:
     found = _found("(cat f | grep p) > out")
     cat, grep = (next(i for i in found if i.exe == exe) for exe in ("cat", "grep"))
-    assert not cat.captures_stdout
-    assert grep.captures_stdout
+    assert not cat.diverts_output
+    assert grep.diverts_output
 
 
-def test_every_command_of_a_redirected_group_is_captured() -> None:
+def test_every_command_of_a_redirected_group_is_diverted() -> None:
     found = _found("(cat f; ls) > out")
-    assert [(i.exe, i.captures_stdout) for i in found] == [("cat", True), ("ls", True)]
+    assert [(i.exe, i.diverts_output) for i in found] == [("cat", True), ("ls", True)]
 
 
 def test_a_redirect_downstream_is_seen_from_the_source() -> None:
     grep = _one("grep p f | head -20 > out", "grep")
-    assert not grep.captures_stdout
-    assert any(stage.captures_stdout for stage in grep.downstream())
+    assert not grep.diverts_output
+    assert any(stage.diverts_output for stage in grep.downstream())
 
 
 @pytest.mark.parametrize(
@@ -357,6 +380,11 @@ def test_a_command_inside_a_compound_stage_feeds_what_the_stage_feeds() -> None:
         "command -v ls",
         "cat a; ls && wc -l b",
         "uniq in",
+        "cat f 2>/dev/null",
+        "cat f >/dev/null",
+        "cat f &>/dev/null",
+        "cat f 2>&1",
+        "cat f >&2",
     ],
 )
 def test_a_command_that_only_reads_may_run_beside_others(command: str) -> None:
@@ -369,7 +397,12 @@ def test_a_command_that_only_reads_may_run_beside_others(command: str) -> None:
         "rm victim",
         "frobnicate",
         "echo hi > victim",
-        "cat f 2>/dev/null",
+        "cat f 2> err",
+        "cat f &> out",
+        "cat f >& out",
+        "cat f 1>&-",
+        "cat <> f",
+        "cat < in",
         "sed -i 's/a/b/' foo.py",
         "sed -ni '1p' f",
         "git checkout .",
@@ -503,6 +536,17 @@ def test_a_line_that_only_reads_becomes_each_call_once() -> None:
     )
 
 
+def test_a_line_of_reads_that_drops_its_errors_becomes_each_call() -> None:
+    """``2>/dev/null`` writes no file: the line still only reads, and splits."""
+    cat, head = _Peer(), _Peer(name="Head", exe="head")
+    command = "cat a 2>/dev/null | tail; head b 2>/dev/null"
+    reads = ReadOnly.default().reads(command)
+    assert rewrite(command, peers=(cat, head), reads=reads) == (
+        Rewrite(tool=cat, arguments={"file": "a"}),
+        Rewrite(tool=head, arguments={"file": "b"}),
+    )
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -554,6 +598,10 @@ def test_operands_skip_flags_and_their_values(
         ("ls", False),
         ("LC_ALL=C cat f", False),
         ("cat f > out", False),
+        ("cat f 2> err", False),
+        ("cat f &> out", False),
+        ("cat f 2>/dev/null", True),
+        ("cat f 2>&1", True),
         ("cat f | head -3", True),
         ("cat f | cat | less | more | tail", True),
         ("cat f | sort", False),
@@ -784,6 +832,176 @@ def test_a_policy_asset_error_names_the_asset(
     monkeypatch.setattr(command_analyzer, "files", here)
     with pytest.raises(ValueError, match=r"bash\.yaml, line 2: the key 'readers'"):
         ReadOnly.default()
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(cat f)",
+        "{ cat f; }",
+        "(cat f; ls) | head",
+        "cat f >>/dev/null",
+        "cat f >|/dev/null",
+        "cat f &>>/dev/null",
+    ],
+)
+def test_a_subshell_or_drop_that_only_reads_may_run_beside_others(
+    command: str,
+) -> None:
+    assert ReadOnly.default().reads(command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["(rm x)", "{ cat f; rm x; }", "git -C", "git -C dir", "git -C log"],
+)
+def test_a_subshell_that_writes_or_a_flag_with_no_subcommand_runs_alone(
+    command: str,
+) -> None:
+    """``git -C log`` changes into ``log`` and names no subcommand."""
+    assert not ReadOnly.default().reads(command)
+
+
+def test_an_executors_valued_flags_are_skipped_before_its_command() -> None:
+    policy = ReadOnly.default()
+    niced = replace(
+        policy,
+        leading_flags={**policy.leading_flags, "nice": frozenset({"-n"})},
+    )
+    assert niced.reads("nice -n 5 cat f")
+    assert not niced.reads("nice -n cat rm f")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd > log && ls",
+        "ls /srv/app && ls",
+        "cd /srv/app extra && ls",
+        "cd $X/.. && ls",
+        "cd ~/../app && ls",
+        "cd /srv/app;",
+    ],
+)
+def test_drop_cd_keeps_what_only_looks_like_a_cd_to_where_it_starts(
+    command: str,
+) -> None:
+    assert drop_cd(command, cwd="/srv/app") == command
+
+
+def test_an_env_value_may_hold_an_equals_sign() -> None:
+    assert dict(_one("X=a=b cat f", "cat").env_prefix) == {"X": "a=b"}
+
+
+@pytest.mark.parametrize(
+    ("command", "diverts"),
+    [
+        ("ls > out 2>/dev/null", True),
+        ("ls 2>/dev/null > out", True),
+        ("ls <<EOF\nx\nEOF", False),
+        ("ls <<-EOF\n\tx\nEOF", False),
+        ("ls <<< x", False),
+        ("ls <&3", False),
+    ],
+)
+def test_any_redirect_that_diverts_diverts_the_command(
+    command: str,
+    diverts: bool,
+) -> None:
+    """An input redirect, a heredoc among them, sends no output anywhere."""
+    assert _one(command, "ls").diverts_output is diverts
+
+
+def test_a_denied_long_flag_is_denied_whatever_its_value_holds() -> None:
+    cat = _one("cat --show-all=x=y f", "cat")
+    assert not replaceable(
+        cat,
+        exes=frozenset({"cat"}),
+        deny=frozenset({"--show-all"}),
+    )
+
+
+def test_a_flags_value_is_no_operand_of_a_replaceable_command() -> None:
+    head = _one("head -n 5", "head")
+    assert not replaceable(
+        head,
+        exes=frozenset({"head"}),
+        takes_value=frozenset({"-n"}),
+    )
+
+
+def test_a_valued_flag_that_ends_the_args_has_no_operand() -> None:
+    assert operands(("-n",), takes_value=frozenset({"-n"})) == ()
+    assert operands(("-n", "5", "f", "g"), takes_value=frozenset({"-n"})) == (
+        "f",
+        "g",
+    )
+    assert operands(("f", "-n", "5", "g"), takes_value=frozenset({"-n"})) == (
+        "f",
+        "g",
+    )
+
+
+def test_a_dot_prefix_names_the_same_path() -> None:
+    assert resolve("", "./f") == "f"
+    assert resolve("/srv", "./f") == "/srv/f"
+
+
+def test_two_tools_given_the_same_arguments_are_two_calls() -> None:
+    cat, head = _Peer(), _Peer(name="Head", exe="head")
+    assert rewrite("cat a; head a", peers=(cat, head), reads=True) == (
+        Rewrite(tool=cat, arguments={"file": "a"}),
+        Rewrite(tool=head, arguments={"file": "a"}),
+    )
+
+
+def test_one_tool_given_different_arguments_is_a_call_for_each() -> None:
+    cat = _Peer()
+    assert rewrite("cat a; cat b", peers=(cat,), reads=True) == (
+        Rewrite(tool=cat, arguments={"file": "a"}),
+        Rewrite(tool=cat, arguments={"file": "b"}),
+    )
+
+
+def test_a_compound_stage_stands_in_the_pipeline_where_it_runs() -> None:
+    command = "ls; cd /srv && grep p f | (sort) | head -5"
+    found = _found(command)
+    grep, head = _one(command, "grep"), _one(command, "head")
+    (compound,) = [i for i in found if i.exe == "\0compound"]
+    assert compound.args == ()
+    assert compound.cwd == grep.cwd == head.cwd == "/srv"
+    assert compound.pipeline == grep.pipeline == head.pipeline != 0
+    assert compound.piped_into is not None
+    assert compound.piped_into.exe == "head"
+    assert compound.piped_from is not None
+    assert compound.piped_from.exe == "grep"
+
+
+def test_what_runs_inside_a_pipeline_stage_shares_its_directory() -> None:
+    found = _found("cd /srv && cat $(ls d) | (grep p f) | head")
+    assert {i.exe: i.cwd for i in found if i.exe in {"ls", "grep"}} == {
+        "ls": "/srv",
+        "grep": "/srv",
+    }
+
+
+def test_a_compound_stage_feeds_the_stage_right_after_it() -> None:
+    grep = _one("(grep p f) | sort | head -5", "grep")
+    assert grep.piped_into is not None
+    assert grep.piped_into.exe == "sort"
+
+
+@pytest.mark.parametrize(
+    ("command", "diverted"),
+    [("((grep p f) | head -5) > out", False), ("(cat f | (grep p f)) > out", True)],
+    ids=["first-stage", "last-stage"],
+)
+def test_only_a_last_compound_stage_reaches_an_enclosing_redirect(
+    command: str,
+    diverted: bool,
+) -> None:
+    """Every earlier stage writes into the next stage, not the file."""
+    assert _one(command, "grep").diverts_output is diverted
 
 
 if __name__ == "__main__":

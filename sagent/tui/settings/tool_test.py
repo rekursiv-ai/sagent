@@ -12,9 +12,10 @@ from treekle import PlainTree
 
 import pytest
 
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import UncategorizedToolResult
 from sagent.settings.harvest import harvest
 from sagent.tools.display import DisplaySpec, ToolDisplay
+from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
 from sagent.tui.settings.tool import ToolDisplaySettings
 
 
@@ -46,13 +47,20 @@ class _Echo:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context, arguments
-        return UncategorizedToolResult(call_id="", content="ok")
+        return ToolOutput(stdout=("ok",), result=UncategorizedToolResult())
 
 
 class _Calls:
@@ -78,13 +86,20 @@ class _Calls:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context, arguments
-        return UncategorizedToolResult(call_id="", content="ok")
+        return ToolOutput(stdout=("ok",), result=UncategorizedToolResult())
 
 
 class _Fixed(_Calls):
@@ -139,6 +154,15 @@ def test_a_tool_exports_each_display_setting() -> None:
         ("default",),
     )
     assert all(s.cli for s in settings.values())
+    assert [(s.help_short, s.usage) for s in settings.values()] == [
+        ("the command's lines kept from the head and tail", "HEAD,TAIL|all"),
+        ("the command's widest line, in cells; 0 for the pane's", "CELLS"),
+        ("the command's whether a long line folds or is cut", "fold|ellipsis"),
+        ("the output's lines kept from the head and tail", "HEAD,TAIL|all"),
+        ("the output's widest line, in cells; 0 for the pane's", "CELLS"),
+        ("the output's whether a long line folds or is cut", "fold|ellipsis"),
+        ("the Pygments lexer for the input row; empty for none", "LEXER"),
+    ]
 
 
 @pytest.mark.asyncio

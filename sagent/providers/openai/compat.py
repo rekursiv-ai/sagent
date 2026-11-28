@@ -22,17 +22,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, ClassVar, Protocol, override
 
-import asyncio
 import contextlib
 import os
 
 from treekle import json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError, RetryableError
-from sagent.providers.openai import chat, token_count, wire
+from sagent.model.exceptions import AuthError, DisconnectedError, UnknownModelError
+from sagent.providers.openai import chat, responses, token_count, wire
 from sagent.providers.resources import SharedResources
-from sagent.providers.table import HasModels
-from sagent.providers.types import ProviderCategory
+from sagent.providers.retry import account_key, observed, retried
+from sagent.providers.table import HasModels, ModelTable
 from sagent.types import AsyncResource
 
 
@@ -41,13 +40,13 @@ if TYPE_CHECKING:
 
     import httpx2
 
+    from sagent.journal.types import Attachment
     from sagent.model.capability import (
         ModelCapability,
         ModelSettings,
     )
     from sagent.model.types import Request, Response, TextChunk
-    from sagent.providers.types import ProviderSharedResources, UsageWindow
-    from sagent.session.types import Attachment
+    from sagent.providers.types import ProviderResources, UsageWindow
 else:
     from wrapt import lazy_import
 
@@ -58,14 +57,15 @@ __all__ = [
     "OpenAICompatible",
     "OpenAIModel",
     "Reader",
+    "ResponsesCompatible",
 ]
 
 
 class Reader(Protocol):
     """Collects a streamed reply's events into a ``Response``."""
 
-    def feed(self, event: Mapping[str, object]) -> TextChunk | None:
-        """Take one event, and return the text it adds, if any."""
+    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk, ...]:
+        """Take one event and return its text and reasoning chunks."""
         ...
 
     def response(self) -> Response:
@@ -81,8 +81,8 @@ class OpenAICompatible(HasModels, AsyncResource):
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
       api_key: The key; empty reads ``key_variable``.
-      base_url: The endpoint; empty uses ``url``, as for a self-hosted server
-        that serves a vendor's models.
+      base_url: The endpoint; empty reads ``base_url_variable``, then ``url``.
+      models: A caller's priced model catalog; ``None`` uses the shipped catalog.
 
     """
 
@@ -95,16 +95,23 @@ class OpenAICompatible(HasModels, AsyncResource):
     path: ClassVar[str] = "/chat/completions"
     """Where under ``url`` a reply is streamed from."""
 
+    base_url_variable: ClassVar[str] = ""
+    """The environment variable overriding the endpoint, if any."""
+
+    key_header: ClassVar[str] = "authorization"
+    key_prefix: ClassVar[str] = "Bearer "
+
+    max_tokens_field: ClassVar[str] = ""
+    """The token cap's spelling; empty uses the model's OpenAI spelling."""
+
+    reasoning_details_field: ClassVar[str] = ""
+    """The field holding opaque reasoning blocks that must be replayed."""
+
+    reasoning_content_blocks: ClassVar[bool] = False
+    """Whether thinking blocks are replayed inside assistant content."""
+
     reasoning_field: ClassVar[str] = ""
     """The message field reasoning streams in and is replayed in; empty for none."""
-    category: ClassVar[ProviderCategory] = "api"
-    """The provider category (API key, subscription, or local compute)."""
-
-    display_name: ClassVar[str] = "OpenAI-compatible"
-
-
-    reasoning_fields: ClassVar[tuple[str, ...]] = ()
-    """Additional response fields accepted when reading reasoning."""
 
     temperature: ClassVar[float | None] = 1.0
     """The sampling temperature every request sends; ``None`` sends none."""
@@ -113,10 +120,12 @@ class OpenAICompatible(HasModels, AsyncResource):
         self,
         *,
         name: str = "",
-        resources: ProviderSharedResources | None = None,
+        resources: ProviderResources | None = None,
         api_key: str = "",
         base_url: str = "",
+        models: ModelTable | None = None,
     ) -> None:
+        self._models = models
         self._name = name or self.section
         self._owns_resources = resources is None
         self._resources = SharedResources() if resources is None else resources
@@ -130,7 +139,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         return self._name
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         return self._resources
 
@@ -139,12 +148,39 @@ class OpenAICompatible(HasModels, AsyncResource):
         """Return the account's rate-limit windows, as last reported."""
         return self._usage
 
+    def gate_key(self, model: str, *, credentials: Mapping[str, str]) -> str:
+        """Return the key every call to ``model`` on this account is paced by.
+
+        Args:
+          model: The model called, as the catalog names it.
+          credentials: What the call is sent with, which may name the account.
+
+        Returns:
+          key: As ``account_key`` makes it, for this API key and endpoint.
+
+        """
+        del credentials
+        endpoint = (
+            self._base_url or os.environ.get(self.base_url_variable, "") or self.url
+        )
+        key = self._api_key or os.environ.get(self.key_variable) or ""
+        return account_key(
+            self.section,
+            model=model,
+            credential=f"{endpoint}\0{key}",
+        )
+
     def __getitem__(self, model: str) -> OpenAIModel:
-        capability, settings = self.models().resolve(model)
+        table = self.models() if self._models is None else self._models
+        if not table:
+            raise UnknownModelError(
+                f"{self.name} requires models=ModelTable(...) with deployment IDs, limits, and prices.",
+            )
+        capability, settings = table.resolve(model)
         return OpenAIModel(provider=self, capability=capability, settings=settings)
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self.models())
+        return iter(self.models() if self._models is None else self._models)
 
     @override
     async def aclose(self) -> None:
@@ -153,7 +189,7 @@ class OpenAICompatible(HasModels, AsyncResource):
 
     async def endpoint(self) -> str:
         """Return the endpoint to reach, up to and including its version."""
-        return self._base_url or self.url
+        return self._base_url or os.environ.get(self.base_url_variable, "") or self.url
 
     async def credentials(self) -> dict[str, str]:
         """Return the headers that authenticate a request.
@@ -165,9 +201,9 @@ class OpenAICompatible(HasModels, AsyncResource):
           AuthError: The key variable is named but not set.
 
         """
-        key = self._api_key or os.environ.get(self.key_variable, "")
+        key = self._api_key or os.environ.get(self.key_variable) or ""
         if key:
-            return {"authorization": f"Bearer {key}"}
+            return {self.key_header: f"{self.key_prefix}{key}"}
         if self.key_variable:
             raise AuthError(f"{self.key_variable} is not set.")
         return {}
@@ -200,21 +236,38 @@ class OpenAICompatible(HasModels, AsyncResource):
           body: The request body.
 
         """
-        return chat.encode(
+        body = chat.encode(
             request,
             capability=model.capability,
             settings=model.settings,
             reasoning_field=self.reasoning_field,
             temperature=self.temperature,
+            reasoning_details_field=self.reasoning_details_field,
+            reasoning_content_blocks=self.reasoning_content_blocks,
         )
+        if self.max_tokens_field:
+            for field in ("max_tokens", "max_completion_tokens"):
+                if field in body:
+                    body[self.max_tokens_field] = body.pop(field)
+                    break
+        return body
 
     def reader(self, *, model: OpenAIModel) -> Reader:
-        """Return what collects ``model``'s streamed reply."""
+        """Return what collects ``model``'s streamed reply.
+
+        Args:
+          model: The model whose reply is collected.
+
+        Returns:
+          reader: The collector for this endpoint's wire format.
+
+        """
         return chat.StreamReader(
             capability=model.capability,
             settings=model.settings,
             reasoning_field=self.reasoning_field,
-            reasoning_fields=self.reasoning_fields,
+            reasoning_details_field=self.reasoning_details_field,
+            reasoning_content_blocks=self.reasoning_content_blocks,
         )
 
     async def count(self, request: Request, *, model: OpenAIModel) -> int:
@@ -225,13 +278,19 @@ class OpenAICompatible(HasModels, AsyncResource):
         self,
         body: Mapping[str, object],
         *,
+        model: str,
         headers: Mapping[str, str],
+        retry: bool = True,
+        recheck_quota: bool = False,
     ) -> AsyncIterator[dict[str, object]]:
         """Stream the reply to ``body``, retrying a short failure before the first event.
 
         Args:
           body: The request body.
+          model: The model asked, as the catalog names it; its calls are paced.
           headers: Headers beyond the credentials.
+          retry: Whether to retry failures before the first event.
+          recheck_quota: Recheck this account despite a cached hold.
 
         Yields:
           event: Each server-sent event, as JSON.
@@ -241,26 +300,36 @@ class OpenAICompatible(HasModels, AsyncResource):
             advised wait longer than 30 seconds, or after five attempts.
 
         """
-        attempt = 0
-        while True:
-            started = False
-            try:
-                async with self._reply(
+        # Asked once for the first attempt: the key the call is paced by may be
+        # the account they name, and a login lent anew for each ask would lend twice.
+        first = [await self.credentials()]
+        gate, key = self.resources.gate, self.gate_key(model, credentials=first[0])
+
+        async def attempt() -> AsyncIterator[dict[str, object]]:
+            async with (
+                self._reply(
                     self.path,
                     body=body,
-                    headers={**headers, "accept": "text/event-stream"},
-                ) as response:
-                    async for event in wire.events(response.aiter_lines()):
-                        started = True
-                        yield event
-                return
-            except RetryableError as failure:
-                # Text the caller already showed cannot be taken back, and a
-                # long wait is the caller's to sit through or not.
-                if started or attempt == 4 or failure.retry_after_sec > 30.0:
-                    raise
-                await asyncio.sleep(max(failure.retry_after_sec, 0.5 * (1 << attempt)))
-                attempt += 1
+                    headers={
+                        **headers,
+                        "accept": "text/event-stream",  # pragma: no mutate -- HTTP ignores case.
+                    },
+                    credentials=first.pop() if first else None,
+                ) as response
+            ):
+                await observed(gate, key, wire.rate_limits(response.headers))
+                async for event in wire.events(response.aiter_lines()):
+                    yield event
+
+        retries = 4 if retry else 0
+        async for event in retried(
+            attempt,
+            gate=gate,
+            key=key,
+            retries=retries,
+            recheck_quota=recheck_quota,
+        ):
+            yield event
 
     async def reply(
         self,
@@ -273,6 +342,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         async with self._reply(path, body=body, headers=headers) as response:
             return json_loads(await response.aread(), dict[str, object])
 
+    # ``credentials``, when given, are sent first; a renewal asks again.
     @contextlib.asynccontextmanager
     async def _reply(
         self,
@@ -280,17 +350,20 @@ class OpenAICompatible(HasModels, AsyncResource):
         *,
         body: Mapping[str, object],
         headers: Mapping[str, str],
+        credentials: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[httpx2.Response]:
         """Open the reply to ``body``, renewing the login once on a 401."""
         renewable = True
         try:
             while True:
+                sent = await self.credentials() if credentials is None else credentials
+                credentials = None
                 async with self.resources.http.stream(
                     "POST",
                     f"{(await self.endpoint()).rstrip('/')}{path}",
                     content=json_dumps(body),
                     headers={
-                        **await self.credentials(),
+                        **sent,
                         **headers,
                         "content-type": "application/json",
                     },
@@ -312,6 +385,28 @@ class OpenAICompatible(HasModels, AsyncResource):
                     return
         except httpx2.TransportError as exc:
             raise DisconnectedError(str(exc)) from exc
+
+
+class ResponsesCompatible(OpenAICompatible):
+    """Models served over the stateless OpenAI Responses wire protocol."""
+
+    path: ClassVar[str] = "/responses"
+
+    @override
+    def encode(self, request: Request, *, model: OpenAIModel) -> dict[str, object]:
+        return responses.encode(
+            request,
+            capability=model.capability,
+            settings=model.settings,
+            temperature=self.temperature,
+        )
+
+    @override
+    def reader(self, *, model: OpenAIModel) -> Reader:
+        return responses.StreamReader(
+            capability=model.capability,
+            settings=model.settings,
+        )
 
 
 class OpenAIModel(AsyncResource):
@@ -370,9 +465,14 @@ class OpenAIModel(AsyncResource):
         reader = self.provider.reader(model=self)
         body = self.provider.encode(request, model=self)
         headers = self.provider.headers(request)
-        async for event in self.provider.events(body, headers=headers):
-            chunk = reader.feed(event)
-            if chunk is not None:
+        async for event in self.provider.events(
+            body,
+            model=self.capability.model_id,
+            headers=headers,
+            retry=request.retry,
+            recheck_quota=request.recheck_quota,
+        ):
+            for chunk in reader.feed(event):
                 yield chunk
         yield reader.response()
 

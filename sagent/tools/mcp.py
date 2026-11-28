@@ -16,11 +16,11 @@ reads, each later file replacing an earlier one's entry of the same name:
 
 An entry runs a local server (``command``, ``args``, ``env``, ``cwd``) or
 reaches a remote one over streamable HTTP (``url``, or Antigravity's
-``serverUrl``, and ``headers``); ``sagent mcp add`` writes these, and
-``sagent mcp add-json`` any other key below. ``${VAR}`` and ``${VAR:-default}`` take their
-value from the environment. ``enabled_tools`` keeps only the tools it names,
-``disabled_tools`` then drops the ones it names, ``disabled: true`` skips the
-server, and ``description`` says what it is for.
+``serverUrl``, and ``headers``); ``sagent mcp add`` writes these, and ``sagent
+mcp add-json`` any other key below. ``${VAR}`` and ``${VAR:-default}`` take
+their value from the environment. ``enabled_tools`` keeps only the tools it
+names, ``disabled_tools`` then drops the ones it names, ``disabled: true``
+skips the server, and ``description`` says what it is for.
 
 ``loading`` decides what the model sees:
 
@@ -41,8 +41,10 @@ local server's stderr goes to ``state_dir() / "rekursiv-ai" / "sagent" /
 
 A remote server that asks for an OAuth sign-in is skipped until ``login``
 (``sagent mcp login <server>``) makes one, and ``logout`` (``sagent mcp
-logout``) forgets it; see ``mcp_auth``. ``sagent mcp list`` connects to each
-server and says how it went.
+logout``) forgets it; see ``mcp_auth``. A sign-in belongs to one file's entry:
+``remove`` and ``logout`` also forget every sign-in of that file whose entry it
+no longer has, as after a URL edited by hand. ``sagent mcp list`` connects to
+each server and says how it went.
 
 Typical usage example:
 
@@ -54,7 +56,7 @@ Typical usage example:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
@@ -76,14 +78,26 @@ import re
 
 from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
 
+from sagent.journal.projects import project_dir
+from sagent.journal.types import Attachment, McpResult
 from sagent.lib.files.owner_only import open_private, write_private
 from sagent.lib.userdirs import data_dir, state_dir
 from sagent.providers.login import SIGN_IN_ERRORS, file_lock
-from sagent.session.projects import project_dir
-from sagent.session.types import Attachment, UncategorizedToolResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.mcp_auth import McpTokenStorage, login_auth, session_auth
-from sagent.tools.types import parse, schema_of
+from sagent.tools.mcp_auth import (
+    McpTokenStorage,
+    login_auth,
+    session_auth,
+    sign_ins,
+)
+from sagent.tools.types import (
+    Stream,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 from sagent.types import AsyncResource
 
 
@@ -92,6 +106,7 @@ if TYPE_CHECKING:
     from contextlib import AbstractAsyncContextManager
 
     from mcp import Client, StdioServerParameters
+    from mcp.client import session_group
     from mcp.client._transport import TransportStreams
     from mcp.client.session_group import StreamableHttpParameters
     from mcp.client.stdio import stdio_client
@@ -99,6 +114,7 @@ if TYPE_CHECKING:
     from mcp.shared._httpx_utils import create_mcp_http_client
 
     import httpx2
+    import mcp
     import mcp.types as mcp_types
 
     from sagent.tools.types import Tool, ToolContext
@@ -107,11 +123,10 @@ else:
 
     # ``mcp`` takes ~450 ms to import; a session with no server never pays it.
     Client = lazy_import("mcp", "Client")
-    StdioServerParameters = lazy_import("mcp", "StdioServerParameters")
-    StreamableHttpParameters = lazy_import(
-        "mcp.client.session_group",
-        "StreamableHttpParameters",
-    )
+    # A dataclass field's type is spelled through its module, ``mcp.X``: ``@dataclass``
+    # probes an annotation's bare first name, and probing a proxy imports ``mcp``.
+    mcp = lazy_import("mcp")
+    session_group = lazy_import("mcp.client.session_group")
     stdio_client = lazy_import("mcp.client.stdio", "stdio_client")
     create_mcp_http_client = lazy_import(
         "mcp.shared._httpx_utils",
@@ -163,7 +178,7 @@ class McpServer:
     name: str
     """The configuration's key; the prefix of every tool name it gives."""
 
-    parameters: StdioServerParameters | StreamableHttpParameters
+    parameters: mcp.StdioServerParameters | session_group.StreamableHttpParameters
     """How to reach it: a command to run, or a URL."""
 
     description: str = ""
@@ -179,28 +194,36 @@ class McpServer:
     """Its URL or command line as the configuration writes it, ``${VAR}`` unread;
     ``target`` when empty."""
 
+    source: str = ""
+    """The configuration file it is in, as an absolute path; ``--mcp-config`` for
+    JSON given inline, ``""`` for none."""
+
     def __post_init__(self) -> None:
         """Reject a name no tool name can hold, or one that blurs where it ends."""
         _check_name(self.name)
 
-    # Its name alone would give two projects' ``docs`` one sign-in and one log; its
-    # URL alone, one account to every name for it. Written, so a variable's value
-    # never changes it.
+    # Its file too, so a sign-in belongs to one file's entry: only that file's
+    # entries can use it, so only that file decides when it is unused. Written, so
+    # a variable's value never changes it.
     @property
     def key(self) -> str:
-        """Return what names its sign-in and its log: its name and where it is."""
-        return _key(self.name, self.written or self.target)
+        """Return what names its sign-in and its log: its file, name, and where it is."""
+        return _key(self.source, self.name, self.written or self.target)
 
     @property
     def transport(self) -> Literal["stdio", "http"]:
         """Return how it is reached: a process it runs, or a URL."""
-        return "stdio" if isinstance(self.parameters, StdioServerParameters) else "http"
+        return (
+            "stdio"
+            if isinstance(self.parameters, mcp.StdioServerParameters)
+            else "http"
+        )
 
     @property
     def target(self) -> str:
         """Return what it is reached at: its URL, or its command line."""
         p = self.parameters
-        if isinstance(p, StdioServerParameters):
+        if isinstance(p, mcp.StdioServerParameters):
             return " ".join([p.command, *p.args])
         return p.url
 
@@ -246,11 +269,16 @@ def servers(
 
     """
     files = () if strict else (_config_file(cwd, scope=s) for s in ("user", "local"))
-    sources = [(str(p), p.read_text(encoding="utf-8")) for p in files if p.is_file()]
+    sources = [
+        (str(p.resolve()), p.read_text(encoding="utf-8")) for p in files if p.is_file()
+    ]
     for flag in flags:
         is_json = flag.lstrip().startswith("{")
+        # Resolved: one relative name given from two directories is two files.
         sources.append(
-            ("--mcp-config", flag) if is_json else (flag, Path(flag).read_text()),
+            ("--mcp-config", flag)
+            if is_json
+            else (str(Path(flag).resolve()), Path(flag).read_text()),
         )
     entries: dict[str, tuple[str, Mapping[str, PlainTree]]] = {}
     for source, text in sources:
@@ -298,50 +326,77 @@ async def remove_server(
     cwd: Path,
     scope: McpScope | None = None,
 ) -> McpScope:
-    """Remove server ``name`` from ``scope``'s file, and its saved sign-in.
+    """Remove server ``name`` from ``scope``'s file, and the sign-ins it leaves unused.
 
     Args:
       name: The server's name.
       cwd: The working directory, which names its project's file.
-      scope: Where it is; ``None`` looks in ``local``, then ``user``.
+      scope: Where it is; ``None`` looks in ``local``, then ``user``, past a file
+        that does not read.
 
     Returns:
       scope: Whose file it was removed from.
 
     Raises:
-      ValueError: No file looked in names it.
+      ValueError: No file looked in names it; the first that did not read, if any.
 
     """
     scopes: tuple[McpScope, ...] = ("local", "user") if scope is None else (scope,)
+    unread: list[ValueError] = []
     for where in scopes:
         path = _config_file(cwd, scope=where)
+        # One hold, cleanup within it: ``file_lock`` taken again by its holder waits
+        # on itself, and an ``add`` and ``login`` landing between the write and the
+        # cleanup would have their new sign-in forgotten.
         async with _locked(path):
-            document, listed = _file_config(path)
+            try:
+                document, listed = _file_config(path)
+            except ValueError as e:
+                unread.append(e)
+                continue
             if name not in listed:
                 continue
-            removed = listed.pop(name)
+            listed.pop(name)
             _write_config(path, document, listed)
-        key = _signed_in_key(name, removed)
-        # The other scope may name the same server, and keep using its sign-in.
-        still = (
-            _signed_in_key(name, entry)
-            for p in (_config_file(cwd, scope=s) for s in ("local", "user"))
-            for n, entry in _file_config(p)[1].items()
-            if n == name
-        )
-        if key is not None and key not in still:
-            McpTokenStorage(key).path.unlink(missing_ok=True)
+            _forget_unnamed(str(path.resolve()), listed)
         return where
+    if unread:
+        raise unread[0]
     raise ValueError(f"No MCP server {name!r} in {' or '.join(scopes)}.")
 
 
-def logout(server: McpServer) -> bool:
-    """Forget ``server``'s saved sign-in; return whether there was one."""
+async def logout(server: McpServer) -> bool:
+    """Forget ``server``'s saved sign-in, and every other its file no longer names.
+
+    A sign-in whose entry was edited or removed by hand stays until then: no entry
+    can use it again. A file given inline, or one that does not read, is not swept.
+
+    Args:
+      server: The server signed out of.
+
+    Returns:
+      signed_in: Whether ``server`` itself had a sign-in.
+
+    """
     try:
         McpTokenStorage(server.key).path.unlink()
     except FileNotFoundError:
-        return False
-    return True
+        signed_in = False
+    else:
+        signed_in = True
+    if server.source in {"", "--mcp-config"}:
+        return signed_in
+    path = Path(server.source)
+    # Only sagent's own files are written, so only they take a lock; another
+    # tool's file gets none beside it.
+    owned = path.is_relative_to((data_dir() / "rekursiv-ai" / "sagent").resolve())
+    async with _locked(path) if owned else nullcontext():
+        try:
+            _, listed = _file_config(path)
+        except ValueError:
+            return signed_in
+        _forget_unnamed(server.source, listed)
+    return signed_in
 
 
 class McpConnection:
@@ -430,31 +485,66 @@ class McpConnection:
         arguments: Mapping[str, PlainTree],
         *,
         context: ToolContext,
-    ) -> UncategorizedToolResult:
+        stdout: Stream[Attachment | str],
+    ) -> ToolOutput[McpResult, Attachment | str, str]:
         """Run the server's ``tool``; return its result, cut to fit ``context``.
 
         Args:
           tool: The tool's name on the server.
           arguments: What it is called with.
           context: How much of the result fits.
+          stdout: Where each progress report the server sends is written, a line
+            each, as it comes.
 
         Returns:
-          result: Its text, or its JSON when it gives no text, and its media.
+          output: Its text, or its JSON when it gives no text, then its media;
+            its exit code is ``1`` when the server says the tool failed.
 
         """
-        done = await self._open().call_tool(tool, dict(arguments))
+        done = await self._open().call_tool(
+            tool,
+            dict(arguments),
+            progress_callback=_Reports(stdout=stdout),
+        )
         texts, attachments = _blocks(done.content)
         # The SDK types a tool's JSON result as ``dict[str, Any]``.
         structured = cast("PlainTree | None", done.structured_content)
         if not done.content and structured is not None:
             texts.append(json_dumps(structured))
-        return _result(texts, attachments, context=context, is_error=done.is_error)
+        return _output(
+            texts,
+            attachments,
+            server=self.server.name,
+            tool=tool,
+            context=context,
+            failed=done.is_error is True,
+        )
 
-    async def read(self, uri: str, *, context: ToolContext) -> UncategorizedToolResult:
-        """Read the resource at ``uri``; return it, cut to fit ``context``."""
+    async def read(
+        self,
+        uri: str,
+        *,
+        context: ToolContext,
+    ) -> ToolOutput[McpResult, Attachment | str, str]:
+        """Read the resource at ``uri``; return it, cut to fit ``context``.
+
+        Args:
+          uri: The resource's address on the server.
+          context: How much of the result fits.
+
+        Returns:
+          output: Its text, then its media.
+
+        """
         done = await self._open().read_resource(uri)
         texts, attachments = _contents(done.contents)
-        return _result(texts, attachments, context=context, is_error=False)
+        return _output(
+            texts,
+            attachments,
+            server=self.server.name,
+            tool="",
+            context=context,
+        )
 
     def _open(self) -> Client:
         if self._client is None:
@@ -520,13 +610,32 @@ class McpTool:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
-        """Run the tool with ``arguments``, which the server checks."""
-        return await self._connection.call(self._tool, arguments, context=context)
+    ) -> ToolStreamingResult[McpResult, Attachment | str, str]:
+        """Run the tool with ``arguments``, which the server checks.
+
+        Args:
+          context: The calling agent's state.
+          arguments: What the model passed.
+
+        Returns:
+          streaming_result: What the server reports as the call runs, then its
+            answer.
+
+        """
+        stdout = Stream[Attachment | str]()
+        return whole_output(
+            self._connection.call(
+                self._tool,
+                arguments,
+                context=context,
+                stdout=stdout,
+            ),
+            stdout=stdout,
+        )
 
 
 class McpServerTool:
@@ -562,7 +671,7 @@ class McpServerTool:
         runs_tools = connection.server.loading == "on_demand"
         self._runs_tools = runs_tools
         self.name = f"mcp__{connection.server.name}"
-        self.schema = schema_of(
+        self.schema = json_schema(
             McpServerTool.Arguments if runs_tools else McpServerTool.ResourceArguments,
         )
         self.display = ToolDisplay()
@@ -612,11 +721,11 @@ class McpServerTool:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[McpResult, Attachment | str, str]:
         """List, describe, or run a tool, or read a resource, as ``arguments`` ask.
 
         Args:
@@ -625,12 +734,22 @@ class McpServerTool:
             with ``arguments`` runs it; nothing returns the description.
 
         Returns:
-          result: What the server returned, or the schema or listing asked for.
+          streaming_result: What the server returned, or the schema or
+            description asked for.
 
         Raises:
           ValueError: The arguments fit no schema, or ``tool`` is not offered.
 
         """
+        stdout = Stream[Attachment | str]()
+        return whole_output(self._run(context, arguments, stdout), stdout=stdout)
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+        stdout: Stream[Attachment | str],
+    ) -> ToolOutput[McpResult, Attachment | str, str]:
         connection = self._connection
         if not self._runs_tools:
             a = parse(arguments, McpServerTool.ResourceArguments)
@@ -639,7 +758,13 @@ class McpServerTool:
         if b.resource:
             return await connection.read(b.resource, context=context)
         if not b.tool:
-            return _result([self.description], [], context=context, is_error=False)
+            return _output(
+                [self.description],
+                [],
+                server=connection.server.name,
+                tool="",
+                context=context,
+            )
         tool = connection.offered.get(b.tool)
         if tool is None:
             raise ValueError(
@@ -652,8 +777,19 @@ class McpServerTool:
                 "description": tool.description or "",
                 "input_schema": cast(PlainTree, tool.input_schema),
             }
-            return _result([json_dumps(described)], [], context=context, is_error=False)
-        return await connection.call(tool.name, b.arguments, context=context)
+            return _output(
+                [json_dumps(described)],
+                [],
+                server=connection.server.name,
+                tool=tool.name,
+                context=context,
+            )
+        return await connection.call(
+            tool.name,
+            b.arguments,
+            context=context,
+            stdout=stdout,
+        )
 
 
 class McpSession(AsyncResource):
@@ -785,12 +921,13 @@ async def login(
             f"MCP server {server.name!r} runs locally; it needs no sign-in.",
         )
     p = server.parameters
-    assert isinstance(p, StreamableHttpParameters)
+    assert isinstance(p, session_group.StreamableHttpParameters)
     try:
         async with (
             login_auth(
                 p.url,
                 key=server.key,
+                source=server.source,
                 show=show,
                 headless=headless,
                 wait_sec=wait_sec,
@@ -822,7 +959,7 @@ async def _transport(
 ) -> AsyncGenerator[TransportStreams]:
     """Yield the streams to ``server``: a process it runs, or an HTTP session."""
     p = server.parameters
-    if isinstance(p, StdioServerParameters):
+    if isinstance(p, mcp.StdioServerParameters):
         log = (
             state_dir()
             / "rekursiv-ai"
@@ -844,7 +981,12 @@ async def _transport(
             auth=(
                 auth
                 if auth is not None
-                else await session_auth(server.name, p.url, key=server.key)
+                else await session_auth(
+                    server.name,
+                    p.url,
+                    key=server.key,
+                    source=server.source,
+                )
             ),
         ) as http,
         streamable_http_client(
@@ -900,24 +1042,44 @@ def _contents(
     return texts, attachments
 
 
-def _result(
+def _output(
     texts: Sequence[str],
     attachments: Sequence[Attachment],
     *,
+    server: str,
+    tool: str,
     context: ToolContext,
-    is_error: bool | None,
-) -> UncategorizedToolResult:
+    failed: bool = False,
+) -> ToolOutput[McpResult, Attachment | str, str]:
+    """Return a server's text, cut to fit ``context``, then its media."""
     text, _ = context.fit(["\n".join(texts)])
-    return UncategorizedToolResult(
-        call_id="",
-        content=text,
-        attachments=tuple(attachments),
-        is_error=True if is_error is True else None,
+    return ToolOutput(
+        stdout=(text, *attachments),
+        result=McpResult(server=server, tool=tool, exit_code=int(failed)),
     )
 
 
 def _first_line(text: str | None) -> str:
     return (text or "").strip().split("\n", 1)[0]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Reports:
+    """Writes each progress report of a call as a line: ``reading (1/4)``, ``3/4``."""
+
+    stdout: Stream[Attachment | str]
+
+    async def __call__(
+        self,
+        progress: float,
+        total: float | None,
+        message: str | None,
+    ) -> None:
+        """Write one report: its message, then how far, and of how much if known."""
+        count = f"{progress:g}" if total is None else f"{progress:g}/{total:g}"
+        self.stdout.write(
+            f"{message} ({count})\n" if message not in {None, ""} else f"{count}\n",
+        )
 
 
 class _Entry(TypedDict):
@@ -1032,7 +1194,7 @@ def _server(name: str, raw: Mapping[str, PlainTree], *, source: str) -> McpServe
     try:
         if command is not None:
             parameters: StdioServerParameters | StreamableHttpParameters = (
-                StdioServerParameters(
+                mcp.StdioServerParameters(
                     command=_expand(command),
                     args=[_expand(a) for a in entry.get("args", [])],
                     env=_expand_all(entry["env"]) if "env" in entry else None,
@@ -1040,7 +1202,7 @@ def _server(name: str, raw: Mapping[str, PlainTree], *, source: str) -> McpServe
                 )
             )
         else:
-            parameters = StreamableHttpParameters(
+            parameters = session_group.StreamableHttpParameters(
                 url=_expand(url),
                 headers=_expand_all(entry["headers"]) if "headers" in entry else None,
             )
@@ -1048,6 +1210,7 @@ def _server(name: str, raw: Mapping[str, PlainTree], *, source: str) -> McpServe
         return McpServer(
             name=name,
             written=_written(entry),
+            source=source,
             parameters=parameters,
             description=entry.get("description", ""),
             enabled_tools=tuple(enabled) if enabled is not None else None,
@@ -1067,16 +1230,33 @@ def _written(entry: _Entry) -> str:
 
 
 # A sign-in is made only for a server that reads, so one that does not has none.
-def _signed_in_key(name: str, raw: Mapping[str, PlainTree]) -> str | None:
+def _signed_in_key(
+    name: str,
+    raw: Mapping[str, PlainTree],
+    *,
+    source: str,
+) -> str | None:
     """Return the key a sign-in of the server ``raw`` would have; ``None`` if malformed."""
     try:
-        return _key(name, _written(_checked(name, raw, source="")))
+        return _key(source, name, _written(_checked(name, raw, source=source)))
     except ValueError:
         return None
 
 
-def _key(name: str, where: str) -> str:
-    return hashlib.sha256(f"{name}\0{where}".encode()).hexdigest()[:16]
+# Every key is ``source``'s own, so only ``source``'s entries could use one; the
+# caller holds ``source``'s lock, so no entry is added while it decides.
+def _forget_unnamed(source: str, listed: Mapping[str, Mapping[str, PlainTree]]) -> None:
+    """Forget every sign-in of ``source`` that no entry of ``listed`` would use."""
+    used = {
+        _signed_in_key(name, entry, source=source) for name, entry in listed.items()
+    }
+    for key, path in sign_ins(source).items():
+        if key not in used:
+            path.unlink(missing_ok=True)
+
+
+def _key(source: str, name: str, where: str) -> str:
+    return hashlib.sha256(f"{source}\0{name}\0{where}".encode()).hexdigest()[:16]
 
 
 def _expand(text: str) -> str:

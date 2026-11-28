@@ -6,12 +6,13 @@ its first match, which is the part a search exists to show.
 
 Typical usage example:
 
-  result = await Grep().call(context, {"pattern": "def main", "-C": 2})
+  result = await settled(Grep().call(context, {"pattern": "def main", "-C": 2}))
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib.resources import files
 from typing import TYPE_CHECKING, Annotated
 
@@ -20,8 +21,16 @@ import re
 
 from treekle import PlainTree
 
-from sagent.lib.files.grep import GrepError, OutputMode, Query, Row, grep_rows
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import GrepResult
+from sagent.lib.files.grep import (
+    GrepError,
+    OutputMode,
+    Query,
+    Row,
+    grep_rows,
+    in_path_order,
+    streamed_rows,
+)
 from sagent.tools.command_analyzer import (
     Invocation,
     bounding_sink,
@@ -31,11 +40,21 @@ from sagent.tools.command_analyzer import (
     resolve,
 )
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.types import (
+    Arg,
+    Stream,
+    ThreadWriter,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+    write_fitting,
+)
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
     from sagent.tools.types import ToolContext
 
@@ -58,8 +77,9 @@ class Grep:
             "The regular expression to search file contents for.",
         ]
         path: Annotated[
-            str,
-            "File or directory to search (rg PATH). Defaults to the cwd.",
+            tuple[str, ...] | str,
+            "File or directory to search, or several in order (rg PATH...)."
+            " Defaults to the cwd.",
         ] = "."
         glob: Annotated[
             str,
@@ -76,7 +96,8 @@ class Grep:
         ] = ""
         output_mode: Annotated[
             OutputMode,
-            'Defaults to "files_with_matches".',
+            'Defaults to "files_with_matches"; "files_without_match" is rg'
+            " --files-without-match.",
         ] = "files_with_matches"
         before: Annotated[
             int,
@@ -123,12 +144,55 @@ class Grep:
             bool,
             "Use PCRE2 (rg -P): lookaround, backrefs. Default Rust regex.",
         ] = False
+        invert: Annotated[
+            bool,
+            "Select lines that do not match (rg -v).",
+            Arg(key="-v"),
+        ] = False
+        word: Annotated[bool, "Match whole words only (rg -w).", Arg(key="-w")] = False
+        whole_line: Annotated[
+            bool,
+            "Match whole lines only (rg -x).",
+            Arg(key="-x"),
+        ] = False
+        fixed: Annotated[
+            bool,
+            "Read pattern as literal text, not a regex (rg -F).",
+            Arg(key="-F"),
+        ] = False
+        only_matching: Annotated[
+            bool,
+            'One entry per match, holding just the match (rg -o); "count" counts'
+            " matches.",
+            Arg(key="-o"),
+        ] = False
+        max_count: Annotated[
+            int,
+            "Stop each file after N selected lines (rg -m). Omit or 0 for no cap.",
+            Arg(minimum=0, key="-m"),
+        ] = 0
+        text: Annotated[
+            bool,
+            "Search binary files as text (rg -a).",
+            Arg(key="-a"),
+        ] = False
+        search_ignored: Annotated[
+            bool,
+            "Also search files .gitignore/.ignore name (rg --no-ignore).",
+            Arg(key="no_ignore"),
+        ] = False
+        follow: Annotated[bool, "Follow symlinks (rg -L)."] = False
+        max_depth: Annotated[
+            int,
+            "Descend at most N directory levels (rg --max-depth). Omit or 0: no cap.",
+            Arg(minimum=0),
+        ] = 0
 
     name = "Grep"
     description = (files(__package__) / "assets" / "grep.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
 
@@ -141,6 +205,8 @@ class Grep:
     def summary(self, arguments: Mapping[str, PlainTree]) -> str:
         """Return ``Grep '<pattern>'``, with ``in <path>`` when not the cwd."""
         path = arguments.get("path")
+        if isinstance(path, list):
+            path = ", ".join(map(str, path))
         where = f" in {path}" if path not in {None, "", "."} else ""
         return f"Grep {str(arguments.get('pattern', ''))!r}{where}"
 
@@ -185,10 +251,14 @@ class Grep:
             path = resolve(invocation.cwd, root)
             extra: dict[str, PlainTree] = {"glob": name} if name else {}
         else:
-            deny = frozenset({"-v", "--invert-match", "-q", "--quiet"})
-            common = frozenset({"-A", "-B", "-C", "-m", "-e", "-f", "--color"})
+            deny = frozenset({"-q", "--quiet"})
+            common = frozenset(
+                {"-A", "-B", "-C", "-m", "--max-count", "-e", "-f", "--color"},
+            )
             takes_value = common | (
-                {"-d", "-D", "--label"} if invocation.exe == "grep" else {"-g", "-t"}
+                {"-d", "-D", "--label"}
+                if invocation.exe == "grep"
+                else {"-g", "--glob", "-t", "-d", "--max-depth"}
             )
             if not replaceable(
                 invocation,
@@ -211,36 +281,44 @@ class Grep:
                 if source.exe != "cat" or source.args != files or len(files) != 1:
                     return refusal
                 path = resolve(invocation.cwd, files[0])
-        parsed = _grep_arguments(args)
+        parsed = _grep_arguments(args, exe=exe)
         if parsed is None or path is None:
             return refusal
-        arguments, patterns = parsed
-        named = arguments.pop("path", None)
+        arguments, patterns, named = parsed
         fed = source is not None
         # A file named beside the fed or listed ones is searched as well.
-        if fed and named is not None:
+        if fed and named:
             return refusal
         # Without a file or ``-r``, grep reads its input, as both do for ``-``.
-        if named == "-" or (
-            exe == "grep" and not fed and named is None and not _flagged(args, "rR")
+        if "-" in named or (
+            exe == "grep" and not fed and not named and not _flagged(args, "rR")
         ):
+            return None
+        if _differs(arguments, patterns=patterns):
             return None
         if (
             exe == "grep"
+            and "-F" not in arguments
             and not _flagged(args, "EP")
             and any(re.search(r"[+?|(){}]", p) for p in patterns)
         ):
             # A basic regular expression reads these as themselves, Grep as syntax.
             return None
-        target = path if fed else resolve(invocation.cwd, str(named or ""))
-        if target is None or any(c in target for c in "*?[$`"):
+        resolved = (
+            [path] if fed else [resolve(invocation.cwd, n) for n in named or [""]]
+        )
+        targets = [t for t in resolved if t is not None]
+        if len(targets) < len(resolved) or any(
+            c in t for t in targets for c in "*?[$`"
+        ):
             return refusal
-        if target:
-            arguments["path"] = target
+        if len(targets) > 1:
+            arguments["path"] = targets
+        elif targets[0]:
+            arguments["path"] = targets[0]
         arguments.update(extra)
-        for sink in invocation.downstream():
-            if sink.exe == "wc":
-                arguments["output_mode"] = "count"
+        # ``wc -l`` counts printed lines, which Grep's rows are; no count stands
+        # in for them, as a binary file's matches print as one note.
         sink = bounding_sink(invocation)
         if sink is not None:
             count = line_count(sink.args)
@@ -249,11 +327,11 @@ class Grep:
             arguments["keep_last" if sink.exe == "tail" else "keep_first"] = count
         return arguments
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[GrepResult, str, str]:
         """Search the files under ``path`` for ``pattern``.
 
         Args:
@@ -261,11 +339,22 @@ class Grep:
           arguments: What the model passed, as ``Grep.Arguments``.
 
         Returns:
-          result: One entry per line, with a note to resume when cut.
+          streaming_result: One entry per line, each written as it is found,
+            with a note to resume when cut.
 
         """
+        stdout = Stream[str]()
+        return whole_output(self._run(context, arguments, stdout), stdout=stdout)
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+        stdout: Stream[str],
+    ) -> ToolOutput[GrepResult, str, str]:
         a = parse(arguments, Grep.Arguments)
         around = max(a.around, a.context)
+        named = (a.path,) if isinstance(a.path, str) else a.path
         query = Query(
             pattern=a.pattern,
             glob=a.glob,
@@ -278,32 +367,88 @@ class Grep:
             line_numbers=a.line_numbers,
             multiline=a.multiline,
             pcre=a.pcre,
+            text=a.text,
+            invert=a.invert,
+            word=a.word,
+            whole_line=a.whole_line,
+            fixed=a.fixed,
+            only_matching=a.only_matching,
+            max_count=a.max_count,
+            search_ignored=a.search_ignored,
+            follow=a.follow,
+            max_depth=a.max_depth,
         )
+        paths = [context.path(p or ".") for p in named]
+        result = GrepResult(pattern=a.pattern)
         try:
-            rows = await asyncio.to_thread(
-                grep_rows,
-                context.path(a.path or "."),
-                query,
+            # ``keep_last`` starts the window at the tail, so it waits for every row.
+            if a.keep_last:
+                rows = await asyncio.to_thread(grep_rows, paths, query)
+                start = max(0, len(rows) - a.keep_last)
+                text = self._page(context, rows, start=start, end=None)
+                return ToolOutput(stdout=(text,), result=result)
+            rows, whole = await asyncio.to_thread(
+                self._stream,
+                context,
+                partial(streamed_rows, paths, query),
+                ThreadWriter(stdout, asyncio.get_running_loop()),
             )
         except GrepError as e:
-            return UncategorizedToolResult(call_id="", content=str(e), is_error=True)
-        # ``keep_last`` starts the window at the tail; the resume note names it.
-        start = max(0, len(rows) - a.keep_last) if a.keep_last else a.offset
-        end = start + a.keep_first if a.keep_first and not a.keep_last else None
+            return ToolOutput(stderr=(str(e),), result=replace(result, exit_code=1))
+        if not rows:
+            return ToolOutput(stdout=("(no matches)",), result=result)
+        # Every row written, as found, is the answer when nothing is left to page.
+        if whole and not a.offset and (not a.keep_first or len(rows) <= a.keep_first):
+            return ToolOutput(result=result)
+        # A page is of one order every search shares, so ``offset`` resumes it.
+        end = a.offset + a.keep_first if a.keep_first else None
+        ordered = in_path_order(rows, paths, query)
+        return ToolOutput(
+            result=result,
+            shown=self._page(context, ordered, start=a.offset, end=end),
+        )
+
+    def _stream(
+        self,
+        context: ToolContext,
+        search: Callable[[], Iterator[Row]],
+        writer: ThreadWriter[str],
+    ) -> tuple[list[Row], bool]:
+        """Write each row as found while it fits; return them all, and whether all fit."""
+        return write_fitting(
+            context,
+            # Started here, in the worker thread: it checks each path before a row.
+            search(),
+            self._clip,
+            writer,
+            cap=self.max_result_chars,
+        )
+
+    def _page(
+        self,
+        context: ToolContext,
+        rows: Sequence[Row],
+        *,
+        start: int,
+        end: int | None,
+    ) -> str:
+        """Return ``rows[start:end]`` as the model reads them, cut to fit, and where to resume."""
         window = [self._clip(row) + "\n" for row in rows[start:end]]
         if not window:
             # Past the last entry, saying none matched would be false.
-            content = "(no matches in this window)" if rows else "(no matches)"
-            return UncategorizedToolResult(call_id="", content=content)
-        note = f"\n... ({len(window):,} more entries; pass offset={start + len(window)} to continue)"
-        body, kept = context.fit(window, reserve=len(note), cap=self.max_result_chars)
-        body = body.rstrip("\n")
+            return "(no matches in this window)" if rows else "(no matches)"
+        # Room for the longest note, one naming every entry and the last offset,
+        # less the newline the body ends with, which the note stands in for.
+        note = _more(len(window), offset=start + len(window))
+        body, kept = context.fit(
+            window,
+            reserve=len(note) - 1,
+            cap=self.max_result_chars,
+        )
+        body = body.removesuffix("\n")
         if kept < len(window):
-            body += (
-                f"\n... ({len(window) - kept:,} more entries;"
-                f" pass offset={start + kept} to continue)"
-            )
-        return UncategorizedToolResult(call_id="", content=body)
+            body += _more(len(window) - kept, offset=start + kept)
+        return body
 
     # The ``path:line:`` prefix is kept whole: it is how the row is found.
     def _clip(self, row: Row) -> str:
@@ -323,56 +468,183 @@ class Grep:
         return f"{row.text[:cut]}{head}{text[start:end]}{tail}"
 
 
-# The pattern is the first operand unless ``-e`` names it; one more operand is the path,
-# returned under ``path`` relative to the shell.
+def _more(entries: int, *, offset: int) -> str:
+    """Return the note saying ``entries`` were cut, and where to resume."""
+    return f"\n... ({entries:,} more entries; pass offset={offset} to continue)"
+
+
+# Flag spellings and their Grep argument, per command; a ``None`` value drops the
+# argument, as ``rg -s`` undoes ``-i``. Each is a flag the command shares no other
+# meaning for: ``-L`` follows links in ``rg`` but lists files in ``grep``, and
+# ``rg -r``/``-E``/``-h`` replace, set an encoding, and print help.
+def _flags(exe: str) -> dict[str, tuple[str, PlainTree] | tuple[()]]:
+    """Return each value-less flag ``exe`` takes that Grep can say."""
+    shared: dict[str, tuple[str, PlainTree] | tuple[()]] = {
+        "-l": ("output_mode", "files_with_matches"),
+        "--files-with-matches": ("output_mode", "files_with_matches"),
+        "--files-without-match": ("output_mode", "files_without_match"),
+        "-c": ("output_mode", "count"),
+        "--count": ("output_mode", "count"),
+        "-i": ("-i", True),
+        "--ignore-case": ("-i", True),
+        "-P": ("pcre", True),
+        "-v": ("-v", True),
+        "--invert-match": ("-v", True),
+        "-w": ("-w", True),
+        "--word-regexp": ("-w", True),
+        "-x": ("-x", True),
+        "--line-regexp": ("-x", True),
+        "-F": ("-F", True),
+        "--fixed-strings": ("-F", True),
+        "-o": ("-o", True),
+        "--only-matching": ("-o", True),
+        "-a": ("-a", True),
+        "--text": ("-a", True),
+        "-n": (),
+        "-H": (),
+    }
+    if exe == "grep":
+        return {
+            **shared,
+            "-r": (),
+            "-R": ("follow", True),
+            "--dereference-recursive": ("follow", True),
+            "-L": ("output_mode", "files_without_match"),
+            "-E": (),
+            "-h": (),
+            "-s": (),
+        }
+    return {
+        **shared,
+        "-L": ("follow", True),
+        "--follow": ("follow", True),
+        "-u": ("no_ignore", True),
+        "--no-ignore": ("no_ignore", True),
+        "-N": ("-n", False),
+        "-s": ("-i", None),
+        "-.": (),
+    }
+
+
+# The pattern is the first operand unless ``-e`` names it; the other operands are
+# the paths, relative to the shell.
 # Returns ``None`` when an argument has no Grep counterpart.
 def _grep_arguments(
     args: tuple[str, ...],
-) -> tuple[dict[str, PlainTree], list[str]] | None:
-    """Return ``grep`` or ``rg`` arguments as Grep's, and the patterns they join."""
+    *,
+    exe: str,
+) -> tuple[dict[str, PlainTree], list[str], list[str]] | None:
+    """Return ``grep`` or ``rg`` arguments as Grep's, the patterns, and the paths."""
+    flags = _flags(exe)
     arguments: dict[str, PlainTree] = {"output_mode": "content"}
     operand: list[str] = []
     patterns: list[str] = []
+    globs: list[str] = []
     i = 0
     while i < len(args):
         arg = args[i]
-        value = args[i + 1] if i + 1 < len(args) else None
+        name, eq, given = arg.partition("=")
+        valued = _valued(name, exe=exe)
         if arg == "-" or not arg.startswith("-"):
             operand.append(arg)
-        elif arg in {"-e", "--regexp"} and value is not None:
-            patterns.append(value)
-            i += 1
-        elif arg.partition("=")[0] in {"--include", "--exclude"}:
-            name, eq, given = arg.partition("=")
+        elif valued:
             if not eq:
-                if value is None:
+                if i + 1 == len(args):
                     return None
-                given, i = value, i + 1
-            arguments["glob" if name == "--include" else "exclude"] = given
-        elif arg in {"-A", "-B", "-C"} and value is not None and value.isdigit():
-            arguments[arg] = int(value)
-            i += 1
-        elif arg.startswith("--") or set(arg[1:]) - set("rRlcniEPhHs"):
-            return None
+                given, i = args[i + 1], i + 1
+            if valued == "pattern":
+                patterns.append(given)
+            elif valued == "glob":
+                globs.append(given)
+            elif valued == "--include":
+                arguments["glob"] = given
+            elif valued == "--exclude":
+                arguments["exclude"] = given
+            elif given.isdigit():
+                arguments[valued] = int(given)
+            else:
+                return None
+        elif arg.startswith("--"):
+            if arg not in flags:
+                return None
+            _apply(arguments, flags[arg])
         else:
+            # ``rg -uuu`` also searches binary files, which ``-a`` does otherwise.
+            if exe == "rg" and arg.count("u") > 2:
+                return None
             for letter in arg[1:]:
-                if letter == "l":
-                    arguments["output_mode"] = "files_with_matches"
-                elif letter == "c":
-                    arguments["output_mode"] = "count"
-                elif letter == "i":
-                    arguments["-i"] = True
-                elif letter == "P":
-                    arguments["pcre"] = True
+                if f"-{letter}" not in flags:
+                    return None
+                _apply(arguments, flags[f"-{letter}"])
         i += 1
+    if not _place_globs(arguments, globs):
+        return None
     if not patterns:
         patterns, operand = operand[:1], operand[1:]
-    if not patterns or len(operand) > 1:
+    if not patterns:
         return None
     arguments["pattern"] = "|".join(patterns)
-    if operand:
-        arguments["path"] = operand[0]
-    return arguments, patterns
+    return arguments, patterns, operand
+
+
+def _valued(name: str, *, exe: str) -> str:
+    """Return the Grep argument flag ``name`` sets from its value; ``""`` if none."""
+    if name in {"-e", "--regexp"}:
+        return "pattern"
+    if name in {"-A", "-B", "-C"}:
+        return name
+    if name in {"-m", "--max-count"}:
+        return "-m"
+    if exe == "grep" and name in {"--include", "--exclude"}:
+        return name
+    if exe == "rg" and name in {"-g", "--glob"}:
+        return "glob"
+    if exe == "rg" and name in {"-d", "--max-depth"}:
+        return "max_depth"
+    return ""
+
+
+def _apply(
+    arguments: dict[str, PlainTree],
+    flag: tuple[str, PlainTree] | tuple[()],
+) -> None:
+    """Set the Grep argument ``flag`` names; a ``None`` value removes it."""
+    if not flag:
+        return
+    key, value = flag
+    if value is None:
+        arguments.pop(key, None)
+    else:
+        arguments[key] = value
+
+
+def _place_globs(arguments: dict[str, PlainTree], globs: list[str]) -> bool:
+    """Set ``rg -g`` globs as Grep's; ``False`` if more than one per side."""
+    keep = [g for g in globs if not g.startswith("!")]
+    skip = [g.removeprefix("!") for g in globs if g.startswith("!")]
+    if len(keep) > 1 or len(skip) > 1:
+        return False
+    if keep:
+        arguments["glob"] = keep[0]
+    if skip:
+        arguments["exclude"] = skip[0]
+    return True
+
+
+# Grep answers as ripgrep does, so a ``grep`` whose output differs only in
+# GNU detail -- ``-c`` zero rows, ``-o`` context, ``-m`` context markers -- is
+# still Grep's; these differ in what is searched for.
+def _differs(arguments: Mapping[str, PlainTree], *, patterns: list[str]) -> bool:
+    """Return whether Grep cannot say what ``arguments`` search for."""
+    return (
+        # ``0`` is no cap to Grep and no output to ``-m``/``--max-depth``.
+        arguments.get("-m") == 0
+        or arguments.get("max_depth") == 0
+        # Text joined by ``|`` would be read as one literal.
+        or (arguments.get("-F") is True and len(patterns) > 1)
+        # Grep refuses ``-o`` with ``-v``, which ripgrep answers inconsistently.
+        or (arguments.get("-o") is True and arguments.get("-v") is True)
+    )
 
 
 def _flagged(args: tuple[str, ...], letters: str) -> bool:

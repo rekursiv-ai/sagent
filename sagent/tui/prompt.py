@@ -13,7 +13,8 @@ Up and Down walk one cursor over the stops ``[input, queued?, deferred?,
 sent[-1], sent[-2], ...]``. The buffer holds the stop the cursor is on; each
 stop keeps its own edits, so Down replays them. Leaving a pane's stop upward
 unchanged puts its message back; leaving it edited or cleared empties the
-pane for good, the edit riding the cursor.
+pane for good, the edit riding the cursor. Down at the input abandons the
+line to history, where Up finds it.
 
 Keys: Enter sends or queues (``foo\`` Enter is a newline), Tab defers,
 Alt+Enter is a newline, as is Shift+Enter where the terminal tells it from Enter,
@@ -35,26 +36,45 @@ from typing import TYPE_CHECKING, Final, Literal
 import asyncio
 import functools
 
-from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.filters import is_done
-from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.keys import Keys
-
+from sagent.journal.types import (
+    AgentIdle,
+    Attachment,
+    UserMessage,
+)
 from sagent.runtime import types
-from sagent.session.types import Attachment, UserMessage
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from prompt_toolkit import PromptSession
-    from prompt_toolkit.key_binding import KeyPressEvent
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.enums import DEFAULT_BUFFER
+    from prompt_toolkit.filters import has_focus, is_done
+    from prompt_toolkit.formatted_text import FormattedText
+    from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
+    from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
+    from prompt_toolkit.keys import Keys
 
     from sagent.model.types import Response
     from sagent.runtime.runtime import Runtime
     from sagent.tui.types import DeferredPane, Fragments, InputPane
+else:
+    from wrapt import lazy_import
+
+    # ``Panes`` is a headless agent's too (``Commands`` holds one), which never draws
+    # a prompt: ``prompt_toolkit`` is ~36 ms it would load for nothing.
+    Buffer = lazy_import("prompt_toolkit.buffer", "Buffer")
+    DEFAULT_BUFFER = lazy_import("prompt_toolkit.enums", "DEFAULT_BUFFER")
+    has_focus = lazy_import("prompt_toolkit.filters", "has_focus")
+    is_done = lazy_import("prompt_toolkit.filters", "is_done")
+    FormattedText = lazy_import("prompt_toolkit.formatted_text", "FormattedText")
+    ANSI_SEQUENCES = lazy_import(
+        "prompt_toolkit.input.ansi_escape_sequences",
+        "ANSI_SEQUENCES",
+    )
+    KeyBindings = lazy_import("prompt_toolkit.key_binding", "KeyBindings")
+    Keys = lazy_import("prompt_toolkit.keys", "Keys")
 
 
 __all__ = [
@@ -192,9 +212,10 @@ class Panes:
         if self.deferred is None:
             return False
         runtime.push(
-            types.UserDeferredMessage(
-                text=self.deferred.text,
+            UserMessage(
+                content=self.deferred.text,
                 attachments=self.deferred.attachments,
+                due_after=AgentIdle,
             ),
         )
         self.deferred = None
@@ -261,7 +282,7 @@ def commit_panes(runtime: Runtime, panes: Panes) -> Callable[[], None]:
         return event if event is not None else panes.pop_queue()
 
     def observe(event: types.RuntimeEvent) -> None:
-        if isinstance(event, (types.AgentIdle, types.ClearComplete)) and not (
+        if isinstance(event, (AgentIdle, types.SessionClearCompleted)) and not (
             panes.send_queue(runtime)
         ):
             panes.send_deferred(runtime)
@@ -343,7 +364,7 @@ async def repaint_on_change(
     """
     last = frame()
     while True:
-        await asyncio.sleep(interval_sec)
+        await asyncio.sleep(interval_sec)  # house-ignore[sleep] -- A redraw tick.
         if (now := frame()) != last:
             last = now
             invalidate()
@@ -382,6 +403,7 @@ class PromptSource:
 
         """
         while True:
+            self.session.app.layout.focus(DEFAULT_BUFFER)
             try:
                 # Not ``handle_sigint``: on exit it removes the loop's SIGINT handler,
                 # so a Ctrl+C while a command ran reached nothing. Our ``c-c``
@@ -426,22 +448,28 @@ def key_bindings(runtime: Runtime, panes: Panes, nav: Navigation) -> KeyBindings
     # plain Enter. A terminal sending plain CR for it is left as it is.
     for shift_enter in ("\x1b[13;2u", "\x1b[27;2;13~"):
         ANSI_SEQUENCES[shift_enter] = (Keys.Escape, Keys.ControlM)
+    focused = has_focus(DEFAULT_BUFFER)
     # Not once the prompt is accepted: the buffer is no longer the user's.
-    keys.add("enter", filter=~is_done)(functools.partial(_enter, runtime, panes, nav))
-    keys.add("tab", filter=~is_done)(functools.partial(_tab, runtime, panes, nav))
-    keys.add("up", filter=~is_done)(functools.partial(_up, runtime, panes, nav))
-    keys.add("down", filter=~is_done)(functools.partial(_down, runtime, panes, nav))
-    keys.add("left", filter=~is_done)(_left)
-    keys.add("escape", "enter")(_newline)
-    keys.add("s-up")(functools.partial(_search, step=Buffer.history_backward))
-    keys.add("s-down")(functools.partial(_search, step=Buffer.history_forward))
-    keys.add("c-x", "c-e")(_editor)
+    editing = focused & ~is_done
+    keys.add("enter", filter=editing)(functools.partial(_enter, runtime, panes, nav))
+    keys.add("tab", filter=editing)(functools.partial(_tab, runtime, panes, nav))
+    keys.add("up", filter=editing)(functools.partial(_up, runtime, panes, nav))
+    keys.add("down", filter=editing)(functools.partial(_down, runtime, panes, nav))
+    keys.add("left", filter=editing)(_left)
+    keys.add("escape", "enter", filter=focused)(_newline)
+    keys.add("s-up", filter=focused)(
+        functools.partial(_search, step=Buffer.history_backward),
+    )
+    keys.add("s-down", filter=focused)(
+        functools.partial(_search, step=Buffer.history_forward),
+    )
+    keys.add("c-x", "c-e", filter=focused)(_editor)
     # Not eager: the session merges these after its own bindings, so this one is
     # matched last and wins over the Ctrl+C that raises KeyboardInterrupt.
-    keys.add("c-c")(functools.partial(_interrupt, runtime))
+    keys.add("c-c", filter=focused)(functools.partial(_interrupt, runtime))
     keys.add("c-z")(_suspend)
-    keys.add("c-_")(_undo)
-    keys.add("escape", "z")(_undo)
+    keys.add("c-_", filter=focused)(_undo)
+    keys.add("escape", "z", filter=focused)(_undo)
     return keys
 
 
@@ -456,12 +484,26 @@ def _send_or_stage(
     attachments: tuple[Attachment, ...] = (),
 ) -> None:
     """Send ``text`` when the runtime takes it now, else stage it in its pane."""
-    if deferred and runtime.accepts_deferred_dispatch:
-        runtime.push(types.UserDeferredMessage(text=text, attachments=attachments))
-    elif not deferred and runtime.accepts_user_dispatch:
+    if deferred and _takes_now(runtime) and not runtime.running_tools:
+        runtime.push(
+            UserMessage(content=text, attachments=attachments, due_after=AgentIdle),
+        )
+    elif not deferred and _takes_now(runtime):
         runtime.push(UserMessage(content=text, attachments=attachments))
     else:
         panes.stage(text, attachments, deferred=deferred)
+
+
+# Staged, a message sent as a reply streams or a compaction runs stays editable.
+# While the runtime waits for the user it is what the runtime waits for; while a
+# halt is queued but not yet taken, the stream about to stop must not strand it.
+def _takes_now(runtime: Runtime) -> bool:
+    """Return whether a message sent now makes progress, rather than waiting staged."""
+    if runtime.inbox.gate_armed:
+        return True
+    if runtime.model_call is None:
+        return runtime.compact_task is None
+    return runtime.halt_queued
 
 
 # A pane's own stop emptied that pane when the cursor came, so staging the line back
@@ -567,11 +609,11 @@ def _down(
     nav: Navigation,
     event: KeyPressEvent,
 ) -> None:
-    """Move the cursor back toward the input, each stop's edits intact."""
+    """Move the cursor back toward the input; at it, abandon the line to history."""
     buf = event.current_buffer
     if not nav.cursor:
         if buf.text:
-            buf.reset()
+            buf.reset(append_to_history=True)
         return
     stop = nav.stops[nav.cursor]
     stop.current = buf.text
@@ -657,11 +699,7 @@ def _editor(event: KeyPressEvent) -> None:
 
 def _interrupt(runtime: Runtime, event: KeyPressEvent) -> None:
     """Halt a busy agent, and abandon the line to history; never exit."""
-    if (
-        runtime.model_call is not None
-        or runtime.compact_task is not None
-        or runtime.cohort
-    ):
+    if runtime.at_work:
         runtime.halt()
     event.current_buffer.reset(append_to_history=True)
 

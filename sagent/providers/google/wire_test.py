@@ -4,19 +4,32 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, tzinfo
+from pathlib import Path
 from typing import TYPE_CHECKING, Self, override
+from unittest.mock import Mock, call
 
 import base64
-import hashlib
-import io
 import logging
 
-from PIL import Image
 from treekle import from_plain, json_dumps
 
-import pypdfium2 as pdfium
 import pytest
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    Attachment,
+    ContextClear,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    TokenUsage,
+    ToolCall,
+    ToolMessage,
+    UncategorizedToolResult,
+    UserMessage,
+)
+from sagent.model import image
 from sagent.model.capability import ModelLimits, ModelSettings
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
@@ -31,36 +44,51 @@ from sagent.model.exceptions import (
 from sagent.model.types import Request, TextChunk
 from sagent.providers.google import wire
 from sagent.providers.google.api import Google
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AssistantMessage,
-    Attachment,
-    ContextClear,
-    ShellCommandResult,
-    SystemMessage,
-    Thinking,
-    TokenUsage,
-    ToolCall,
-    TurnContext,
-    UncategorizedToolResult,
-    UserMessage,
-)
 from sagent.tools.display import ToolDisplay
+from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Mapping, Sequence
+    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
     from treekle import PlainTree
 
+    from sagent.journal.types import SessionRecord
     from sagent.model.capability import (
         ModelCapability,
         ThinkingBudget,
         ThinkingEffort,
         ThinkingOutput,
     )
-    from sagent.session.types import AnyToolResult, SessionRecord
     from sagent.tools.types import ToolContext
+
+
+@pytest.fixture(autouse=True)
+def isolated_uploads(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    def shrink(data: bytes, *, max_edge_px: int, max_bytes: int) -> tuple[bytes, str]:
+        del max_edge_px, max_bytes
+        return data, "image/png"
+
+    wire._upload.cache_clear()
+    monkeypatch.setattr(image, "shrink", shrink)
+    try:
+        yield
+    finally:
+        wire._upload.cache_clear()
+
+
+def test_a_turn_s_function_responses_come_before_anything_else_said_by_the_user() -> (
+    None
+):
+    """A model's calls are answered first; a note taped among them is read after."""
+    contents = _contents(
+        UserMessage(content="go"),
+        ToolCall(call_id="a", name="Echo"),
+        SystemMessage(content="later", subtype="nudge"),
+        ToolMessage(call_id="a", state="done", stdout=("ok",)),
+    )
+    parts = from_plain(contents[2]["parts"], list[dict[str, object]])
+    assert [next(iter(part)) for part in parts] == ["functionResponse", "text"]
 
 
 def test_a_user_message_is_one_user_content_and_nothing_else() -> None:
@@ -99,7 +127,7 @@ def test_an_empty_user_message_sends_one_empty_part(content: str | None) -> None
 def test_images_and_pdfs_ride_inline_and_other_attachments_are_left_out(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    png, pdf = _png(4, 4), b"%PDF-1.4 tiny"
+    png, pdf = b"image", b"pdf"
     message = UserMessage(
         content="look",
         attachments=(
@@ -118,29 +146,28 @@ def test_images_and_pdfs_ride_inline_and_other_attachments_are_left_out(
     assert caplog.messages == ["Gemini reads no text/plain attachment; leaving it out."]
 
 
-def test_an_image_is_shrunk_to_the_model_limits() -> None:
-    capability = _capability(limits=ModelLimits(max_image_edge_px=2))
-    message = UserMessage(
-        attachments=(Attachment(mime_descriptor="image/png", data=_png(4, 4)),),
+@pytest.mark.parametrize(("edge", "bytes_limit"), [(2, 0), (0, 3), (2, 3)])
+def test_an_image_upload_forwards_both_limits_and_uses_the_returned_encoding(
+    monkeypatch: pytest.MonkeyPatch,
+    edge: int,
+    bytes_limit: int,
+) -> None:
+    shrunk = Mock(return_value=(b"new", "image/webp"))
+    monkeypatch.setattr(image, "shrink", shrunk)
+    capability = _capability(
+        limits=ModelLimits(max_image_edge_px=edge, max_image_bytes=bytes_limit),
     )
-    inline = _first_part(_contents(message, capability=capability))["inlineData"]
-    assert inline["mimeType"] == "image/webp"
-    data = base64.b64decode(from_plain(inline["data"], str))
-    assert Image.open(io.BytesIO(data)).size == (2, 2)
-
-
-def test_a_byte_limit_alone_also_shrinks() -> None:
-    data = _png(64, 64, noisy=True)
-    capability = _capability(limits=ModelLimits(max_image_bytes=len(data) // 2))
     message = UserMessage(
-        attachments=(Attachment(mime_descriptor="image/png", data=data),),
+        attachments=(Attachment(mime_descriptor="image/png", data=b"image"),),
     )
-    part = _first_part(_contents(message, capability=capability))
-    assert part["inlineData"]["mimeType"] == "image/webp"
+    assert _first_part(_contents(message, capability=capability)) == {
+        "inlineData": {"mimeType": "image/webp", "data": "bmV3"},
+    }
+    shrunk.assert_called_once_with(b"image", max_edge_px=edge, max_bytes=bytes_limit)
 
 
 def test_a_conversation_with_calls_results_and_signatures() -> None:
-    png = _png(4, 4)
+    png = b"image"
     contents = _contents(
         UserMessage(content="run ls"),
         Thinking(content="hmm"),
@@ -152,12 +179,21 @@ def test_a_conversation_with_calls_results_and_signatures() -> None:
             extra={"thoughtSignature": "sig-a"},
         ),
         ToolCall(call_id="c2", name="Bash", arguments={"cmd": "pwd"}),
-        UncategorizedToolResult(
+        ToolMessage(
             call_id="c1",
-            content="a.py",
-            attachments=(Attachment(mime_descriptor="image/png", data=png),),
+            state="done",
+            stdout=(
+                "a.py",
+                Attachment(mime_descriptor="image/png", data=png),
+            ),
+            result=UncategorizedToolResult(),
         ),
-        ShellCommandResult(call_id="c2", stdout="denied", is_error=True),
+        ToolMessage(
+            call_id="c2",
+            state="done",
+            stdout=("denied",),
+            result=UncategorizedToolResult(exit_code=1),
+        ),
         TokenUsage(),
         UserMessage(content="and?"),
     )
@@ -193,13 +229,80 @@ def test_a_conversation_with_calls_results_and_signatures() -> None:
     ]
 
 
+def test_an_unsigned_call_turn_carries_the_skip_signature_on_its_first_call() -> None:
+    """History from another provider has no Gemini signature; Gemini 3+ rejects it."""
+    contents = _contents(
+        UserMessage(content="check"),
+        AssistantMessage(content="checking"),
+        ToolCall(call_id="c1", name="Read", arguments={"path": "a.py"}),
+        ToolCall(call_id="c2", name="Read", arguments={"path": "b.py"}),
+        ToolMessage(
+            call_id="c1",
+            state="done",
+            stdout=("a",),
+            result=UncategorizedToolResult(),
+        ),
+        ToolMessage(
+            call_id="c2",
+            state="done",
+            stdout=("b",),
+            result=UncategorizedToolResult(),
+        ),
+        ToolCall(
+            call_id="c3",
+            name="Bash",
+            arguments={"cmd": "ls"},
+            extra={"thoughtSignature": ""},
+        ),
+        ToolMessage(
+            call_id="c3",
+            state="done",
+            stdout=("ok",),
+            result=UncategorizedToolResult(),
+        ),
+    )
+    assert contents[1] == {
+        "role": "model",
+        "parts": [
+            {"text": "checking"},
+            {
+                "functionCall": {"name": "Read", "args": {"path": "a.py"}},
+                "thoughtSignature": "skip_thought_signature_validator",
+            },
+            {"functionCall": {"name": "Read", "args": {"path": "b.py"}}},
+        ],
+    }
+    assert contents[3] == {
+        "role": "model",
+        "parts": [
+            {
+                "functionCall": {"name": "Bash", "args": {"cmd": "ls"}},
+                "thoughtSignature": "skip_thought_signature_validator",
+            },
+        ],
+    }
+
+
 def test_a_result_whose_call_is_gone_is_named_by_its_id() -> None:
-    contents = _contents(UncategorizedToolResult(call_id="lost", content="x"))
+    contents = _contents(
+        ToolMessage(
+            call_id="lost",
+            state="done",
+            stdout=("x",),
+            result=UncategorizedToolResult(),
+        ),
+    )
     assert _first_part(contents)["functionResponse"]["name"] == "lost"
 
 
 def test_an_empty_error_result_gets_no_error_mark() -> None:
-    contents = _contents(UncategorizedToolResult(call_id="c", is_error=True))
+    contents = _contents(
+        ToolMessage(
+            call_id="c",
+            state="done",
+            result=UncategorizedToolResult(exit_code=1),
+        ),
+    )
     assert _first_part(contents)["functionResponse"]["response"] == {"content": ""}
 
 
@@ -207,8 +310,8 @@ def test_harness_notes_ride_the_user_side_as_reminders() -> None:
     contents = _contents(
         SystemMessage(content="mind the tests"),
         SystemMessage(content=""),
-        TurnContext(cwd="/w", model="gemini"),
-        TurnContext(),
+        SessionContext(cwd=Path("/w"), model="gemini"),
+        SessionContext(),
         UserMessage(content="go"),
     )
     assert contents == [
@@ -228,9 +331,9 @@ def test_harness_notes_ride_the_user_side_as_reminders() -> None:
 
 def test_another_agents_words_are_attributed() -> None:
     contents = _contents(
-        AgentToAgentMessage(sender="lead", content="status?"),
-        AgentToAgentMessage(sender="lead"),
-        AgentToAgentMessage(content=None),
+        AgentMessage(sender="lead", content="status?"),
+        AgentMessage(sender="lead"),
+        AgentMessage(content=None),
     )
     assert contents == [
         {
@@ -244,20 +347,39 @@ def test_another_agents_words_are_attributed() -> None:
     ]
 
 
-def test_another_agents_and_a_cleared_historys_images_are_shrunk_too() -> None:
-    capability = _capability(limits=ModelLimits(max_image_edge_px=2))
-    image = (Attachment(mime_descriptor="image/png", data=_png(4, 4)),)
+def test_another_persons_words_are_attributed_as_an_agents_are() -> None:
     contents = _contents(
-        AgentToAgentMessage(sender="lead", attachments=image),
-        ContextClear(history=(UserMessage(attachments=image),)),
+        UserMessage(sender="bob", content="hi"),
+        UserMessage(content="mine"),
+    )
+    assert contents == [
+        {"role": "user", "parts": [{"text": "[from user bob]: hi"}, {"text": "mine"}]},
+    ]
+
+
+def test_another_agents_and_a_cleared_historys_images_are_shrunk_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shrunk = Mock(return_value=(b"new", "image/webp"))
+    monkeypatch.setattr(image, "shrink", shrunk)
+    capability = _capability(limits=ModelLimits(max_image_edge_px=2))
+    attachments = (Attachment(mime_descriptor="image/png", data=b"image"),)
+    contents = _contents(
+        AgentMessage(sender="lead", attachments=attachments),
+        ContextClear(history=(UserMessage(attachments=attachments),)),
         capability=capability,
     )
-    parts = from_plain(contents[0]["parts"], list[object])[1:]
-    images = [from_plain(part, dict[str, dict[str, str]]) for part in parts]
-    assert [image["inlineData"]["mimeType"] for image in images] == [
-        "image/webp",
-        "image/webp",
+    assert contents == [
+        {
+            "role": "user",
+            "parts": [
+                {"text": "[from lead]: "},
+                {"inlineData": {"mimeType": "image/webp", "data": "bmV3"}},
+                {"inlineData": {"mimeType": "image/webp", "data": "bmV3"}},
+            ],
+        },
     ]
+    shrunk.assert_called_once_with(b"image", max_edge_px=2, max_bytes=0)
 
 
 def test_a_context_clear_sends_its_summary_then_its_history() -> None:
@@ -266,14 +388,27 @@ def test_a_context_clear_sends_its_summary_then_its_history() -> None:
             summary="We fixed it.",
             history=(
                 ToolCall(call_id="c", name="Read", arguments={}),
-                UncategorizedToolResult(call_id="c", content="text"),
+                ToolMessage(
+                    call_id="c",
+                    state="done",
+                    stdout=("text",),
+                    result=UncategorizedToolResult(),
+                ),
             ),
         ),
         ContextClear(history=(UserMessage(content="next"),)),
     )
     assert contents == [
         {"role": "user", "parts": [{"text": "We fixed it."}]},
-        {"role": "model", "parts": [{"functionCall": {"name": "Read", "args": {}}}]},
+        {
+            "role": "model",
+            "parts": [
+                {
+                    "functionCall": {"name": "Read", "args": {}},
+                    "thoughtSignature": "skip_thought_signature_validator",
+                },
+            ],
+        },
         {
             "role": "user",
             "parts": [
@@ -286,6 +421,25 @@ def test_a_context_clear_sends_its_summary_then_its_history() -> None:
 
 def test_empty_words_from_the_model_are_left_out() -> None:
     assert _contents(AssistantMessage(content=""), AssistantMessage()) == []
+
+
+@pytest.mark.parametrize("compacted", [False, True])
+def test_a_saved_looping_tail_is_not_sent_with_the_follow_up(
+    *,
+    compacted: bool,
+) -> None:
+    old = AssistantMessage(
+        content="Valid prefix.\n" + "\r" * 65_090,
+        extra={"thoughtSignature": "legacy-text-signature"},
+    )
+    empty = AssistantMessage(content="\r" * 128)
+    history = (UserMessage(content="First"), old, empty)
+    prior = (ContextClear(history=history),) if compacted else history
+    assert _contents(*prior, UserMessage(content="Next")) == [
+        {"role": "user", "parts": [{"text": "First"}]},
+        {"role": "model", "parts": [{"text": "Valid prefix.\n"}]},
+        {"role": "user", "parts": [{"text": "Next"}]},
+    ]
 
 
 @pytest.mark.parametrize("signature", ["", 7])
@@ -350,6 +504,11 @@ def test_gemini_3_sends_a_thinking_level(effort: ThinkingEffort, level: str) -> 
     assert config == {"includeThoughts": True, "thinkingLevel": level}
 
 
+def test_gemini_4_neon_s_most_effort_is_xhigh() -> None:
+    config = _thinking("gemini-neon-4.0", budget="auto", effort="xhigh")
+    assert config == {"includeThoughts": False, "thinkingLevel": "xhigh"}
+
+
 def test_gemini_3s_least_effort_is_minimal() -> None:
     config = _thinking("gemini-flash-lite-3.5", budget="auto", effort="min")
     assert config == {"includeThoughts": False, "thinkingLevel": "minimal"}
@@ -388,7 +547,15 @@ def test_a_row_offering_no_effort_says_nothing_of_one(budget: ThinkingBudget) ->
         thinking_budget=budget,
         thinking_output="text",
     )
-    assert _thinking_of(capability, settings) == {"includeThoughts": True}
+    assert _encoded_thinking(capability, settings) == {"includeThoughts": True}
+
+
+def test_a_leveled_row_offering_no_level_is_sent_nothing_without_a_budget() -> None:
+    """Only a level could stop Gemini 3's thinking; a row with none has no say."""
+    capability, settings = Google.models().resolve("gemini-pro-3.1")
+    capability = replace(capability, thinking_effort=frozenset({"none"}))
+    settings = replace(settings, thinking_effort="none", thinking_budget="none")
+    assert _encoded_thinking(capability, settings) is None
 
 
 @pytest.mark.parametrize("budget", ["auto", "fixed"])
@@ -403,7 +570,7 @@ def test_gemini_2_5_with_no_effort_is_sent_a_zero_budget(
 
 @pytest.mark.parametrize(
     ("as_level", "effort"),
-    [(True, "max"), (True, "xhigh"), (True, "none")],
+    [(True, "max"), (True, "none")],
 )
 def test_an_effort_the_wire_cannot_say_is_refused(
     as_level: bool,
@@ -425,64 +592,96 @@ def test_an_effort_the_wire_cannot_say_is_refused(
         thinking_output="none",
     )
     with pytest.raises(ValueError, match=effort):
-        _thinking_of(capability, settings)
+        _encoded_thinking(capability, settings)
 
 
-def test_the_estimate_is_text_over_characters_per_token_plus_image_tiles() -> None:
+def test_the_estimate_is_text_over_characters_per_token_plus_image_tiles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sized = Mock(return_value=(769, 2))
+    paged = Mock(return_value=((2.0, 3.0),) * 3)
+    monkeypatch.setattr(image, "size", sized)
+    monkeypatch.setattr(image, "pages", paged)
     capability = _capability()
-    text = {"parts": [{"text": "x" * 400}]}
+    text = {"parts": [{"text": "text"}]}
     assert wire.estimate(text, capability=capability) == int(
         len(json_dumps(text)) / 4.0,
     )
-    wide = _inline("image/png", _png(800, 10))
-    pdf = _inline("application/pdf", b"%PDF-1.4")
-    body = {"parts": [{"text": "x" * 400}, {"nested": [wide, "s"]}, pdf]}
+    wide = _inline("image/png", b"image")
+    pdf = _inline("application/pdf", b"pdf")
+    body = {"parts": [{"text": "text"}, {"nested": [wide, "s"]}, pdf]}
     # The inline bytes are no text; the image is two 768-pixel tiles wide.
     dropped = {
         "parts": [
-            {"text": "x" * 400},
+            {"text": "text"},
             {"nested": [dict[str, object](), "s"]},
             dict[str, object](),
         ],
     }
     assert wire.estimate(body, capability=capability) == (
-        int(len(json_dumps(dropped)) / 4.0) + 2 * 258
+        int(len(json_dumps(dropped)) / 4.0) + (2 + 3) * 258
     )
+    sized.assert_called_once_with(b"image", max_edge_px=0)
+    paged.assert_called_once_with(b"pdf")
 
 
 @pytest.mark.parametrize(("width", "tiles"), [(768, 1), (769, 2), (1537, 3)])
-def test_tiles_are_768_pixels_wide(width: int, tiles: int) -> None:
+def test_tiles_are_768_pixels_wide(
+    monkeypatch: pytest.MonkeyPatch,
+    width: int,
+    tiles: int,
+) -> None:
+    sized = Mock(return_value=(width, 2))
+    monkeypatch.setattr(image, "size", sized)
     capability = _capability()
-    wide = {"parts": [_inline("image/png", _png(width, 1))]}
+    wide = {"parts": [_inline("image/png", b"wide")]}
     base = wire.estimate({"parts": [dict[str, object]()]}, capability=capability)
     assert wire.estimate(wide, capability=capability) == base + tiles * 258
+    sized.assert_called_once_with(b"wide", max_edge_px=0)
 
 
-def test_a_small_image_is_one_tile_and_a_tall_one_two() -> None:
+def test_a_small_image_is_one_tile_and_a_tall_one_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sized = Mock(side_effect=[(2, 3), (2, 769)])
+    monkeypatch.setattr(image, "size", sized)
     capability = _capability()
-    small = {"parts": [_inline("image/png", _png(768, 4))]}
-    tall = {"parts": [_inline("image/png", _png(10, 769))]}
+    small = {"parts": [_inline("image/png", b"small")]}
+    tall = {"parts": [_inline("image/png", b"tall")]}
     base = wire.estimate({"parts": [dict[str, object]()]}, capability=capability)
     assert wire.estimate(small, capability=capability) == base + 258
     assert wire.estimate(tall, capability=capability) == base + 2 * 258
+    assert sized.call_args_list == [
+        call(b"small", max_edge_px=0),
+        call(b"tall", max_edge_px=0),
+    ]
 
 
-def test_each_images_tiles_add_up() -> None:
+def test_each_images_tiles_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    sized = Mock(side_effect=[(2, 3), (769, 2)])
+    monkeypatch.setattr(image, "size", sized)
     capability = _capability()
     two = {
-        "parts": [_inline("image/png", _png(4, 4)), _inline("image/png", _png(4, 4))],
+        "parts": [_inline("image/png", b"small"), _inline("image/png", b"wide")],
     }
     empty = {"parts": [dict[str, object](), dict[str, object]()]}
     assert wire.estimate(two, capability=capability) == (
-        wire.estimate(empty, capability=capability) + 2 * 258
+        wire.estimate(empty, capability=capability) + (1 + 2) * 258
     )
+    assert sized.call_args_list == [
+        call(b"small", max_edge_px=0),
+        call(b"wide", max_edge_px=0),
+    ]
 
 
-def test_an_inline_pdf_is_258_tokens_a_page() -> None:
+def test_an_inline_pdf_is_258_tokens_a_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    paged = Mock(return_value=((2.0, 3.0),) * 3)
+    monkeypatch.setattr(image, "pages", paged)
     capability = _capability()
-    pdf = {"parts": [_inline("application/pdf", _pdf(3))]}
+    pdf = {"parts": [_inline("application/pdf", b"pdf")]}
     base = wire.estimate({"parts": [dict[str, object]()]}, capability=capability)
     assert wire.estimate(pdf, capability=capability) == base + 3 * 258
+    paged.assert_called_once_with(b"pdf")
 
 
 def test_inline_data_without_an_image_is_no_tile() -> None:
@@ -682,12 +881,114 @@ def test_reasoning_and_a_signed_answer_in_fragments() -> None:
     assert response.spend.total > 0
 
 
+@pytest.mark.parametrize(("char", "thinking"), [("\r", False), ("\x00", True)])
+def test_looping_keeps_only_the_prefix_and_complete_signed_calls(
+    char: str,
+    *,
+    thinking: bool,
+) -> None:
+    reader = wire.StreamReader(capability=_capability())
+    signed = {"thoughtSignature": "text-signature"}
+    tool = {
+        "functionCall": {"id": "c", "name": "Read", "args": {"path": "a.py"}},
+        "thoughtSignature": "call-signature",
+    }
+    chunks = reader.feed(
+        _event([{"text": "prefix" + char * 127, "thought": thinking}]),
+    )
+    before_cutoff = reader.looping
+    chunks.extend(
+        reader.feed(
+            _event(
+                [
+                    {"text": char + "unread", "thought": thinking, **signed},
+                    {"text": "also unread"},
+                    tool,
+                ],
+            ),
+        ),
+    )
+    assert (before_cutoff, reader.looping) == (False, True)
+    assert chunks == [TextChunk(text="prefix", thinking=thinking)]
+    response = reader.response()
+    assert (response.stop_reason, response.stop_details) == (
+        "max_tokens",
+        f"Stopped at 128 consecutive U+{ord(char):04X} characters.",
+    )
+    assert response.records == (
+        Thinking(content="prefix") if thinking else AssistantMessage(content="prefix"),
+        ToolCall(
+            call_id="c",
+            name="Read",
+            arguments={"path": "a.py"},
+            extra={"thoughtSignature": "call-signature"},
+        ),
+    )
+    history = (
+        *response.records,
+        ToolMessage(call_id="c", state="done", stdout=("ok",)),
+    )
+    contents = _contents(ContextClear(summary="Read a file", history=history))
+    assert contents[1]["parts"] == [
+        *([] if thinking else [{"text": "prefix"}]),
+        {
+            "functionCall": {"name": "Read", "args": {"path": "a.py"}},
+            "thoughtSignature": "call-signature",
+        },
+    ]
+    assert contents[2]["parts"] == [
+        {"functionResponse": {"name": "Read", "response": {"content": "ok"}}},
+    ]
+
+
+def test_repetitive_formats_and_progress_keep_their_text_and_signature() -> None:
+    reader = wire.StreamReader(capability=_capability())
+    table = "| name | value |\r\n| --- | --- |\r\n" + "| a | b |\r\n" * 200
+    code = "```py\n" + "\t" * 160 + " " * 160 + "pass\n```\n"
+    rule = "-" * 1024 + "\n" * 160
+    json = '{"base64": "' + "A" * 4096 + '"}\n'
+    progress = "\r1%\r" + "\r2%\r" * 200
+    short_run = "\r" * 127
+    text = (table, code, rule, json, progress, short_run[:-1])
+    chunks = [chunk for part in text for chunk in reader.feed(_event([{"text": part}]))]
+    chunks.extend(
+        reader.feed(
+            _event([{"text": "", "thoughtSignature": "sig"}], finish="STOP"),
+        ),
+    )
+    answer = "".join(text)
+    assert "".join(chunk.text for chunk in chunks) == answer
+    assert reader.response().records == (
+        AssistantMessage(content=answer, extra={"thoughtSignature": "sig"}),
+    )
+    assert reader.response().stop_reason == "end_turn"
+
+
+def test_short_control_runs_in_distinct_channels_do_not_combine() -> None:
+    reader = wire.StreamReader(capability=_capability())
+    short = "\r" * 127
+    assert reader.feed(_event([{"text": "think" + short, "thought": True}])) == [
+        TextChunk(text="think", thinking=True),
+    ]
+    chunks = reader.feed(_event([{"text": "\rDone."}], finish="STOP"))
+    assert chunks == [
+        TextChunk(text=short, thinking=True),
+        TextChunk(text="\rDone.", record=1),
+    ]
+    assert reader.response().records == (
+        Thinking(content="think" + short),
+        AssistantMessage(content="\rDone."),
+    )
+
+
 def test_a_signature_on_reasoning_alone_stays_with_the_reasoning() -> None:
     reader = wire.StreamReader(capability=Google.models()["gemini-pro-3.1"])
-    reader.feed(_event([{"text": "hmm", "thought": True, "thoughtSignature": "s"}]))
-    reader.feed(_event([], finish="STOP"))
+    reader.feed(_event([{"text": "hmm\r", "thought": True, "thoughtSignature": "s"}]))
+    assert reader.feed(_event([], finish="STOP")) == [
+        TextChunk(text="\r", thinking=True),
+    ]
     assert reader.response().records == (
-        Thinking(content="hmm", extra={"thoughtSignature": "s"}),
+        Thinking(content="hmm\r", extra={"thoughtSignature": "s"}),
     )
 
 
@@ -750,7 +1051,9 @@ def test_no_usage_report_is_no_tokens() -> None:
 def test_finish_reasons_speak_the_shared_words(finish: str, stop: str) -> None:
     reader = wire.StreamReader(capability=Google.models()["gemini-pro-3.1"])
     reader.feed(_event([{"text": "a"}], finish=finish))
-    assert reader.response().stop_reason == stop
+    response = reader.response()
+    assert response.stop_reason == stop
+    assert response.stop_details == (finish if stop == "refusal" else "")
 
 
 def test_the_finish_reason_survives_a_later_event_without_one() -> None:
@@ -771,6 +1074,7 @@ def test_a_blocked_prompt_is_a_refusal_with_no_records() -> None:
     reader.feed({"promptFeedback": {}})
     response = reader.response()
     assert (response.records, response.stop_reason) == ((), "refusal")
+    assert response.stop_details == "PROHIBITED_CONTENT"
     assert response.tokens == TokenCount(request=3)
 
 
@@ -979,6 +1283,7 @@ def test_retry_info_with_an_odd_delay_defers_to_the_header() -> None:
         ),
         ("Your quota will reset after 155h19m17s.", 155 * 3_600 + 19 * 60 + 17),
         ("Resets in 500ms.", 0.5),
+        ("Resets in 2h.", 2 * 3_600),
     ],
 )
 def test_a_spent_quota_without_advice_waits_for_the_reset_it_names(
@@ -1102,10 +1407,10 @@ def _thinking(
         thinking_effort=effort,
         thinking_output=output,
     )
-    return _thinking_of(capability, settings)
+    return _encoded_thinking(capability, settings)
 
 
-def _thinking_of(capability: ModelCapability, settings: ModelSettings) -> object:
+def _encoded_thinking(capability: ModelCapability, settings: ModelSettings) -> object:
     body = wire.encode(
         Request(records=(UserMessage(content="q"),)),
         capability=capability,
@@ -1139,41 +1444,43 @@ async def _lines(lines: Sequence[str]) -> AsyncIterator[str]:
         yield line
 
 
-def _png(width: int, height: int, *, noisy: bool = False) -> bytes:
-    if noisy:
-        pixels = hashlib.shake_256(b"noise").digest(width * height * 3)
-        image = Image.frombytes("RGB", (width, height), pixels)
-    else:
-        image = Image.new("RGB", (width, height), "red")
-    out = io.BytesIO()
-    image.save(out, format="PNG")
-    return out.getvalue()
-
-
-def _pdf(pages: int) -> bytes:
-    doc = pdfium.PdfDocument.new()
-    for _ in range(pages):
-        _ = doc.new_page(612, 792)
-    out = io.BytesIO()
-    doc.save(out)
-    return out.getvalue()
-
-
 @pytest.mark.parametrize(
-    ("attachment", "tokens"),
+    ("mime", "pixels", "edge", "pages", "tokens"),
     [
-        (Attachment(mime_descriptor="image/png", data=_png(1600, 800)), 258 * 3 * 2),
-        (Attachment(mime_descriptor="image/png", data=_png(300, 200)), 258),
-        (Attachment(mime_descriptor="application/pdf", data=_pdf(3)), 258 * 3),
-        (Attachment(mime_descriptor="text/plain", data=b"x" * 4_000), 0),
+        ("image/png", (1537, 769), 0, 0, 258 * 3 * 2),
+        ("image/png", (2, 3), 3, 0, 258),
+        ("application/pdf", (2, 3), 0, 3, 258 * 3),
+        ("text/plain", (2, 3), 0, 0, 0),
     ],
     ids=["tiled-image", "small-image", "pdf", "unsent"],
 )
 def test_an_attachment_bills_258_per_tile_or_page(
-    attachment: Attachment,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mime: str,
+    pixels: tuple[int, int],
+    edge: int,
+    pages: int,
     tokens: int,
 ) -> None:
-    assert wire.attachment_tokens(attachment, limits=ModelLimits()) == tokens
+    sized = Mock(return_value=pixels)
+    paged = Mock(return_value=((2.0, 3.0),) * pages)
+    monkeypatch.setattr(image, "size", sized)
+    monkeypatch.setattr(image, "pages", paged)
+    attachment = Attachment(mime_descriptor=mime, data=b"attachment")
+    assert (
+        wire.attachment_tokens(
+            attachment,
+            limits=ModelLimits(max_image_edge_px=edge),
+        )
+        == tokens
+    )
+    assert sized.call_args_list == (
+        [call(b"attachment", max_edge_px=edge)] if mime.startswith("image/") else []
+    )
+    assert paged.call_args_list == (
+        [call(b"attachment")] if mime == "application/pdf" else []
+    )
 
 
 def _b64(data: bytes) -> str:
@@ -1216,13 +1523,20 @@ class _Tool:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> AnyToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context, arguments
-        return UncategorizedToolResult(call_id="")
+        return ToolOutput(result=UncategorizedToolResult())
 
 
 if __name__ == "__main__":

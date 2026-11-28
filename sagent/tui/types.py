@@ -31,6 +31,9 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import itertools
 
+from sagent.journal.types import (
+    ModelIdle,
+)
 from sagent.tools.display import ToolDisplay
 
 
@@ -42,32 +45,26 @@ if TYPE_CHECKING:
     from rich.style import Style
     from rich.text import Text
 
-    from sagent.runtime.types import (
-        ChildDoneEvent,
-        ChildEvent,
-        CompactComplete,
-        CompactFailed,
-        CompactStarted,
-        DetachedResult,
-        LoginsSpent,
-        LoginSwitched,
-        ModelCallSuspended,
-        ModelResponseCancelled,
-        ModelResponseComplete,
-        ModelResponseError,
-        ModelResponsePartial,
-        ModelResponseThinking,
-        Skipped,
-        StatusChanged,
-        ToolCallStarted,
-    )
-    from sagent.session.types import (
-        AgentToAgentMessage,
-        AnyToolResult,
+    from sagent.journal.types import (
+        AgentMessage,
         AssistantMessage,
+        SystemMessage,
         Thinking,
         ToolCall,
+        ToolMessage,
         UserMessage,
+    )
+    from sagent.runtime.types import (
+        ChildEvent,
+        LoginSwitched,
+        ModelResponseCompleted,
+        ModelResponseSuspended,
+        ModelResponseTextStreamed,
+        ModelResponseThinkingStreamed,
+        SessionCompactCompleted,
+        SessionCompactStarted,
+        SessionContextUpdateCompleted,
+        SessionTitleChanged,
     )
     from sagent.tools.display import Overflow
 else:
@@ -99,21 +96,14 @@ __all__ = [
 
 type Record = (
     UserMessage
-    | AgentToAgentMessage
+    | AgentMessage
+    | SystemMessage
     | AssistantMessage
     | Thinking
     | ToolCall
-    | AnyToolResult
+    | ToolMessage
 )
-"""What replay feeds, one journal record at a time.
-
-The runtime tapes three synthetic records per detached delivery: a
-``[detached tool <id> completed]`` UserMessage, a ``BackgroundTask`` foreground
-ToolCall (id ``<id>:detached``; ``DetachedArrived`` in older journals), and the
-result under that id. The first two draw
-nothing; the result draws under the call ``<id>`` (Markers.arrival
-stripped), as live does for a DetachedResult.
-"""
+"""What replay feeds, one journal record at a time."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -126,35 +116,33 @@ class CommandOutput:
     """The command that says it, as typed at the prompt (``/mcp.list``); the
     scrollback leads with it, the shell, where it was typed, does not."""
 
+    prose: bool = True
+    """Whether it is words, which break between words under the column each line
+    started in; a table, whose spaces are its columns, breaks at the edge."""
+
 
 type Live = (
-    ModelResponsePartial
-    | ModelResponseThinking
-    | ModelResponseComplete
-    | ModelResponseCancelled
-    | ModelResponseError
-    | ModelCallSuspended
+    ModelResponseTextStreamed
+    | ModelResponseThinkingStreamed
+    | ModelResponseCompleted
+    | ModelResponseSuspended
+    | ModelIdle
     | LoginSwitched
-    | LoginsSpent
-    | CompactStarted
-    | CompactComplete
-    | CompactFailed
-    | DetachedResult
+    | SessionCompactStarted
+    | SessionCompactCompleted
+    | SessionContextUpdateCompleted
     | ChildEvent
-    | ChildDoneEvent
     | CommandOutput
-    | Skipped
-    | ToolCallStarted
 )
 """What only a live session feeds.
 
-ModelResponseComplete and DetachedResult unwrap to the Records the journal
-holds for them, and print through the Record path. ChildEvent is live-only:
+A ModelResponseCompleted that succeeded unwraps to the Records the journal holds
+for it, and prints through the Record path. ChildEvent is live-only:
 a child's records live in its own journal, not the parent's.
 """
 
 type Shown = Record | Live
-"""Exactly the events scrollback prints; StatusChanged feeds TitlePane."""
+"""Exactly the events scrollback prints; SessionTitleChanged feeds TitlePane."""
 
 
 type Stream = Literal["reply", "thinking"]
@@ -164,8 +152,7 @@ type Stream = Literal["reply", "thinking"]
 class Printed:
     """How much of the reply now streaming is already in scrollback.
 
-    Reset by ModelResponseComplete, ModelResponseCancelled, ModelResponseError,
-    ModelCallSuspended.
+    Reset by ModelResponseCompleted and ModelResponseSuspended.
 
     Attributes:
       held: Text of each open stream short of a block boundary, not yet
@@ -263,7 +250,7 @@ def hang(
         # fold at the edge; the cap and the background still hold.
         line = Text.assemble(first, line)
         first = rest = Text()
-        prose = False
+        prose = False  # pragma: no mutate[truthiness] -- Only its truth is read.
     text, stops = _expanded(line)
 
     def room(lead: Text) -> int:
@@ -286,7 +273,11 @@ def hang(
         out = Text.assemble(first if i == 0 else rest, row)
         if background is not None:
             out.append(" " * max(0, width - out.cell_len), style=background)
-        console.print(out, no_wrap=True, overflow="ignore", crop=False)
+        console.print(
+            out,
+            overflow="ignore",
+            crop=False,  # pragma: no mutate[truthiness] -- Rich reads its truth.
+        )
 
 
 @dataclass(kw_only=True, slots=True)
@@ -379,8 +370,8 @@ class Printer(ThinkingView, Protocol):
           text: What it says.
           lead: Who says it, such as a child's ``Agent_0: ``; the rows after
             the first hang under the text.
-          prose: Whether it is a person's or a model's words, which break
-            between words; the harness's own text breaks at the edge.
+          prose: Whether it is words, which break between words under the
+            column each line started in; otherwise rows break at the edge.
 
         """
         ...
@@ -441,8 +432,15 @@ class Printer(ThinkingView, Protocol):
         """
         ...
 
-    def error(self, text: str) -> None:
-        """Write what failed outside any call: the model, a command."""
+    def error(self, text: str, *, prose: bool = False) -> None:
+        """Write what failed outside any call: the model, a command, a tool's text.
+
+        Args:
+          text: What failed.
+          prose: Whether it is a sentence, which breaks between words; a
+            tool's text breaks at the edge.
+
+        """
         ...
 
     def failed(self, text: str, *, header: Header | None = None) -> None:
@@ -463,15 +461,15 @@ class ScrollbackPane(Protocol):
     def show(self, given: Shown) -> None:
         """Print what ``given`` adds to scrollback.
 
-        Replay calls it per Record; live per Shown event. ModelResponseComplete
-        and DetachedResult unwrap into their Records and take the same
+        Replay calls it per Record; live per Shown event. A reply that came
+        unwraps into its Records and takes the same
         per-Record path, so live and replay print the same scrollback for
         every Record. A ChildEvent recurses on its inner event, in brief,
         under the child's label.
 
-        Each ToolResult subclass draws by its own fields: FileEditResult's
-        Splices and FileWriteResult as diffs, ShellCommandResult as output
-        and exit code, the rest as their content cut to the tool's display.
+        A tool result is drawn by its result class: an edit's splices and a
+        write's content as a diff, a failure in full, and any other as its text,
+        cut to the tool's display.
         Dispatch ends in assert_never: a new Shown member without a case fails
         type-checking.
 
@@ -509,7 +507,7 @@ class StatusPane(Protocol):
 class TitlePane(Protocol):
     """The terminal's title bar, set by OSC; written iff it changes."""
 
-    def update(self, given: StatusChanged) -> None:
+    def update(self, given: SessionTitleChanged) -> None:
         """Take the runtime's latest status text."""
         ...
 
@@ -537,7 +535,7 @@ class Commands(Protocol):
         self,
         line: str,
         *,
-        say: Callable[[CommandOutput], None],
+        print_output: Callable[[CommandOutput], None],
     ) -> bool:
         """Run ``line``; return True to quit."""
         ...
@@ -547,7 +545,7 @@ def _expanded(line: Text) -> tuple[Text, frozenset[int]]:
     """Return ``line`` with each tab as spaces to the next stop, and those spaces."""
     text = line.blank_copy()
     stops: set[int] = set()
-    for part in line.split("\t", include_separator=True, allow_blank=True):
+    for part in line.split("\t", include_separator=True):
         tab = part.plain.endswith("\t")
         if tab:
             part.right_crop(1)
@@ -567,10 +565,12 @@ def _words(text: Text, *, first: int, rest: int) -> list[Text]:
     rows: list[Text] = []
     at, room = 0, first
     while at < len(plain):
-        end = at + len(chop_cells(plain[at : at + room], room)[0])
-        if end < len(plain) and plain[end] != " " and plain[end - 1] != " ":
+        # A character wider than the room chops to an empty first piece; skipping it
+        # puts the character on this row, where an empty row would never advance.
+        end = at + len(next(filter(None, chop_cells(plain[at : at + room], room))))
+        if end < len(plain) and plain[end] != " ":
             space = plain.rfind(" ", at, end)
-            if space > at and cell_len(plain[space + 1 :].split(" ", 1)[0]) <= rest:
+            if space > at and cell_len(plain[space + 1 :].partition(" ")[0]) <= rest:
                 end = space
         row = text[at:end]
         row.rstrip()
@@ -587,9 +587,9 @@ def _fold(text: Text, stops: frozenset[int], *, first: int, rest: int) -> list[T
     head = _cut(text, first)[0]
     rows = [head]
     at = len(head.plain)
-    for row in _cut(text[at:], rest) if at < len(text.plain) else []:
+    for row in _cut(text[at:], rest):
         skip = 0
-        while skip < len(row.plain) and at + skip in stops:
+        while at + skip in stops:
             skip += 1
         if row.plain[skip:].strip():
             rows.append(row[skip:])

@@ -28,6 +28,7 @@ from sagent.providers.openai.api import OpenAI
 from sagent.providers.types import ProviderCategory
 from sagent.providers.openai.lease import BorrowedLogin
 from sagent.providers.openai.login import ORIGINATOR, CodexLogin
+from sagent.providers.retry import account_key
 
 
 if TYPE_CHECKING:
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 
     from sagent.providers.openai.compat import OpenAIModel
     from sagent.providers.openai.lease import TokenLease
-    from sagent.providers.types import ProviderSharedResources
+    from sagent.providers.types import ProviderResources
 
 
 __all__ = [
@@ -45,6 +46,8 @@ __all__ = [
 
 class OpenAISub(OpenAI):
     """OpenAI's models, billed to a ChatGPT plan.
+
+    ``OPENAI_SUB_BASE_URL``, when set, replaces ``url``, up to and including ``/codex``.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
@@ -63,6 +66,9 @@ class OpenAISub(OpenAI):
     aliases: ClassVar[tuple[str, ...]] = ("osub", "oaisub")
     url: ClassVar[str] = "https://chatgpt.com/backend-api/codex"
     key_variable: ClassVar[str] = ""
+    # Not the API's ``OPENAI_BASE_URL``, which it would inherit: that stands in
+    # for ``api.openai.com``, another endpoint than this one.
+    base_url_variable: ClassVar[str] = "OPENAI_SUB_BASE_URL"
     # The endpoint answers 400 "Unsupported parameter: temperature" for any model.
     temperature: ClassVar[float | None] = None
 
@@ -78,7 +84,7 @@ class OpenAISub(OpenAI):
         self,
         *,
         name: str = "",
-        resources: ProviderSharedResources | None = None,
+        resources: ProviderResources | None = None,
         account: str | None = None,
         lease: TokenLease | None = None,
     ) -> None:
@@ -98,8 +104,15 @@ class OpenAISub(OpenAI):
         """Return every account kept beside ``codex``'s login."""
         return self._logins
 
+    @override
+    def gate_key(self, model: str, *, credentials: Mapping[str, str]) -> str:
+        # By the ChatGPT account the token names: two users' borrowed logins,
+        # each ``default`` here, are two accounts.
+        account = credentials["chatgpt-account-id"]
+        return account_key(self.section, model=model, account=account)
+
     async def login(self, *, headless: bool = False) -> None:
-        """Sign in through the browser, or with the redirect pasted from it."""
+        """Sign in through the browser, or with a device code when headless."""
         await self._login.sign_in(headless=headless)
         await self._logins.added(self._account)
 

@@ -14,12 +14,13 @@ Typical usage example:
       async for event in opus.stream(request):   # The same events as the API.
           ...
 
-  work = AnthropicCLI(account="work")           # ~/.claude/.credentials-work.json
+  work = AnthropicCLI(account="work")           # ~/.claude-work/.credentials.json
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
 
@@ -31,27 +32,28 @@ import tempfile
 
 from treekle import from_plain, json_dumps, json_loads, mutable
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    Attachment,
+    ContextClear,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    labeled_text,
+)
 from sagent.model import image
 from sagent.model.exceptions import ContextOverflowError, DisconnectedError
 from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
-from sagent.providers.anthropic.login import ClaudeLogin
+from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.login import Logins
 from sagent.providers.resources import SharedResources
+from sagent.providers.retry import account_key, retried
 from sagent.providers.table import HasModels
-from sagent.providers.types import ProviderCategory
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AssistantMessage,
-    Attachment,
-    ContextClear,
-    SystemMessage,
-    Thinking,
-    ToolCall,
-    ToolResult,
-    TurnContext,
-    UserMessage,
-)
 from sagent.types import AsyncResource
 
 
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Sequence
     from types import ModuleType
 
+    from sagent.journal.types import SessionRecord
     from sagent.model.capability import (
         ModelCapability,
         ModelLimits,
@@ -67,11 +70,10 @@ if TYPE_CHECKING:
     )
     from sagent.model.types import Request, Response, TextChunk
     from sagent.providers.types import (
-        ProviderSharedResources,
+        ProviderResources,
         ToolMount,
         UsageWindow,
     )
-    from sagent.session.types import SessionRecord
     from sagent.tools.types import Tool
 
 
@@ -88,30 +90,41 @@ class AnthropicCLI(HasModels, AsyncResource):
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      account: A named account, its login kept beside ``claude``'s; ``None``
-        uses the login ``claude`` keeps.
+      account: A named account, its login kept in ``~/.claude-<account>``,
+        where ``claude`` renews it; ``None`` uses the login ``claude`` keeps.
 
     """
 
     section: ClassVar[str] = "anthropic-cli"
     aliases: ClassVar[tuple[str, ...]] = ("acli",)
     package: ClassVar[ModuleType] = anthropic
-    display_name: ClassVar[str] = "Claude (Subscription)"
-    category: ClassVar[ProviderCategory] = "subscription"
+
+    sign_in_grace_sec: ClassVar[float] = 1.0
+    """How long a failed sign-in's last words are waited for: the browser
+    ``claude`` starts may hold its output open past its exit."""
+
+    gate_section: ClassVar[str] = "claude"
+    """What every call billed to a Claude login is paced under, whichever
+    provider makes it: through the API or through ``claude``, one account's
+    limits are one."""
 
     def __init__(
         self,
         *,
         name: str = "",
-        resources: ProviderSharedResources | None = None,
+        resources: ProviderResources | None = None,
         account: str | None = None,
     ) -> None:
         self._name = name or self.section
         self._owns_resources = resources is None
         self._resources = SharedResources() if resources is None else resources
         self._account = account
-        self._logins = Logins(ClaudeLogin.default_path())
-        self._login = ClaudeLogin(self._logins.path(account), resources=self._resources)
+        self._logins = Logins(self.default_login_path(), own_directory=True)
+
+    @classmethod
+    def default_login_path(cls) -> Path:
+        """Return the file ``claude`` keeps its login in, off macOS."""
+        return Path("~/.claude/.credentials.json").expanduser()
 
     @property
     def name(self) -> str:
@@ -119,7 +132,7 @@ class AnthropicCLI(HasModels, AsyncResource):
         return self._name
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         return self._resources
 
@@ -146,12 +159,34 @@ class AnthropicCLI(HasModels, AsyncResource):
 
     @property
     def logins(self) -> Logins:
-        """Return every account kept beside ``claude``'s login."""
+        """Return every Claude account: ``claude``'s own, and each named one."""
         return self._logins
 
+    @property
+    def account(self) -> str | None:
+        """Return the named account signed in as; ``None`` for ``claude``'s own."""
+        return self._account
+
     async def login(self, *, headless: bool = False) -> None:
-        """Sign in through the browser, or with a code pasted from it."""
-        await self._login.sign_in(headless=headless)
+        """Sign in through ``claude``'s own sign-in: in the browser, or with a pasted code.
+
+        Args:
+          headless: Open no browser. Otherwise ``claude`` opens one itself, at a
+            loopback server of its own that ends the sign-in with no code to paste.
+
+        """
+        env = await self.environment()
+        if headless:
+            env["BROWSER"] = "true"
+        await cli_sign_in(
+            "claude",
+            "auth",
+            "login",
+            "--claudeai",
+            env=env,
+            browser=False,
+            grace_sec=self.sign_in_grace_sec,
+        )
         await self._logins.added(self._account)
 
     async def environment(self) -> dict[str, str]:
@@ -168,7 +203,12 @@ class AnthropicCLI(HasModels, AsyncResource):
             key: value
             for key, value in os.environ.items()
             if not key.startswith(("ANTHROPIC_", "CLAUDE_CODE_"))
-            and key != "AWS_BEARER_TOKEN_BEDROCK"
+            and key
+            not in {
+                "AWS_BEARER_TOKEN_BEDROCK",
+                "CLAUDE_CONFIG_DIR",
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            }
         }
         env |= {
             "DISABLE_TELEMETRY": "1",
@@ -180,9 +220,10 @@ class AnthropicCLI(HasModels, AsyncResource):
             # A held call waits for the caller's tool, which may run for hours.
             "MCP_TOOL_TIMEOUT": str(24 * 3600 * 1000),
         }
-        # ``claude`` keeps one login of its own; a named one arrives as a token.
+        # There ``claude`` renews the login itself, under the lock sagent takes:
+        # handed a token, it could only be restarted with the next one.
         if self._account is not None:
-            env["CLAUDE_CODE_OAUTH_TOKEN"] = await self._login.token()
+            env["CLAUDE_CONFIG_DIR"] = str(self._logins.path(self._account).parent)
         return env
 
 
@@ -248,12 +289,14 @@ class AnthropicCLIModel(AsyncResource):
         attachments = [
             attachment
             for record in request.records
-            if isinstance(record, (UserMessage, AgentToAgentMessage, ToolResult))
+            if isinstance(record, (UserMessage, AgentMessage, ToolMessage))
             for attachment in record.attachments
         ]
         bare = [
-            replace(record, attachments=())
-            if isinstance(record, (UserMessage, AgentToAgentMessage, ToolResult))
+            record.attached(())
+            if isinstance(record, ToolMessage)
+            else replace(record, attachments=())
+            if isinstance(record, (UserMessage, AgentMessage))
             else record
             for record in request.records
         ]
@@ -275,6 +318,9 @@ class AnthropicCLIModel(AsyncResource):
     async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``.
 
+        Paced as the subscription's calls to the same login are: ``claude``
+        bills it too. Never started again, for the process holds the turn.
+
         Args:
           request: What the model is asked.
 
@@ -282,10 +328,26 @@ class AnthropicCLIModel(AsyncResource):
           event: Each ``TextChunk`` as the model writes it, then one ``Response``.
 
         """
+        key = account_key(
+            AnthropicCLI.gate_section,
+            model=self.capability.model_id,
+            account=self.provider.account or "default",
+        )
+        async for event in retried(
+            partial(self._stream, request),
+            gate=self.provider.resources.gate,
+            key=key,
+            retries=0,
+            recheck_quota=request.recheck_quota,
+        ):
+            yield event
+
+    async def _stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+        """Yield one turn of ``claude``'s, unpaced."""
         records = tuple(request.records)
         mount = await self._mounted()
         mount.offer(request.tools)
-        env = await self.provider.environment()
+        env = await self.environment()
         command = self.command(request, url=mount.url)
         # A process serves one command line (its prompt and settings), one tool
         # set, one login.
@@ -319,10 +381,11 @@ class AnthropicCLIModel(AsyncResource):
                     env=env,
                 )
             elif not held:
+                told = (*claude.waiting, *unseen)
                 await claude.say(
                     _content(
-                        (*claude.waiting, *unseen),
-                        replay=False,
+                        told,
+                        lines=_new_lines(told),
                         limits=self.capability.limits,
                     ),
                 )
@@ -372,9 +435,40 @@ class AnthropicCLIModel(AsyncResource):
         )
         self._claude = _Claude(process, started_with=started_with)
         await self._claude.say(
-            _content(request.records, replay=True, limits=self.capability.limits),
+            _content(
+                request.records,
+                lines=_transcript(request.records),
+                limits=self.capability.limits,
+            ),
         )
         return self._claude
+
+    async def environment(self) -> dict[str, str]:
+        """Return the environment ``claude`` starts in, with this model's settings.
+
+        ``claude`` takes its thinking budget and cache lifetime only from its
+        environment, and the provider's drops every ``CLAUDE_CODE_`` variable, so
+        these are set after. A budget is as the API is asked it: none turns
+        thinking off, ``auto`` is ``claude``'s own adaptive thinking, and ``fixed``
+        is half the reply's room (``claude`` holds it to at least 1,024).
+
+        Returns:
+          env: The provider's environment, and this model's settings.
+
+        """
+        settings = self.settings
+        env = await self.provider.environment()
+        env["CLAUDE_CODE_PROMPT_CACHE_TTL"] = (
+            "1h" if settings.cache_ttl_sec >= 3600.0 else "5m"
+        )
+        if settings.thinking_budget == "none":
+            env["CLAUDE_CODE_DISABLE_THINKING"] = "1"
+        elif settings.thinking_budget == "fixed":
+            reply = self.capability.limits.max_response_tokens
+            env["MAX_THINKING_TOKENS"] = str(reply // 2)
+            if "auto" in self.capability.thinking_budget:
+                env["CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"] = "1"
+        return env
 
     def command(self, request: Request, *, url: str) -> list[str]:
         """Return the command line that starts ``claude`` for ``request``.
@@ -461,8 +555,10 @@ class _Claude:
     def __init__(self, process: Process, *, started_with: tuple[str, ...]) -> None:
         self.process = process
         self.started_with = started_with
+        # pragma: no mutate start -- ``saw`` sets both before ``unseen`` reads them.
         self.seen: tuple[SessionRecord, ...] = ()
         self.held: tuple[ToolCall, ...] = ()
+        # pragma: no mutate end
         self.waiting: tuple[SessionRecord, ...] = ()
         """Notes that came with tool results, for the next user line to carry."""
 
@@ -498,24 +594,24 @@ class _Claude:
                 record,
                 (
                     UserMessage,
-                    AgentToAgentMessage,
+                    AgentMessage,
                     SystemMessage,
-                    TurnContext,
+                    SessionContext,
                     AssistantMessage,
                     Thinking,
                     ToolCall,
-                    ToolResult,
+                    ToolMessage,
                     ContextClear,
                 ),
             )
         ]
         if self.held:
             answered = {
-                record.call_id for record in unseen if isinstance(record, ToolResult)
+                record.call_id for record in unseen if isinstance(record, ToolMessage)
             }
             # A note that arrives with the results waits for the next user line.
             results = [
-                r for r in unseen if not isinstance(r, (SystemMessage, TurnContext))
+                r for r in unseen if not isinstance(r, (SystemMessage, SessionContext))
             ]
             exact = len(answered) == len(results) and answered == {
                 c.call_id for c in self.held
@@ -524,7 +620,7 @@ class _Claude:
         if unseen and all(
             isinstance(
                 record,
-                (UserMessage, AgentToAgentMessage, SystemMessage, TurnContext),
+                (UserMessage, AgentMessage, SystemMessage, SessionContext),
             )
             for record in unseen
         ):
@@ -552,16 +648,16 @@ class _Claude:
         calls = {call.call_id: call for call in self.held}
         try:
             for result in results:
-                if isinstance(result, ToolResult):
+                if isinstance(result, ToolMessage):
                     await mount.answer(
                         calls[result.call_id],
                         _shrunk(result, limits=limits),
                     )
         except TimeoutError:
             return False  # A call the CLI never made, as for a tool it lacks.
-        self.held = ()
+        # The calls stay held until ``saw`` records the turn they continue.
         self.waiting += tuple(
-            r for r in results if isinstance(r, (SystemMessage, TurnContext))
+            r for r in results if isinstance(r, (SystemMessage, SessionContext))
         )
         return True
 
@@ -606,7 +702,11 @@ class _Claude:
                 return
             if event.get("type") != "stream_event":
                 continue
-            inner = from_plain(event.get("event"), dict[str, object], default={})
+            inner = from_plain(
+                event.get("event"),
+                dict[str, object],
+                default=dict[str, object](),
+            )
             chunk = reader.feed(inner)
             if chunk is not None:
                 yield chunk
@@ -628,30 +728,28 @@ class _Claude:
 def _content(
     records: Sequence[SessionRecord],
     *,
-    replay: bool,
+    lines: Sequence[str],
     limits: ModelLimits,
 ) -> list[dict[str, object]]:
-    """Return one user line: the new user messages, or the whole conversation as text."""
+    """Return one user line: ``lines`` as text, then what each of ``records``' lines attaches."""
     attachments = [
         attachment
         for record in records
-        if isinstance(record, UserMessage)
+        if isinstance(record, (UserMessage, AgentMessage))
         for attachment in record.attachments
     ]
-    if replay:
-        text = "\n\n".join(_transcript(records))
-    else:
-        text = "\n\n".join(line for record in records if (line := _said(record)))
-    return wire.content(text, attachments, limits=limits)
+    return wire.content("\n\n".join(lines), attachments, limits=limits)
 
 
-def _shrunk[R: ToolResult](result: R, *, limits: ModelLimits) -> R:
+def _new_lines(records: Sequence[SessionRecord]) -> list[str]:
+    """Return what a user line carries for each new record that says anything."""
+    return [line for record in records if (line := _prompt_line(record))]
+
+
+def _shrunk(result: ToolMessage, *, limits: ModelLimits) -> ToolMessage:
     """Return ``result`` with each image shrunk to ``limits``, as the API path does."""
-    return replace(
-        result,
-        attachments=tuple(
-            _shrunk_attachment(a, limits=limits) for a in result.attachments
-        ),
+    return result.attached(
+        [_shrunk_attachment(a, limits=limits) for a in result.attachments],
     )
 
 
@@ -675,16 +773,16 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.extend(_transcript(history))
             case ContextClear(history=history):
                 lines.extend(_transcript(history))
-            case UserMessage(content=str() as text) if text:
-                lines.append(f"User: {text}")
-            case AgentToAgentMessage(content=str() as text, sender=str() as sender) if (
-                text
-            ):
-                lines.append(f"Agent {sender}: {text}")
-            case AgentToAgentMessage(content=str() as text) if text:
-                lines.append(f"Agent: {text}")
-            case SystemMessage() | TurnContext():
-                if note := _said(record):
+            # Labeled as a running process hears it (``_prompt_line``).
+            case (
+                UserMessage(content=str() as text)
+                | AgentMessage(
+                    content=str() as text,
+                )
+            ) if text:
+                lines.append(f"User: {_prompt_line(record)}")
+            case SystemMessage() | SessionContext():
+                if note := _prompt_line(record):
                     lines.append(note)
             case AssistantMessage(content=str() as text) if text:
                 lines.append(f"Assistant: {text}")
@@ -692,28 +790,25 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.append(
                     f"Assistant called {name} as {call_id}: {json_dumps(mutable(arguments))}",
                 )
-            case ToolResult():
+            case ToolMessage():
                 lines.append(f"{record.call_id} returned: {record.text()}")
             case _:
-                pass
+                continue
     return lines
 
 
 def _digest(tools: Sequence[Tool]) -> str:
-    offered = [
-        {
-            "name": tool.name,
-            "description": tool.description,
-            "schema": mutable(tool.schema),
-        }
-        for tool in tools
-    ]
+    offered = [[tool.name, tool.description, mutable(tool.schema)] for tool in tools]
     return hashlib.sha256(json_dumps(offered).encode()).hexdigest()
 
 
 def _unified_headers(event: dict[str, object]) -> dict[str, str]:
     """Return a ``rate_limit_event`` as the API's headers say it; ``wire`` judges it."""
-    info = from_plain(event.get("rate_limit_info"), dict[str, object], default={})
+    info = from_plain(
+        event.get("rate_limit_info"),
+        dict[str, object],
+        default=dict[str, object](),
+    )
     headers = {
         "anthropic-ratelimit-unified-status": str(info.get("status") or ""),
         "anthropic-ratelimit-unified-representative-claim": str(
@@ -742,15 +837,12 @@ def _failure(event: dict[str, object], *, headers: dict[str, str]) -> Exception:
     )
 
 
-def _said(record: SessionRecord) -> str:
+def _prompt_line(record: SessionRecord) -> str:
     """Return what a new user line carries for ``record``: words, or a reminder."""
-    if isinstance(record, UserMessage):
-        return record.content or ""
-    if isinstance(record, AgentToAgentMessage):
-        body = record.content or ""
-        return f"[from {record.sender}]: {body}" if record.sender is not None else body
+    if isinstance(record, UserMessage | AgentMessage):
+        return labeled_text(record)
     if isinstance(record, SystemMessage) and record.content is not None:
         return f"<system-reminder>\n{record.content}\n</system-reminder>"
-    if isinstance(record, TurnContext) and record.text():
+    if isinstance(record, SessionContext) and record.text():
         return f"<system-reminder>\n{record.text()}\n</system-reminder>"
     return ""

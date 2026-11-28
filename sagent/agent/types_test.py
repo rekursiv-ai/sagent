@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from sagent.agent.agent import Agent, NoJournal, NoShrinker, RuntimeSession
+from sagent.agent.agent import Agent, NoShrinker, RuntimeSession
 from sagent.agent.agents_md import AgentsMdConfig
-from sagent.agent.compactor import SummaryCompactor
-from sagent.agent.pruner import Pruner
+from sagent.agent.compaction.compactor import SummaryCompactor
+from sagent.agent.compaction.pruner import Pruner
 from sagent.agent.types import (
     Agent as AgentProtocol,
     Factory,
@@ -17,15 +17,16 @@ from sagent.agent.types import (
     Session,
     Shrinker,
 )
-from sagent.model.scripted import ScriptedProvider, reply
-from sagent.session.jsonl import JsonlJournal
-from sagent.session.recording import RecordingJournal
-from sagent.session.types import (
+from sagent.journal.jsonl import JsonlJournal
+from sagent.journal.recording import RecordingJournal
+from sagent.journal.types import (
     AssistantMessage,
     ContextClear,
     UncategorizedRecord,
     UserMessage,
 )
+from sagent.model.scripted import ScriptedProvider, reply
+from sagent.tools.types import ToolContext
 
 
 if TYPE_CHECKING:
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
 def _agent(tmp_path: Path) -> Agent:
     return Agent(
         model=ScriptedProvider(replies=[reply("hello")])["scripted"],
-        cwd=tmp_path,
+        tool_context=ToolContext(cwd=tmp_path),
         system_prompt="S",
         agents_md=AgentsMdConfig(system_dir=tmp_path / "s", user_dir=tmp_path / "u"),
     )
@@ -122,7 +123,7 @@ async def test_each_shrinker_is_one_and_a_class_builds_it(tmp_path: Path) -> Non
     [
         (AgentProtocol, (Agent,)),
         (Session, (RuntimeSession,)),
-        (Journal, (RecordingJournal, JsonlJournal, NoJournal)),
+        (Journal, (RecordingJournal, JsonlJournal)),
         (Shrinker, (SummaryCompactor, Pruner, NoShrinker)),
     ],
 )
@@ -136,7 +137,6 @@ def test_each_implementation_has_every_member_its_protocol_names(
         Agent: agent,
         RuntimeSession: agent.session,
         RecordingJournal: RecordingJournal(),
-        NoJournal: NoJournal(),
         JsonlJournal: JsonlJournal(tmp_path / "j.jsonl"),
         SummaryCompactor: SummaryCompactor(agent),
         Pruner: Pruner(agent),

@@ -15,44 +15,65 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, Self, cast, override, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, override, runtime_checkable
 
+import math
 import re
 
 from sagent.model.capability import (
     ModelCapability,
+    ModelSettingName,
     ModelSettings,
 )
 from sagent.model.exceptions import UnknownModelError, UnknownProviderError
-from sagent.providers.acp.provider import Acp
 from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.anthropic.cli import AnthropicCLI
-from sagent.providers.custom.api import Custom
+from sagent.providers.azure.api import Azure
+from sagent.providers.bedrock.api import Bedrock
+from sagent.providers.cerebras.api import Cerebras
+from sagent.providers.cloudflare.api import Cloudflare
+from sagent.providers.cohere.api import Cohere
 from sagent.providers.dashscope.api import DashScope
+from sagent.providers.deepinfra.api import DeepInfra
+from sagent.providers.deepseek.api import DeepSeek
+from sagent.providers.fireworks.api import Fireworks
 from sagent.providers.google.api import Google
 from sagent.providers.google.cli import GoogleCLI
+from sagent.providers.groq.api import Groq
+from sagent.providers.huggingface.api import HuggingFace
 from sagent.providers.llamacpp.server import LlamaCpp
+from sagent.providers.lmstudio.api import LMStudio
 from sagent.providers.login import Logins, check_account
 from sagent.providers.minimax.api import MiniMax
+from sagent.providers.mistral.api import Mistral
 from sagent.providers.moonshot.api import Moonshot
+from sagent.providers.nvidia.api import NVIDIA
+from sagent.providers.ollama.api import Ollama
 from sagent.providers.openai.api import OpenAI
 from sagent.providers.openai.sub import OpenAISub
+from sagent.providers.openrouter.api import OpenRouter
+from sagent.providers.perplexity.api import Perplexity
+from sagent.providers.replicate.api import Replicate
 from sagent.providers.resources import SharedResources, close_all
 from sagent.providers.selfhosted.server import SelfHosted
 from sagent.providers.table import ModelTags
+from sagent.providers.together.api import Together
+from sagent.providers.vertex.api import Vertex
+from sagent.providers.xai.api import XAI
+from sagent.providers.zai.api import ZAI
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Sequence
 
     from sagent.providers.types import (
         Model,
         ModelCatalog as CatalogProtocol,
         Provider,
-        ProviderCategory,
         ProviderFactory,
-        ProviderSharedResources,
+        ProviderResources,
     )
 
 
@@ -61,8 +82,8 @@ __all__ = [
     "ModelCatalog",
     "ModelMemory",
     "PerAccount",
-    "ProviderInfo",
     "cache_key",
+    "counterpart",
     "default_provider",
     "listings",
     "recall",
@@ -83,26 +104,11 @@ class Listed(Protocol):
         """Return the other names it answers to."""
         ...
 
-    @property
-    def category(self) -> ProviderCategory:
-        """Return whether this provider uses subscriptions, API keys, or local compute."""
-        ...
-
-    @property
-    def display_name(self) -> str:
-        """Return the provider name shown to users."""
-        ...
-
-    @classmethod
-    def catalog_models(cls) -> tuple[str, ...]:
-        """Return model names without constructing the provider."""
-        ...
-
     def __call__(
         self,
         *,
         name: str,
-        resources: ProviderSharedResources,
+        resources: ProviderResources,
     ) -> Provider:
         """Return a provider the catalog knows as ``name``."""
         ...
@@ -126,26 +132,35 @@ def listings() -> tuple[Listed, ...]:
         DashScope,
         MiniMax,
         Moonshot,
+        OpenRouter,
+        DeepSeek,
+        ZAI,
+        XAI,
+        Mistral,
+        Groq,
+        Cerebras,
+        Together,
+        Fireworks,
+        DeepInfra,
+        Cohere,
+        Perplexity,
+        NVIDIA,
+        HuggingFace,
+        Bedrock,
+        Azure,
+        Vertex,
+        Cloudflare,
+        Replicate,
+        Ollama,
+        LMStudio,
         LlamaCpp,
         SelfHosted,
-        Acp,
-        Custom,
     )
 
 
 def default_provider() -> str:
     """Return the provider a session starts on unless told otherwise: the first listed."""
     return listings()[0].section
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ProviderInfo:
-    """Catalog metadata for one provider, without constructing it."""
-
-    name: str
-    display_name: str
-    category: ProviderCategory
-    models: tuple[str, ...]
 
 
 class ModelCatalog(SharedResources):
@@ -369,22 +384,6 @@ class ModelCatalog(SharedResources):
         self.factories = {name: self.factories[name] for name in dict.fromkeys(names)}
         return list(self.factories)
 
-    def provider_info(self) -> tuple[ProviderInfo, ...]:
-        """Return registration metadata without constructing any provider."""
-        registered = {listed.section: listed for listed in listings()}
-        items: list[ProviderInfo] = []
-        for name in self.factories:
-            listed = _registration(name, self.factories[name], registered)
-            items.append(
-                ProviderInfo(
-                    name=name,
-                    display_name=listed.display_name if listed is not None else name,
-                    category=listed.category if listed is not None else "other",
-                    models=listed.catalog_models() if listed is not None else (),
-                ),
-            )
-        return tuple(items)
-
     @override
     async def aclose(self) -> None:
         providers = [p for opened in self._opened.values() for p in opened.values()]
@@ -486,6 +485,73 @@ def cache_key(model: Model) -> str:
     return f"{model.provider.name}/{model.capability.model_id}"
 
 
+async def counterpart(
+    provider: Provider,
+    current: Model,
+    *,
+    ladder: Sequence[str] = ("utility", "everyday", "default", "best"),
+) -> str:
+    """Return what to ask ``provider`` for in place of ``current``'s model.
+
+    The model itself, where ``provider`` serves it. Else the role it fills
+    where it is, as itself or as its family's newest (``opus-4.6`` fills
+    Anthropic's ``default``, so OpenAI's ``default``, ``sol``, takes its
+    place); one filling several counts as the one nearest ``default``. A model
+    in no role takes the role whose model ``provider`` prices nearest it, and
+    one priced nowhere, ``default``. A role ``provider`` lacks is its nearest
+    one on ``ladder``, the cheaper on a tie.
+
+    Args:
+      provider: The provider switched to.
+      current: The model switched from.
+      ladder: The roles, cheapest first.
+
+    Returns:
+      name: A model id or a role, for ``provider[name]``.
+
+    Raises:
+      UnknownModelError: ``provider`` neither serves the model nor names one
+        for any role.
+
+    """
+    model_id = current.capability.model_id
+    # Asked, not looked for in its list: SelfHosted lists one model, serves any.
+    if await _filled(provider, (model_id,)):
+        return model_id
+    offered = await _filled(provider, ladder)
+    if not offered:
+        raise UnknownModelError(
+            f"{provider.name} names no model for any role, nor serves"
+            f" {model_id!r}; name one of its models.",
+        )
+    middle = ladder.index("default")
+    # Its family, as its own provider resolves it: ``opus-4.6`` holds ``opus``'s
+    # roles. A name with no version names no family there, and holds none.
+    family = model_id.rpartition("-")[0]
+    newest = (await _filled(current.provider, (family,))).get(family)
+    held = [
+        ladder.index(role)
+        for role, row in (await _filled(current.provider, ladder)).items()
+        if row.model_id == model_id or row == newest
+    ]
+    priced = {
+        ladder.index(role): price
+        for role, row in offered.items()
+        if (price := _reply_price(row)) > 0.0
+    }
+    price = _reply_price(current.capability)
+    if held:
+        tier = min(held, key=lambda at: (abs(at - middle), at))
+    elif price > 0.0 and priced:
+        tier = min(priced, key=lambda at: abs(math.log(priced[at] / price)))
+    else:
+        tier = middle
+    return min(
+        offered,
+        key=lambda role: (abs(ladder.index(role) - tier), ladder.index(role)),
+    )
+
+
 async def successor(
     build: Callable[[str], Model],
     name: str,
@@ -574,23 +640,18 @@ async def recall(
 def _apply(model: Model, tags: ModelTags) -> None:
     """Apply the effort, tier and choices ``tags`` name to ``model``; raise if unoffered."""
     capability = model.capability
-    settings = model.settings
+    choices: dict[ModelSettingName, object] = {}
     if tags.effort is not None:
-        settings = replace(settings, thinking_effort=tags.effort)
+        choices["thinking_effort"] = tags.effort
+    if tags.service_tier is not None:
+        choices["service_tier"] = tags.service_tier
     # ``ModelTags.parse`` admits only the choices a line spells.
     for name, typed in tags.choices.items():
         try:
-            settings = settings.with_value(name, capability.parse_value(name, typed))
+            choices[name] = capability.parse_value(name, typed)
         except ValueError as e:
             raise ValueError(f"{name.removeprefix('thinking_')}: {e}") from e
-    if tags.service_tier is not None:
-        capability.check(replace(settings, service_tier=tags.service_tier))
-        settings = capability.fit(
-            settings,
-            was=capability,
-            service_tier=tags.service_tier,
-        )
-    model.settings = settings
+    model.settings = capability.with_choices(model.settings, choices)
 
 
 async def _built(catalog: CatalogProtocol, line: str) -> Model:
@@ -633,35 +694,11 @@ class _SigningIn(Listed, Protocol):
         self,
         *,
         name: str,
-        resources: ProviderSharedResources,
+        resources: ProviderResources,
         account: str | None = None,
     ) -> Provider:
         """Return a provider the catalog knows as ``name``, signed in as ``account``."""
         ...
-
-
-def _registration(
-    name: str,
-    factory: ProviderFactory,
-    registered: Mapping[str, Listed],
-) -> Listed | None:
-    """Return metadata for a named registration without building its provider.
-
-    The default catalog resolves metadata by section name. Fixed catalogs may
-    rename a provider or wrap its class in ``partial``; in those cases the
-    factory itself is the only safe source of class-level metadata. Opaque
-    callables remain intentionally unknown.
-    """
-    listed = registered.get(name)
-    if listed is not None:
-        return listed
-    candidate = factory.func if isinstance(factory, partial) else factory
-    if all(
-        hasattr(candidate, attribute)
-        for attribute in ("display_name", "category", "catalog_models")
-    ):
-        return cast(Listed, candidate)
-    return None
 
 
 def _fixed(
@@ -696,3 +733,28 @@ def _abbreviates(short: str, name: str) -> bool:
     """Return whether ``short`` is ``name``'s letters in order, starting at its first."""
     letters = iter(name)
     return bool(short) and short[0] == name[:1] and all(c in letters for c in short)
+
+
+async def _filled(
+    provider: Provider,
+    names: Sequence[str],
+) -> dict[str, ModelCapability]:
+    """Return the model ``provider`` serves for each of ``names`` it serves one for."""
+    filled: dict[str, ModelCapability] = {}
+    for name in names:
+        try:
+            model = provider[name]
+        except UnknownModelError:
+            continue
+        filled[name] = model.capability
+        await model.aclose()
+    return filled
+
+
+def _reply_price(capability: ModelCapability) -> float:
+    """Return what a reply costs per unit at the standard tier today; 0 when unpriced."""
+    today = datetime.now(UTC).date()
+    try:
+        return capability.prices["auto", "smallcontext", today].response
+    except KeyError:
+        return 0.0

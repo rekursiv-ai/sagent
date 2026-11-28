@@ -2,7 +2,8 @@
 
 Typical usage example:
 
-  result = await WebSearch(session=FetchSession()).call(context, {"query": "python 3.14 release notes"})
+  streaming_result = WebSearch().call(context, {"query": "python 3.14 release notes"})
+  result = await settled(streaming_result)
 """
 
 from __future__ import annotations
@@ -15,20 +16,22 @@ import asyncio
 import re
 import time
 
-from wesearch.fetch import FetchSession, PolicyParams, Transport
+from wesearch.fetch import PolicyParams, Transport
 from wesearch.mcp.types import SearchParamsSchema
 from wesearch.search.render import format_result
 from wesearch.search.search import search
 from wesearch.search.types import SearchBackends, SearxngCategory
 from wesearch.types.errors import BotDetectionError
 
-from sagent.session.types import (
-    UncategorizedToolResult,
-    WebSearchResult,
-    WebSearchResults,
-)
+from sagent.journal.types import WebSearchHit, WebSearchResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import parse, schema_of
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -78,12 +81,9 @@ class WebSearch:
     description = (files(__package__) / "assets" / "websearch.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
-
-    session: FetchSession = field(repr=False)
-    """Connections, browser, and egress every search reuses; whoever made it closes it."""
 
     policy: PolicyParams = field(default_factory=PolicyParams)
     """How to fetch result pages when a call does not say."""
@@ -101,11 +101,11 @@ class WebSearch:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> WebSearchResults | UncategorizedToolResult:
+    ) -> ToolStreamingResult[WebSearchResult, WebSearchHit | str, str]:
         """Search for ``query``, scoped to the domains given.
 
         Args:
@@ -113,16 +113,26 @@ class WebSearch:
           arguments: What the model passed, as ``WebSearch.Arguments``.
 
         Returns:
-          result: The hits that fit in one result, or why there are none.
+          streaming_result: The hits that fit in one result, or why there are none.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[WebSearchResult, WebSearchHit | str, str]:
         a = parse(arguments, WebSearch.Arguments)
         # Only a bare hostname is spliced in, so a filter cannot carry query
         # syntax that widens the scope (``x.com -site:trusted.com``).
         hostname = re.compile(r"(?:\*\.)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?")
         for domain in (*a.allowed_domains, *a.blocked_domains):
             if not hostname.fullmatch(domain.strip()):
-                return _error(f"Not a hostname: {domain!r}.")
+                return ToolOutput(
+                    stderr=(f"Not a hostname: {domain!r}.",),
+                    result=WebSearchResult(exit_code=1),
+                )
         scoped = " ".join(
             (
                 a.query,
@@ -138,35 +148,42 @@ class WebSearch:
                 backend=a.backend,
                 categories=a.categories,
                 transport=a.transport or self.policy.transport,
-                session=self.session,
+                session=context.fetch_session,
             )
         except BotDetectionError as e:
             # The instance may say more than its class does, such as how long
             # a cooldown lasts on this IP.
             reason = str(e)
-            return _error(f"{reason} {e.guidance}" if reason != e.guidance else reason)
+            return ToolOutput(
+                stderr=(f"{reason} {e.guidance}" if reason != e.guidance else reason,),
+                result=WebSearchResult(exit_code=1),
+            )
         except (RuntimeError, ValueError) as e:
-            return _error(str(e))
+            return ToolOutput(stderr=(str(e),), result=WebSearchResult(exit_code=1))
         if not hits:
-            return UncategorizedToolResult(call_id="", content="(no results)")
+            return ToolOutput(
+                stdout=("(no results)",),
+                result=WebSearchResult(query=a.query),
+            )
+        # Title, URL, then the snippet plus the fields its category adds: a
+        # paper's DOI, a video's duration, a package's version.
         results = tuple(
-            WebSearchResult(
+            WebSearchHit(
                 url=hit.url,
                 title=hit.title,
-                # The snippet plus the fields its category adds: a paper's
-                # DOI, a video's duration, a package's version.
                 snippet=format_result(hit).partition("\n")[2],
             )
             for hit in hits
         )
         _, kept = context.fit(f"{r.title}\n{r.url}\n{r.snippet}\n\n" for r in results)
-        return WebSearchResults(
-            call_id="",
-            query=a.query,
-            duration_sec=time.monotonic() - started,
-            content=results[:kept],
+        shown = results[:kept]
+        return ToolOutput(
+            stdout=(
+                "\n\n".join(f"{r.title}\n{r.url}\n{r.snippet}" for r in shown),
+                *shown,
+            ),
+            result=WebSearchResult(
+                query=a.query,
+                duration_sec=time.monotonic() - started,
+            ),
         )
-
-
-def _error(message: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=message, is_error=True)

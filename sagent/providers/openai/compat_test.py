@@ -3,33 +3,39 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, override
 
-from treekle import json_dumps, json_loads
+from treekle import ReadError, json_dumps, json_loads
 
 import httpx2
 import pytest
 
+from sagent.journal.types import (
+    AssistantMessage,
+    Attachment,
+    Thinking,
+    UserMessage,
+)
 from sagent.model.exceptions import (
     AuthError,
     ContextOverflowError,
     DisconnectedError,
     OverloadedError,
     RateLimitedError,
+    UnknownModelError,
 )
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers import moonshot
-from sagent.providers.openai import chat, compat, token_count
-from sagent.providers.openai.compat import OpenAICompatible, OpenAIModel
-from sagent.providers.resources import SharedResources
-from sagent.providers.types import UsageWindow
-from sagent.session.types import (
-    AssistantMessage,
-    Attachment,
-    Thinking,
-    UserMessage,
+from sagent.providers.openai import chat, responses, token_count, wire
+from sagent.providers.openai.compat import (
+    OpenAICompatible,
+    OpenAIModel,
+    ResponsesCompatible,
 )
+from sagent.providers.resources import SharedResources
+from sagent.providers.table import ModelTable
+from sagent.providers.testing import paused_backoff
+from sagent.providers.types import UsageWindow
 
 
 if TYPE_CHECKING:
@@ -67,6 +73,31 @@ class _Renewing(_Vendor):
         return True
 
 
+class _CredentialProbe(_Vendor):
+    """Record what credentials the first request gives the gate and transport."""
+
+    def __init__(self, *, resources: SharedResources) -> None:
+        super().__init__(resources=resources)
+        self.issued_credentials: list[str] = []
+        self.gate_key_calls: list[tuple[str | None, Mapping[str, str] | None]] = []
+
+    @override
+    async def credentials(self) -> dict[str, str]:
+        credential = f"Bearer token-{len(self.issued_credentials)}"
+        self.issued_credentials.append(credential)
+        return {"authorization": credential}
+
+    @override
+    def gate_key(
+        self,
+        model: str | None,
+        *,
+        credentials: Mapping[str, str] | None,
+    ) -> str:
+        self.gate_key_calls.append((model, credentials))
+        return "probe"
+
+
 @pytest.fixture(autouse=True)
 def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("VENDOR_API_KEY", "sk-vendor")
@@ -75,13 +106,7 @@ def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def slept(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     """Record each backoff instead of waiting it out."""
-    waits: list[float] = []
-
-    async def sleep(delay_sec: float) -> None:
-        waits.append(delay_sec)
-
-    monkeypatch.setattr(compat, "asyncio", SimpleNamespace(sleep=sleep))
-    return waits
+    return paused_backoff(monkeypatch, wire)
 
 
 def _sse(*chunks: Mapping[str, object]) -> bytes:
@@ -201,6 +226,30 @@ async def test_closing_closes_only_resources_the_provider_made() -> None:
         assert not http.is_closed
 
 
+class _ResponsesVendor(ResponsesCompatible):
+    """A vendor serving the Responses protocol, as OpenAI, xAI and Azure do."""
+
+    section: ClassVar[str] = "moonshot"
+    package: ClassVar[ModuleType] = moonshot
+    url: ClassVar[str] = "https://api.vendor.test/v1"
+    key_variable: ClassVar[str] = "VENDOR_API_KEY"
+    temperature: ClassVar[float | None] = 0.5
+
+
+def test_a_responses_vendor_speaks_the_responses_protocol() -> None:
+    vendor = _ResponsesVendor()
+    model = vendor["default"]
+
+    assert vendor.path == "/responses"
+    assert vendor.encode(_REQUEST, model=model) == responses.encode(
+        _REQUEST,
+        capability=model.capability,
+        settings=model.settings,
+        temperature=0.5,
+    )
+    assert isinstance(vendor.reader(model=model), responses.StreamReader)
+
+
 @pytest.mark.asyncio
 async def test_stream_posts_the_request_and_yields_text_then_the_response() -> None:
     server = _Server(replies=[_ok()])
@@ -267,6 +316,69 @@ async def test_each_reply_updates_the_accounts_windows() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_reply_with_none_remaining_holds_the_account_before_a_429(
+    slept: list[float],
+) -> None:
+    spent = {"x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "20s"}
+    server = _Server(replies=[_ok(headers=spent), _ok()])
+    async with _Served(server) as shared:
+        vendor = _Vendor(resources=shared)
+        await _stream(vendor["default"])
+        assert slept == []
+        await _stream(vendor["default"])
+    # The second call waited out the window before it sent; no 429 was needed.
+    assert slept == [pytest.approx(20.0)]
+    assert len(server.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_headers", [False, True])
+async def test_a_quota_recheck_reaches_the_server_and_does_not_reuse_old_usage(
+    slept: list[float],
+    fresh_headers: bool,
+) -> None:
+    spent = {
+        "x-codex-primary-window-minutes": "10080",
+        "x-codex-primary-used-percent": "100",
+        "x-codex-primary-reset-after-seconds": "432000",
+    }
+    fresh = {**spent, "x-codex-primary-used-percent": "25"} if fresh_headers else {}
+    server = _Server(replies=[_ok(headers=spent), _ok(headers=fresh), _ok()])
+    async with _Served(server) as shared:
+        model = _Vendor(resources=shared)["default"]
+        await _stream(model)
+        with pytest.raises(RateLimitedError, match="cooling down"):
+            await _stream(model)
+        await _stream(model, replace(_REQUEST, recheck_quota=True))
+        await _stream(model)
+    assert len(server.requests) == 3
+    assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_a_quota_recheck_that_is_still_limited_restores_the_hold(
+    slept: list[float],
+) -> None:
+    limited = _failed(429, "Spent", headers={"retry-after": "432000"})
+    server = _Server(
+        replies=[
+            limited,
+            _failed(429, "Still spent", headers={"retry-after": "432000"}),
+        ],
+    )
+    async with _Served(server) as shared:
+        model = _Vendor(resources=shared)["default"]
+        with pytest.raises(RateLimitedError, match="Spent"):
+            await _stream(model)
+        with pytest.raises(RateLimitedError, match="Still spent"):
+            await _stream(model, replace(_REQUEST, recheck_quota=True))
+        with pytest.raises(RateLimitedError, match="cooling down"):
+            await _stream(model)
+    assert len(server.requests) == 2
+    assert slept == []
+
+
+@pytest.mark.asyncio
 async def test_an_error_reply_raises_what_it_means(slept: list[float]) -> None:
     server = _Server(
         replies=[
@@ -318,6 +430,99 @@ async def test_a_short_failure_before_the_first_event_is_retried(
 
 
 @pytest.mark.asyncio
+async def test_events_retry_by_default_and_override_caller_accept(
+    slept: list[float],
+) -> None:
+    server = _Server(replies=[_failed(503, "Busy"), _ok()])
+    async with _Served(server) as shared:
+        events = [
+            event
+            async for event in _Vendor(resources=shared).events(
+                body={},
+                model="default",
+                headers={"accept": "application/json"},
+            )
+        ]
+    assert len(events) == len(_said("Hello"))
+    assert len(server.requests) == 2
+    assert [request.headers["accept"] for request in server.requests] == [
+        "text/event-stream",
+        "text/event-stream",
+    ]
+    assert slept == [0.5]
+
+
+@pytest.mark.asyncio
+async def test_events_reuses_first_credentials_for_gate_and_request() -> None:
+    server = _Server(replies=[_ok()])
+    async with _Served(server) as shared:
+        provider = _CredentialProbe(resources=shared)
+        events = [
+            event
+            async for event in provider.events(
+                body={},
+                model="default",
+                headers={},
+                retry=False,
+            )
+        ]
+    assert len(events) == len(_said("Hello"))
+    assert provider.issued_credentials == ["Bearer token-0"]
+    assert provider.gate_key_calls == [
+        ("default", {"authorization": "Bearer token-0"}),
+    ]
+    assert len(server.requests) == 1
+    assert server.requests[0].headers["authorization"] == "Bearer token-0"
+
+
+@pytest.mark.asyncio
+async def test_events_default_does_not_recheck_a_cached_quota_hold(
+    slept: list[float],
+) -> None:
+    limited = _failed(429, "Spent", headers={"retry-after": "432000"})
+    server = _Server(replies=[limited, _ok()])
+    async with _Served(server) as shared:
+        provider = _Vendor(resources=shared)
+        with pytest.raises(RateLimitedError, match="Spent"):
+            [
+                event
+                async for event in provider.events(
+                    body={},
+                    model="default",
+                    headers={},
+                    retry=False,
+                )
+            ]
+        with pytest.raises(RateLimitedError, match="cooling down"):
+            [
+                event
+                async for event in provider.events(
+                    body={},
+                    model="default",
+                    headers={},
+                    retry=False,
+                )
+            ]
+    assert len(server.requests) == 1
+    assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_a_request_can_forbid_unpriced_transport_retries(
+    slept: list[float],
+) -> None:
+    server = _Server(replies=[_failed(503, "Busy"), _ok()])
+    async with _Served(server) as shared:
+        with pytest.raises(OverloadedError, match="Busy"):
+            await _stream(
+                _Vendor(resources=shared)["default"],
+                replace(_REQUEST, retry=False),
+            )
+    assert len(server.requests) == 1
+    assert slept == []
+
+
+@pytest.mark.asyncio
 async def test_retrying_stops_after_five_attempts(slept: list[float]) -> None:
     server = _Server(replies=[_failed(503, "Busy")] * 5)
     async with _Served(server) as shared:
@@ -325,6 +530,39 @@ async def test_retrying_stops_after_five_attempts(slept: list[float]) -> None:
             await _stream(_Vendor(resources=shared)["default"])
     assert len(server.requests) == 5
     assert slept == [0.5, 1.0, 2.0, 4.0]
+
+
+@pytest.mark.asyncio
+async def test_thirty_seconds_is_still_short_enough_to_wait_out_here(
+    slept: list[float],
+) -> None:
+    server = _Server(
+        replies=[_failed(429, "Slow", headers={"retry-after": "30"}), _ok()],
+    )
+    async with _Served(server) as shared:
+        await _stream(_Vendor(resources=shared)["default"])
+    assert slept == [30.0]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_is_not_a_json_object_is_refused() -> None:
+    server = _Server(replies=[httpx2.Response(200, content=b"[42]")])
+    async with _Served(server) as shared:
+        with pytest.raises(ReadError):
+            await _Vendor(resources=shared).reply("/things", body={}, headers={})
+
+
+def test_a_reply_s_reasoning_goes_back_under_the_vendor_s_field() -> None:
+    vendor = _Vendor()
+    kimi = vendor["default"]
+    asked = Request(
+        records=(
+            UserMessage(content="hi"),
+            Thinking(content="Hmm."),
+            AssistantMessage(content="Hello"),
+        ),
+    )
+    assert "reasoning_content" in json_dumps(vendor.encode(asked, model=kimi))
 
 
 @pytest.mark.asyncio
@@ -502,6 +740,112 @@ def test_an_attachment_is_billed_by_openai_s_formula() -> None:
         attached,
         capability=model.capability,
     )
+
+
+class _Dialect(_Vendor):
+    """An endpoint whose authentication and token limit spellings differ."""
+
+    max_tokens_field: ClassVar[str] = "max_tokens"
+    base_url_variable: ClassVar[str] = "VENDOR_BASE_URL"
+    key_header: ClassVar[str] = "api-key"
+    key_prefix: ClassVar[str] = ""
+
+
+@pytest.mark.asyncio
+async def test_endpoint_configuration_is_explicit_then_environment_then_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VENDOR_BASE_URL", "https://configured.test/v1")
+    assert await _Dialect().endpoint() == "https://configured.test/v1"
+    assert await _Dialect(base_url="http://box/v1").endpoint() == "http://box/v1"
+    monkeypatch.delenv("VENDOR_BASE_URL")
+    assert await _Dialect().endpoint() == _Dialect.url
+
+
+@pytest.mark.asyncio
+async def test_dialects_authentication_and_token_cap_reach_the_transport() -> None:
+    server = _Server(replies=[_ok()])
+    async with _Served(server) as shared:
+        provider = _Dialect(resources=shared)
+        await _stream(provider["default"])
+    (sent,) = server.requests
+    assert sent.headers["api-key"] == "sk-vendor"
+    assert "authorization" not in sent.headers
+    body = _body(sent)
+    assert (
+        body["max_tokens"] == provider["default"].capability.limits.max_response_tokens
+    )
+    assert "max_completion_tokens" not in body
+
+
+class _Opaque(_Vendor):
+    """A chat endpoint that needs its sealed reasoning blocks back."""
+
+    reasoning_details_field: ClassVar[str] = "reasoning_details"
+
+
+class _Blocks(_Vendor):
+    """A chat endpoint with thinking inside content blocks."""
+
+    reasoning_content_blocks: ClassVar[bool] = True
+
+
+def test_opaque_reasoning_round_trips_only_to_its_model() -> None:
+    provider = _Opaque()
+    model = provider["default"]
+    reader = provider.reader(model=model)
+    detail = {"type": "reasoning.encrypted", "id": "r", "data": "sealed", "index": 0}
+    reader.feed({"choices": [{"delta": {"reasoning_details": [detail]}}]})
+    reader.feed({"choices": [{"finish_reason": "stop"}]})
+    response = reader.response()
+    request = Request(records=response.records)
+    body = provider.encode(request, model=model)
+    assert body["messages"] == [
+        {"role": "assistant", "content": None, "reasoning_details": [detail]},
+    ]
+    other = provider.encode(request, model=provider["utility"])
+    assert other["messages"] == []
+
+
+def test_native_thinking_blocks_round_trip_with_the_answer() -> None:
+    provider = _Blocks()
+    model = provider["default"]
+    reader = provider.reader(model=model)
+    thought = {"type": "thinking", "thinking": [{"type": "text", "text": "Hmm"}]}
+    reader.feed({"choices": [{"delta": {"content": [thought]}}]})
+    reader.feed({"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]})
+    body = provider.encode(Request(records=reader.response().records), model=model)
+    assert body["messages"] == [
+        {"role": "assistant", "content": [thought, {"type": "text", "text": "Hi"}]},
+    ]
+
+
+def test_empty_catalog_requires_caller_models_without_changing_other_instances() -> (
+    None
+):
+    vendor = _Vendor(models=ModelTable(rows=()))
+    assert list(vendor) == []
+    with pytest.raises(UnknownModelError, match="models=ModelTable"):
+        vendor["default"]
+    assert list(_Vendor())
+
+
+def test_custom_catalog_overrides_lookup_and_iteration_without_changing_defaults() -> (
+    None
+):
+    row = replace(
+        _Vendor.models()["default"],
+        model_id="private-1.0",
+        wire_model_id="deployment",
+    )
+    table = ModelTable(rows=(row,), roles={"default": "private-1.0"})
+    vendor = _Vendor(models=table)
+    assert list(vendor) == ["private-1.0"]
+    assert vendor["default"].capability is row
+    assert vendor["deployment"].capability is row
+    assert vendor["default"].provider is vendor
+    assert _Vendor()["default"].capability.model_id == "kimi-3.0"
+    assert "private-1.0" not in _Vendor.models()
 
 
 if __name__ == "__main__":

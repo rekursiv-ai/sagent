@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import pairwise
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
@@ -13,13 +14,31 @@ import base64
 import io
 
 from PIL import Image
-from treekle import PlainTree, from_plain
+from treekle import PlainTree, ReadError, from_plain
 
 import pypdfium2 as pdfium
 import pytest
 
 from sagent.agent.agent import Agent
 from sagent.agent.agents_md import AgentsMdConfig
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    Attachment,
+    ContextClear,
+    ContextCompaction,
+    ContextState,
+    IncompleteRecord,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    TokenUsage,
+    ToolCall,
+    ToolMessage,
+    UncategorizedRecord,
+    UncategorizedToolResult,
+    UserMessage,
+)
 from sagent.model.capability import ModelLimits, ModelSettings, PruningPolicy
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
@@ -36,33 +55,21 @@ from sagent.model.types import Request, TextChunk
 from sagent.providers.anthropic import wire
 from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.types import UsageWindow
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AssistantMessage,
-    Attachment,
-    ContextClear,
-    ContextState,
-    IncompleteRecord,
-    SystemMessage,
-    Thinking,
-    TokenUsage,
-    ToolCall,
-    TurnContext,
-    UncategorizedRecord,
-    UncategorizedToolResult,
-    UserMessage,
-)
 from sagent.tools.display import ToolDisplay
+from sagent.tools.types import (
+    ToolContext,
+    ToolOutput,
+    ToolStreamingResult,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
-    from pathlib import Path
 
+    from sagent.journal.types import SessionRecord
     from sagent.model.capability import ModelCapability, ThinkingBudget
     from sagent.model.cost import ServiceTier
-    from sagent.session.types import SessionRecord
-    from sagent.tools.types import ToolContext
 
 
 def _model(
@@ -137,13 +144,23 @@ class _Echo:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[UncategorizedToolResult, object, object]:
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[UncategorizedToolResult, object, object]:
         del context
-        return UncategorizedToolResult(call_id="", content=str(arguments.get("text")))
+        return ToolOutput(
+            stdout=(str(arguments.get("text")),),
+            result=UncategorizedToolResult(),
+        )
 
 
 def test_encode_names_the_vendor_id_and_streams() -> None:
@@ -265,8 +282,18 @@ def test_records_of_one_role_share_one_message() -> None:
             UserMessage(content="go"),
             ToolCall(call_id="a", name="Echo", arguments={"text": "1"}),
             ToolCall(call_id="b", name="Echo", arguments={"text": "2"}),
-            UncategorizedToolResult(call_id="a", content="1"),
-            UncategorizedToolResult(call_id="b", content="2"),
+            ToolMessage(
+                call_id="a",
+                state="done",
+                stdout=("1",),
+                result=UncategorizedToolResult(),
+            ),
+            ToolMessage(
+                call_id="b",
+                state="done",
+                stdout=("2",),
+                result=UncategorizedToolResult(),
+            ),
             UserMessage(content="next"),
         ],
     )
@@ -285,8 +312,18 @@ def test_tool_ids_are_renamed_consistently_within_a_request() -> None:
             UserMessage(content="go"),
             ToolCall(call_id="fc_1", name="Echo", arguments={"text": "x"}),
             ToolCall(call_id="fc_2", name="Echo"),
-            UncategorizedToolResult(call_id="fc_2", content="b"),
-            UncategorizedToolResult(call_id="fc_1", content="a"),
+            ToolMessage(
+                call_id="fc_2",
+                state="done",
+                stdout=("b",),
+                result=UncategorizedToolResult(),
+            ),
+            ToolMessage(
+                call_id="fc_1",
+                state="done",
+                stdout=("a",),
+                result=UncategorizedToolResult(),
+            ),
         ],
     )
     calls, results = _blocks(messages[1]), _blocks(messages[2])
@@ -297,14 +334,36 @@ def test_tool_ids_are_renamed_consistently_within_a_request() -> None:
     assert [r["tool_use_id"] for r in results] == ["toolu_1", "toolu_0"]
 
 
+def test_a_turn_s_tool_results_come_before_anything_else_said_on_the_user_side() -> (
+    None
+):
+    """The API refuses text before a tool_result in the turn after the calls."""
+    messages = _messages(
+        [
+            UserMessage(content="go"),
+            ToolCall(call_id="a", name="Echo"),
+            SystemMessage(content="later", subtype="nudge"),
+            ToolMessage(call_id="a", state="done", stdout=("ok",)),
+            UserMessage(content="and?"),
+        ],
+    )
+    kinds = [block["type"] for block in _blocks(messages[2])]
+    assert kinds == ["tool_result", "text", "text"]
+
+
 def test_a_tool_result_carries_its_error_flag_and_its_text() -> None:
     messages = _messages(
         [
             UserMessage(content="go"),
             ToolCall(call_id="a", name="Echo"),
             ToolCall(call_id="b", name="Echo"),
-            UncategorizedToolResult(call_id="a", content="boom", is_error=True),
-            UncategorizedToolResult(call_id="b"),
+            ToolMessage(
+                call_id="a",
+                state="done",
+                stdout=("boom",),
+                result=UncategorizedToolResult(exit_code=1),
+            ),
+            ToolMessage(call_id="b", state="done", result=UncategorizedToolResult()),
         ],
     )
     failed, empty = _blocks(messages[2])
@@ -329,8 +388,8 @@ def test_a_harness_note_rides_the_user_side_as_a_reminder() -> None:
             SystemMessage(content="Saved."),
             SystemMessage(content=None),
             SystemMessage(content=""),
-            TurnContext(cwd="/work", model="opus"),
-            TurnContext(),
+            SessionContext(cwd=Path("/work"), model="opus"),
+            SessionContext(),
             AssistantMessage(content="ok"),
         ],
     )
@@ -359,14 +418,28 @@ def test_a_harness_note_rides_the_user_side_as_a_reminder() -> None:
     ]
 
 
+def test_a_person_who_is_not_the_session_s_user_is_named_as_an_agent_is() -> None:
+    messages = _messages(
+        [
+            UserMessage(sender="bob", content="hi"),
+            UserMessage(content="mine"),
+            AssistantMessage(content="ok"),
+        ],
+    )
+    assert messages[0]["content"] == [
+        {"type": "text", "text": "[from user bob]: hi"},
+        {"type": "text", "text": "mine"},
+    ]
+
+
 def test_an_agents_message_is_the_user_side_naming_its_sender() -> None:
     png = _png(2, 2)
     messages = _messages(
         [
-            AgentToAgentMessage(sender="lead", content="status?"),
-            AgentToAgentMessage(content="unsigned"),
-            AgentToAgentMessage(),
-            AgentToAgentMessage(
+            AgentMessage(sender="lead", content="status?"),
+            AgentMessage(content="unsigned"),
+            AgentMessage(),
+            AgentMessage(
                 sender="lead",
                 attachments=(Attachment(mime_descriptor="image/png", data=png),),
             ),
@@ -411,11 +484,12 @@ def test_signed_thinking_returns_with_its_signature_and_sealed_stays_sealed() ->
         Thinking(content="unsigned"),
         Thinking(summary="summary only"),
         # OpenAI's Responses API seals its reasoning beside its reasoning id.
-        Thinking(encrypted="gAAAA-openai", extra={"reasoning_id": "rs_1"}),
+        Thinking(encrypted="gAAAA-openai", reasoning_id="rs_1"),
+        Thinking(encrypted="gAAAA-codex", reasoning_id=""),
         Thinking(
             content="visible",
             encrypted="gAAAA-openai",
-            extra={"reasoning_id": "rs_2"},
+            reasoning_id="rs_2",
         ),
     ],
 )
@@ -456,7 +530,12 @@ def test_a_context_clear_sends_its_summary_then_its_history() -> None:
                 history=(
                     UserMessage(content="a"),
                     ToolCall(call_id="fc_9", name="Echo"),
-                    UncategorizedToolResult(call_id="fc_9", content="b"),
+                    ToolMessage(
+                        call_id="fc_9",
+                        state="done",
+                        stdout=("b",),
+                        result=UncategorizedToolResult(),
+                    ),
                 ),
             ),
             ToolCall(call_id="fc_9", name="Echo"),
@@ -585,12 +664,27 @@ def test_a_fixed_budget_never_falls_below_the_api_floor() -> None:
     }
 
 
+def test_no_budget_turns_thinking_off() -> None:
+    # Omitting ``thinking`` leaves Claude 5 models thinking adaptively; only
+    # ``disabled`` stops it, and it takes no ``display``.
+    _, settings = _model()
+    settings = replace(settings, thinking_budget="none", thinking_output="text")
+    body, betas = _encode([UserMessage(content="q")], settings=settings)
+    assert body["thinking"] == {"type": "disabled"}
+    assert "context-management-2025-06-27" not in betas
+
+
 def test_effort_is_sent_as_output_config() -> None:
     _, settings = _model()
     settings = replace(settings, thinking_budget="none", thinking_effort="high")
     body, _ = _encode([UserMessage(content="q")], settings=settings)
     assert body["output_config"] == {"effort": "high"}
-    assert "thinking" not in body
+    # A model that takes no effort (the 4.5 Sonnet and Haiku) is told none.
+    body, _ = _encode(
+        [UserMessage(content="q")],
+        settings=replace(settings, thinking_effort="none"),
+    )
+    assert "output_config" not in body
 
 
 @pytest.mark.parametrize(
@@ -799,7 +893,12 @@ def test_attachments_ride_user_messages_and_tool_results() -> None:
         [
             UserMessage(content="see", attachments=(image,)),
             ToolCall(call_id="a", name="Echo"),
-            UncategorizedToolResult(call_id="a", attachments=(image,)),
+            ToolMessage(
+                call_id="a",
+                state="done",
+                stdout=(image,),
+                result=UncategorizedToolResult(),
+            ),
         ],
     )
     assert [b["type"] for b in _blocks(messages[0])] == ["text", "image"]
@@ -858,7 +957,7 @@ async def test_each_request_repeats_the_last_and_a_child_repeats_its_parent(
     parent = Agent(
         model=parent_model["scripted"],
         tools=tools,
-        cwd=tmp_path,
+        tool_context=ToolContext(cwd=tmp_path),
         system_prompt="S",
         agents_md=config,
     )
@@ -866,7 +965,7 @@ async def test_each_request_repeats_the_last_and_a_child_repeats_its_parent(
         model=child_model["scripted"],
         tools=tools,
         allowed=["Echo"],
-        cwd=tmp_path,
+        tool_context=ToolContext(cwd=tmp_path),
         system_prompt="S",
         agents_md=config,
     )
@@ -918,6 +1017,15 @@ async def test_events_gather_data_lines_until_a_blank_line(
     ]
 
 
+@pytest.mark.parametrize("ending", [(), ("",)], ids=["unterminated", "terminated"])
+@pytest.mark.asyncio
+async def test_an_event_that_is_not_an_object_is_an_error(
+    ending: tuple[str, ...],
+) -> None:
+    with pytest.raises(ReadError):
+        _ = [event async for event in wire.events(_lines("data: [1]", *ending))]
+
+
 def _start(**usage: object) -> dict[str, object]:
     return {"type": "message_start", "message": {"usage": usage}}
 
@@ -958,6 +1066,14 @@ def test_text_streams_as_chunks_and_finishes_as_one_message() -> None:
     assert chunks == [TextChunk(text="Good"), TextChunk(text="bye")]
     response = reader.response()
     assert response.records == (AssistantMessage(content="Goodbye"),)
+    # Text after a record names that record's successor.
+    later, _ = _read(
+        _start(),
+        _block(0, type="thinking"),
+        _block(1, type="text"),
+        _delta(1, type="text_delta", text="next"),
+    )
+    assert later == [TextChunk(text="next", record=1)]
     assert response.stop_reason == "end_turn"
     assert response.tokens == TokenCount(request=10, response=5)
 
@@ -967,6 +1083,26 @@ def test_the_stop_reason_is_empty_until_the_model_says() -> None:
     assert reader.stop_reason == ""
     reader.feed(_stop("max_tokens"))
     assert reader.stop_reason == "max_tokens"
+
+
+def test_a_refusal_keeps_its_category_and_explanation() -> None:
+    details = {
+        "type": "refusal",
+        "category": "reasoning_extraction",
+        "explanation": "Blocked.",
+    }
+    _, refused = _read(
+        _start(),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "refusal", "stop_details": details},
+            "usage": {},
+        },
+    )
+    _, bare = _read(_start(), _stop("refusal"))
+
+    assert refused.response().stop_details == "reasoning_extraction: Blocked."
+    assert bare.response().stop_details == ""
 
 
 def test_thinking_streams_as_reasoning_and_keeps_its_signature() -> None:
@@ -992,6 +1128,51 @@ def test_thinking_streams_as_reasoning_and_keeps_its_signature() -> None:
         Thinking(content="unsigned"),
         Thinking(encrypted="sealed"),
     )
+
+
+def test_a_compaction_block_streams_whole_as_the_summary() -> None:
+    """As measured: the block starts whole, with no deltas, and stops the reply."""
+    block = {"type": "compaction", "content": "The user asked.", "signature": "s"}
+    chunks, reader = _read(
+        _start(),
+        _block(0, **block),
+        {"type": "content_block_stop", "index": 0},
+        _stop("compaction"),
+    )
+    response = reader.response()
+    assert (chunks, response.records, response.stop_reason) == ([], (), "compaction")
+    assert response.summary == block
+
+
+def test_a_summarize_request_asks_the_api_for_its_summary() -> None:
+    opus, settings = _model()
+    body, betas = wire.encode(
+        Request(records=(UserMessage(content="q"),), summarize=True),
+        capability=opus,
+        settings=settings,
+        system=[],
+    )
+    assert body["compaction"] == {"type": "summarize"}
+    assert "compact-2026-09-04" in betas
+    assert "context_management" not in body
+
+
+def test_a_provider_summary_returns_first_as_its_own_block() -> None:
+    block = {"type": "compaction", "content": "The user asked.", "signature": "s"}
+    summary = ContextCompaction(
+        summary="The user asked.",
+        provider="anthropic",
+        block=block,
+        replaces="x",
+    )
+    _, betas = _encode([summary, UserMessage(content="next")])
+    assert "compact-2026-09-04" in betas
+    messages = _messages([summary, Thinking(content="t", encrypted="sig")])
+    assert messages[0]["role"] == "assistant"
+    assert _blocks(messages[0])[:2] == [
+        block,
+        {"type": "thinking", "thinking": "t", "signature": "sig"},
+    ]
 
 
 def test_a_tool_call_gathers_its_argument_json() -> None:
@@ -1097,6 +1278,16 @@ def test_an_empty_usage_counts_nothing() -> None:
     assert reader.response().tokens == TokenCount()
 
 
+def test_a_reply_without_events_has_no_records_or_usage() -> None:
+    _, reader = _read()
+
+    response = reader.response()
+
+    assert response.records == ()
+    assert response.tokens == TokenCount()
+    assert response.stop_reason == ""
+
+
 @pytest.mark.parametrize(
     ("speed", "served"),
     [("fast", "priority"), ("standard", "auto")],
@@ -1115,6 +1306,27 @@ def test_a_reply_is_billed_at_the_speed_it_was_served(
     today = datetime.now(UTC).date()
     assert response.spend == capability.prices[served, tokens.prompt, today] * tokens
     assert response.spend.request == (8.0 if speed == "fast" else 4.0)
+
+
+class _Evening:
+    """Stands in for ``datetime``: 6 October in the evening here, 7 October in UTC."""
+
+    @classmethod
+    def now(cls, tz: object = None) -> datetime:
+        if tz is UTC:
+            return datetime(2026, 10, 7, 1, tzinfo=UTC)
+        return datetime(2026, 10, 6, 18)  # noqa: DTZ001 -- the local wall clock.
+
+
+def test_a_reply_is_billed_at_the_card_of_its_utc_date(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The vendor dates its cards in UTC; sonnet-5.5's cache reads halved on 7 October."""
+    monkeypatch.setattr(wire, "datetime", _Evening)
+    capability, settings = _model("sonnet-5.5")
+    reader = wire.StreamReader(capability=capability, settings=settings)
+    reader.feed(_start(cache_read_input_tokens=1_000_000))
+    assert reader.response().spend.cache_read == 0.1
 
 
 def _error(kind: str, message: str) -> dict[str, object]:
@@ -1202,6 +1414,25 @@ def test_a_rejection_citing_another_policy_is_not_a_refusal(message: str) -> Non
 )
 def test_an_empty_account_is_billing_even_as_a_429(message: str) -> None:
     error = wire.to_exception(429, body=_error("rate_limit_error", message))
+    assert isinstance(error, BillingError)
+    assert str(error) == message
+
+
+def test_a_spent_monthly_cap_is_billing_not_a_rate_limit() -> None:
+    # Retrying it, as a rate limit would be, fails until the month turns.
+    message = (
+        "You have reached your API usage limits: your organization has crossed"
+        " its monthly API usage threshold. You will regain access on 2026-12-01."
+    )
+    body = {
+        "type": "error",
+        "error": {
+            "type": "rate_limit_error",
+            "message": message,
+            "details": {"error_code": "enforced_spend_limit_reached"},
+        },
+    }
+    error = wire.to_exception(429, body=body, headers={})
     assert isinstance(error, BillingError)
     assert str(error) == message
 
@@ -1477,8 +1708,32 @@ def test_utilization_is_clamped_to_a_fraction(raw: str, utilization: float) -> N
         {"anthropic-ratelimit-unified-status": "rejected"},
     ],
 )
-def test_an_api_key_reply_reports_no_window(headers: dict[str, str]) -> None:
+def test_a_reply_with_no_bucket_reports_no_window(headers: dict[str, str]) -> None:
     assert wire.rate_limits(headers) == ()
+
+
+def test_an_api_keys_buckets_are_windows_spent_when_none_remain() -> None:
+    windows = wire.rate_limits(
+        {
+            "anthropic-ratelimit-requests-limit": "4000",
+            "anthropic-ratelimit-requests-remaining": "0",
+            "anthropic-ratelimit-requests-reset": "2026-11-06T21:00:30Z",
+            "anthropic-ratelimit-tokens-limit": "2000000",
+            "anthropic-ratelimit-tokens-remaining": "1500000",
+            "anthropic-ratelimit-tokens-reset": "not a time",
+            "anthropic-ratelimit-output-tokens-remaining": "7",
+        },
+    )
+    assert windows == (
+        UsageWindow(
+            label="requests",
+            utilization=1.0,
+            resets_at=datetime(2026, 11, 6, 21, 0, 30, tzinfo=UTC).timestamp(),
+            blocked=True,
+        ),
+        UsageWindow(label="tokens", utilization=0.25),
+        UsageWindow(label="output-tokens"),
+    )
 
 
 def test_fields_a_reply_leaves_out_read_as_empty() -> None:

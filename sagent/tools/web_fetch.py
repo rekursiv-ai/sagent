@@ -5,7 +5,7 @@ extractor; a POST may have effects, so it is never replayed.
 
 Typical usage example:
 
-  result = await WebFetch(session=FetchSession()).call(context, {"url": "https://peps.python.org/pep-0008/"})
+  result = await settled(WebFetch().call(context, {"url": "https://peps.python.org/pep-0008/"}))
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import ipaddress
 import time
 
 from treekle import PlainTree, mutable
-from wesearch.fetch import Extractor, FetchSession, PolicyParams, Transport
+from wesearch.fetch import Extractor, PolicyParams, Transport
 from wesearch.mcp.types import FetchBodyParamsSchema, FetchMethod
 from wesearch.types.errors import BotDetectionError, FetchError
 from wesearch.types.params import NO_BODY
@@ -29,10 +29,16 @@ from wesearch.web import fetch_web
 
 import cachetools
 
-from sagent.session.types import UncategorizedToolResult, WebFetchResult
+from sagent.journal.types import WebFetchResult
 from sagent.tools.command_analyzer import Invocation, replaceable
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import parse, schema_of
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -75,12 +81,9 @@ class WebFetch:
     description = (files(__package__) / "assets" / "webfetch.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
-
-    session: FetchSession = field(repr=False)
-    """Connections, browser, and egress every fetch reuses; whoever made it closes it."""
 
     policy: PolicyParams = field(default_factory=PolicyParams)
     """How to fetch when a call does not say."""
@@ -154,11 +157,11 @@ class WebFetch:
             private = host == "localhost" or host.endswith((".local", ".internal"))
         return None if private else {"url": urls[0]}
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> WebFetchResult | UncategorizedToolResult:
+    ) -> ToolStreamingResult[WebFetchResult, str, str]:
         """Fetch ``url`` and extract its text.
 
         A POST carries ``json`` or ``form``, never both; a GET carries neither.
@@ -168,9 +171,16 @@ class WebFetch:
           arguments: What the model passed, as ``WebFetch.Arguments``.
 
         Returns:
-          result: The page's text, or why it could not be fetched.
+          streaming_result: The page's text, or why it could not be fetched.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[WebFetchResult, str, str]:
         # A model writes "get" as readily as "GET".
         method = arguments.get("method")
         if isinstance(method, str):
@@ -178,9 +188,15 @@ class WebFetch:
         a = parse(arguments, WebFetch.Arguments)
         has_body = a.json is not None or a.form is not None
         if a.method == "GET" and has_body:
-            return _error("'json' and 'form' require method='POST'.")
+            return ToolOutput(
+                stderr=("'json' and 'form' require method='POST'.",),
+                result=WebFetchResult(exit_code=1),
+            )
         if a.json is not None and a.form is not None:
-            return _error("'json' and 'form' are mutually exclusive.")
+            return ToolOutput(
+                stderr=("'json' and 'form' are mutually exclusive.",),
+                result=WebFetchResult(exit_code=1),
+            )
         policy = replace(
             self.policy,
             transport=a.transport or self.policy.transport,
@@ -198,14 +214,20 @@ class WebFetch:
                     json_body=NO_BODY if a.json is None else mutable(a.json),
                     form_body=None if a.form is None else dict(a.form),
                     policy=policy,
-                    session=self.session,
+                    session=context.fetch_session,
                 )
             except BotDetectionError as e:
                 # Which block it was decides the remedy: Cloudflare, a
                 # puzzle, or Google's /sorry page.
-                return _error(e.explain(a.url))
+                return ToolOutput(
+                    stderr=(e.explain(a.url),),
+                    result=WebFetchResult(exit_code=1),
+                )
             except (FetchError, ValueError, OSError) as e:
-                return _error(f"Fetch failed: {e}")
+                return ToolOutput(
+                    stderr=(f"Fetch failed: {e}",),
+                    result=WebFetchResult(exit_code=1),
+                )
             text = fetched.text
             if a.method == "GET":
                 self._cache[key] = text
@@ -214,14 +236,11 @@ class WebFetch:
         body, kept = context.fit(lines, reserve=len(note))
         if kept < len(lines):
             body += f"\n... ({len(lines) - kept:,} more lines omitted)"
-        return WebFetchResult(
-            call_id="",
-            url=a.url,
-            content=body,
-            duration_sec=time.monotonic() - started,
-            size=len(text),
+        return ToolOutput(
+            stdout=(body,),
+            result=WebFetchResult(
+                url=a.url,
+                duration_sec=time.monotonic() - started,
+                size=len(text),
+            ),
         )
-
-
-def _error(message: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=message, is_error=True)

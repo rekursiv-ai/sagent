@@ -8,7 +8,8 @@ Typical usage example:
   body = encode(request, capability=c, settings=s)   # POST to /responses
   reader = StreamReader(capability=c, settings=s)
   async for event in wire.events(response.aiter_lines()):
-      chunk = reader.feed(event)                      # New text, to show at once.
+      for chunk in reader.feed(event):                # New text, to show at once.
+          ...
   reader.response()                                   # The records and their cost.
 """
 
@@ -26,20 +27,26 @@ from treekle import (
     mutable,
 )
 
+from sagent.journal.types import (
+    AssistantMessage,
+    ContextCompaction,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+)
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import DisconnectedError
 from sagent.model.types import Response, TextChunk
 from sagent.providers.openai import wire
-from sagent.session.types import AssistantMessage, Thinking, ToolCall, ToolResult
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from sagent.journal.types import Attachment, SessionRecord
     from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
     from sagent.model.cost import ServiceTier, TokenCost
     from sagent.model.types import Request
-    from sagent.session.types import Attachment, SessionRecord
     from sagent.tools.types import Tool
 
 
@@ -72,7 +79,10 @@ def encode(
     limits = capability.limits
     body: dict[str, object] = {
         "model": capability.wire_model_id or capability.model_id,
-        "input": _input(request.records, limits=limits),
+        "input": [
+            *_input(request.records, limits=limits),
+            *([{"type": "compaction_trigger"}] if request.summarize else []),
+        ],
         "instructions": "\n\n".join(text for text in request.system if text),
         "stream": True,
         "store": False,
@@ -89,21 +99,10 @@ def encode(
     ):
         body["reasoning"] = {"effort": "none"}
     elif settings.thinking_effort != "none":
-        reasoning: dict[str, object] = {"effort": settings.thinking_effort}
+        reasoning: dict[str, object] = {"effort": wire.effort(settings.thinking_effort)}
         if settings.thinking_output == "text":
             reasoning["summary"] = "auto"
-        if capability.model_id in frozenset(
-            {
-                "astra-6.0",
-                "sol-6.1",
-                "sol-6.0",
-                "luna-6.0",
-                "sol-5.6",
-                "gpt-5.6",
-                "terra-5.6",
-                "luna-5.6",
-            },
-        ):
+        if wire.gpt_6(capability.model_id):
             reasoning["context"] = "all_turns"
         body["reasoning"] = reasoning
         # Stateless, so the sealed reasoning is the only way it reaches the
@@ -134,17 +133,18 @@ class StreamReader:
         self._settings = settings
         self._records: dict[int, AssistantMessage | Thinking | ToolCall] = {}
         self._refusing: set[str] = set()
-        self._refused = False
+        self._refusals: list[str] = []
         self._final: dict[str, object] | None = None
+        self._summary: dict[str, object] = {}
 
-    def feed(self, event: Mapping[str, object]) -> TextChunk | None:
-        """Take one event, and return the text it adds, if any.
+    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk, ...]:
+        """Take one event and return the text or reasoning it adds.
 
         Args:
           event: One server-sent event.
 
         Returns:
-          chunk: The text or reasoning the event adds; ``None`` for the rest.
+          chunks: The event's text or reasoning; empty for structural events.
 
         Raises:
           Exception: The ``wire.to_exception`` of an error or failed reply.
@@ -156,19 +156,19 @@ class StreamReader:
         at = from_plain(event.get("output_index"), int, default=len(self._records))
         record = sum(1 for i in self._records if i < at)
         if kind == "response.output_text.delta":
-            return TextChunk(text=delta, record=record)
+            return (TextChunk(text=delta, record=record),)
         if kind in (
             "response.reasoning_summary_text.delta",
             "response.reasoning_text.delta",
         ):
-            return TextChunk(text=delta, thinking=True, record=record)
+            return (TextChunk(text=delta, thinking=True, record=record),)
         if kind == "response.refusal.delta":
             self._refusing.add(str(event.get("item_id") or ""))
-            return TextChunk(text=delta, record=record)
+            return (TextChunk(text=delta, record=record),)
         if kind == "response.refusal.done":
             # A refusal sent whole, with no deltas, is shown whole.
             if str(event.get("item_id") or "") not in self._refusing:
-                return TextChunk(text=str(event.get("refusal") or ""), record=record)
+                return (TextChunk(text=str(event.get("refusal") or ""), record=record),)
         elif kind == "response.output_item.done":
             self._done(
                 from_plain(event.get("output_index"), int, default=len(self._records)),
@@ -177,11 +177,11 @@ class StreamReader:
         elif kind in ("response.completed", "response.incomplete"):
             self._final = _object(event.get("response"))
         elif kind == "response.failed":
-            reply = _object(event.get("response"))
-            raise wire.to_exception(0, body=reply.get("error") or reply)
+            # ``to_exception`` reads the error the reply nests.
+            raise wire.to_exception(0, body=_object(event.get("response")))
         elif kind == "error":
             raise wire.to_exception(0, body=event)
-        return None
+        return ()
 
     def response(self) -> Response:
         """Return the finished reply.
@@ -199,8 +199,10 @@ class StreamReader:
         records = tuple(record for _, record in sorted(self._records.items()))
         tokens = _tokens(_object(final.get("usage")))
         reason = str(_object(final.get("incomplete_details")).get("reason") or "")
-        if self._refused or reason == "content_filter":
+        stop_details = ""
+        if self._refusals or reason == "content_filter":
             stop_reason = "refusal"
+            stop_details = "".join(self._refusals) or reason
         elif final.get("status") == "incomplete":
             stop_reason = "max_tokens"
         elif any(isinstance(record, ToolCall) for record in records):
@@ -212,6 +214,8 @@ class StreamReader:
             tokens=tokens,
             spend=self._spend(tokens, reported=final.get("service_tier")),
             stop_reason=stop_reason,
+            summary=immutable(self._summary),
+            stop_details=stop_details,
         )
 
     def _done(self, index: int, *, item: Mapping[str, object]) -> None:
@@ -219,8 +223,10 @@ class StreamReader:
         kind = item.get("type")
         if kind == "message":
             parts = _objects(item.get("content"))
-            self._refused = self._refused or any(
-                part.get("type") == "refusal" for part in parts
+            self._refusals.extend(
+                str(part.get("refusal") or "")
+                for part in parts
+                if part.get("type") == "refusal"
             )
             text = "".join(
                 str(part.get("text") or part.get("refusal") or "") for part in parts
@@ -229,7 +235,9 @@ class StreamReader:
                 self._records[index] = AssistantMessage(content=text)
         elif kind == "reasoning":
             summary = "\n\n".join(
-                str(part.get("text") or "") for part in _objects(item.get("summary"))
+                said
+                for part in _objects(item.get("summary"))
+                if (said := str(part.get("text") or ""))
             )
             text = "".join(
                 str(part.get("text") or "") for part in _objects(item.get("content"))
@@ -240,13 +248,15 @@ class StreamReader:
                     content=text or None,
                     summary=summary or None,
                     encrypted=sealed if isinstance(sealed, str) else None,
-                    extra={"reasoning_id": str(item.get("id") or "")},
+                    reasoning_id=str(item.get("id") or ""),
                 )
+        elif kind == "compaction":
+            self._summary = dict(item)
         elif kind == "function_call":
             self._records[index] = ToolCall(
                 call_id=str(item.get("call_id") or ""),
                 name=str(item.get("name") or ""),
-                arguments=immutable(_arguments(str(item.get("arguments") or ""))),
+                arguments=immutable(_arguments(item.get("arguments"))),
             )
 
     # The server's tier names grow without notice, and the reply is already
@@ -275,6 +285,18 @@ def _input(
     ids: dict[str, str] = {}
     items: list[dict[str, object]] = []
     for record in wire.flatten(records):
+        # OpenAI's own summary goes back sealed, as it came.
+        if (
+            isinstance(record, ContextCompaction)
+            and "encrypted_content" in record.block
+        ):
+            items.append(
+                {
+                    "type": "compaction",
+                    "encrypted_content": record.block["encrypted_content"],
+                },
+            )
+            continue
         said = wire.user_content(record)
         if said is not None:
             items.append(_user(*said, limits=limits))
@@ -286,7 +308,7 @@ def _input(
             # vendor's thinking has no reasoning id and is left out.
             case Thinking(
                 encrypted=str() as sealed,
-                extra={"reasoning_id": str() as reasoning_id},
+                reasoning_id=str() as reasoning_id,
             ) if reasoning_id:
                 summary = record.summary or ""
                 items.append(
@@ -311,7 +333,7 @@ def _input(
                         "status": "completed",
                     },
                 )
-            case ToolResult():
+            case ToolMessage():
                 items.append(
                     {
                         "type": "function_call_output",
@@ -345,10 +367,10 @@ def _user(
     return {"role": "user", "content": [*blocks, *images]}
 
 
-def _output(result: ToolResult, *, limits: ModelLimits) -> object:
+def _output(result: ToolMessage, *, limits: ModelLimits) -> object:
     """Return a tool result's output: its text, or its text and images."""
     text = result.text()
-    if result.is_error is True and text:
+    if result.is_error and text:
         text = f"[Error] {text}"
     images: list[dict[str, object]] = [
         {"type": "input_image", "detail": "auto", "image_url": url}
@@ -418,7 +440,9 @@ def _served(reported: str | None) -> ServiceTier | None:
 
 # A call whose arguments do not parse is kept with none, so the tool reports the
 # bad call to the model rather than the reply failing whole.
-def _arguments(text: str) -> dict[str, object]:
+def _arguments(text: object) -> dict[str, object]:
+    if not isinstance(text, str):
+        return {}
     try:
         return json_loads(text, dict[str, object])
     except ValueError:

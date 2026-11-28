@@ -7,10 +7,12 @@ import re
 
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.style import Style
 
 import pytest
 
 from sagent.tui.markdown import TightMarkdown, stable_boundary
+from sagent.tui.theme import Theme, load_theme
 from sagent.tui.types import Sticky
 
 
@@ -42,9 +44,9 @@ def _bare(rendered: str) -> str:
 
 def _ansi(markdown: Markdown) -> str:
     out = io.StringIO()
-    Console(file=out, width=80, color_system="truecolor", force_terminal=True).print(
-        markdown,
-    )
+    console = Console(file=out, width=80, color_system="truecolor", force_terminal=True)
+    with console.use_theme(load_theme().rich_theme()):
+        console.print(markdown)
     # Each hyperlink gets a random id; the link itself is what must match.
     return re.sub(r"id=\d+;", "id=;", out.getvalue())
 
@@ -80,28 +82,23 @@ _AGREES_WITH_RICH = [
 
 
 @pytest.mark.parametrize("text", _AGREES_WITH_RICH)
-@pytest.mark.parametrize("hyperlinks", [True, False])
-def test_it_matches_rich_but_for_a_leading_blank_line(
-    text: str,
-    hyperlinks: bool,
-) -> None:
-    assert _tight(text, hyperlinks=hyperlinks) == _rich(
-        text,
-        hyperlinks=hyperlinks,
-    ).lstrip("\n")
+def test_it_matches_rich_but_for_a_leading_blank_line(text: str) -> None:
+    assert _tight(text) == _rich(text).lstrip("\n")
 
 
 @pytest.mark.parametrize("text", ["- item one\n- item two\n", "> a quote\n"])
 def test_a_list_or_quote_that_opens_the_text_gets_no_blank_line(text: str) -> None:
-    assert _rich(text).startswith("\n")
-    assert not _tight(text).startswith("\n")
-    assert _bare(_tight(text)) == _bare(_rich(text)[1:])
+    rich, tight = _rich(text), _tight(text)
+    assert rich.startswith("\n")
+    assert not tight.startswith("\n")
+    assert _bare(tight) == _bare(rich[1:])
 
 
 @pytest.mark.parametrize("text", ["- a\n\n> b\n", "- item\n\n> quote\n"])
 def test_blocks_after_the_first_keep_their_blank_line(text: str) -> None:
-    assert _bare(_tight(text)) == _bare(_rich(text).lstrip("\n"))
-    assert "\n\n" in _tight(text)
+    tight = _tight(text)
+    assert _bare(tight) == _bare(_rich(text).lstrip("\n"))
+    assert "\n\n" in tight
 
 
 def test_a_leading_html_block_keeps_the_blank_line_after_it() -> None:
@@ -124,8 +121,10 @@ def test_kbd_is_styled_and_other_inline_html_is_dropped() -> None:
 
 
 def test_a_link_without_hyperlinks_shows_its_url() -> None:
-    assert _rows("[click](https://example.com)\n", hyperlinks=False) == (
-        "click (https://example.com)\n"
+    text = "[click](https://example.com)\n"
+    assert _rows(text, hyperlinks=False) == "click (https://example.com)\n"
+    assert _ansi(TightMarkdown(text, hyperlinks=False)) == _ansi(
+        Markdown(text, hyperlinks=False),
     )
 
 
@@ -197,7 +196,10 @@ def _edges(text: str, *, width: int = 200) -> set[int]:
     """Return the columns where the rows painted with a background end."""
     console = Console(file=io.StringIO(), width=width, color_system="truecolor")
     ends: set[int] = set()
-    for line in console.render_lines(TightMarkdown(text), console.options):
+    for line in console.render_lines(
+        TightMarkdown(text, code_theme="monokai"),
+        console.options,
+    ):
         column = end = 0
         for segment in line:
             column += segment.cell_length
@@ -271,6 +273,86 @@ def test_the_stable_boundary_is_where_the_last_block_starts(
 
 def test_a_nested_block_is_not_a_boundary() -> None:
     assert stable_boundary("- a\n\n  nested\n") == 0
+
+
+@pytest.mark.parametrize("language", ["python", "text", "unknown-language"])
+def test_terminal_code_inherits_terminal_background(language: str) -> None:
+    console = Console(file=io.StringIO(), color_system="truecolor")
+    segments = list(
+        console.render(
+            TightMarkdown(
+                f"```{language}\nx = 1\n```",
+                theme=load_theme("terminal"),
+            ),
+        ),
+    )
+    assert any("x" in segment.text for segment in segments)
+    assert all(
+        segment.style is None or segment.style.bgcolor is None for segment in segments
+    )
+    assert all(
+        segment.style is None
+        or segment.style.color is None
+        or segment.style.color.is_system_defined
+        for segment in segments
+    )
+
+
+@pytest.mark.parametrize("language", ["python", "text", "unknown-language"])
+def test_custom_theme_reaches_prose_inline_and_fenced_code(language: str) -> None:
+    theme = Theme(
+        "custom",
+        {
+            **load_theme("terminal").styles,
+            "text": Style.parse("magenta"),
+            "keyword": Style.parse("blue"),
+            "number": Style.parse("cyan"),
+        },
+    )
+    console = Console(file=io.StringIO(), color_system="truecolor")
+    markdown = TightMarkdown(
+        f"ordinary `inline`\n\n```{language}\nsample\n```",
+        theme=theme,
+    )
+    segments = list(console.render(markdown))
+    for word in ("ordinary", "inline", "sample"):
+        selected = [segment for segment in segments if word in segment.text]
+        assert selected
+        assert all(
+            segment.style is not None
+            and segment.style.color == Style.parse("magenta").color
+            for segment in selected
+        )
+    assert console.get_style("markdown.code") != theme.style("code")
+
+
+def test_fenced_and_inline_lexers_use_semantic_token_roles() -> None:
+    theme = Theme(
+        "syntax",
+        {
+            **load_theme("terminal").styles,
+            "keyword": Style.parse("magenta"),
+            "number": Style.parse("cyan"),
+        },
+    )
+    console = Console(file=io.StringIO(), color_system="truecolor")
+    segments = list(
+        console.render(
+            TightMarkdown(
+                "`return 1`\n\n```python\nreturn 1\n```",
+                theme=theme,
+                inline_code_lexer="python",
+            ),
+        ),
+    )
+    for word, color in (("return", "magenta"), ("1", "cyan")):
+        matching = [segment for segment in segments if word in segment.text]
+        assert len(matching) == 2
+        assert all(
+            segment.style is not None
+            and segment.style.color == Style.parse(color).color
+            for segment in matching
+        )
 
 
 if __name__ == "__main__":

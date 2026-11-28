@@ -10,9 +10,8 @@ Typical usage example:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, ClassVar, Protocol, runtime_checkable
 
-from sagent.providers.usage import ProviderUsage, UsageReporter
 from sagent.types import Resource
 
 
@@ -20,42 +19,30 @@ if TYPE_CHECKING:
     from asyncio.subprocess import Process
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 
+    from wesearch.fetch.gate import Gate
+
     import httpx2
 
+    from sagent.journal.types import Attachment, ToolCall, ToolMessage
     from sagent.model.capability import ModelCapability, ModelSettings
-    from sagent.model.types import (
-        Request,
-        Response,
-        TextChunk,
-        ToolCallChunk,
-        ToolResultChunk,
-    )
-    from sagent.providers.catalog import ProviderInfo
+    from sagent.model.types import Request, Response, TextChunk
     from sagent.providers.login import Logins
-    from sagent.session.types import AnyToolResult, Attachment, ToolCall
     from sagent.tools.types import Tool
 
 
 __all__ = [
-    "HasConfiguration",
     "HasLogin",
+    "HasLogins",
     "Model",
     "ModelCatalog",
     "ProcessPool",
     "Provider",
-    "ProviderCategory",
     "ProviderFactory",
-    "ProviderSharedResources",
-    "ProviderUsage",
+    "ProviderResources",
     "ToolMount",
     "ToolServer",
-    "UsageReporter",
     "UsageWindow",
 ]
-
-
-ProviderCategory = Literal["subscription", "api", "local", "other"]
-"""How a registered provider is grouped; ``other`` covers opaque factories."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -107,7 +94,7 @@ class ToolMount(Protocol):
         """Wait for the next call a CLI makes here, and return it as the model made it."""
         ...
 
-    async def answer(self, call: ToolCall, result: AnyToolResult) -> None:
+    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
         """Complete the waiting call that ``call`` describes with ``result``."""
         ...
 
@@ -128,8 +115,11 @@ class ToolServer(Resource, Protocol):
         ...
 
 
-class ProviderSharedResources(Resource, Protocol):
+class ProviderResources(Resource, Protocol):
     """What every provider in a catalog shares; each opens on first use."""
+
+    gate: Gate
+    """Paces each account, and holds one a rate limit stopped, host-wide."""
 
     @property
     def http(self) -> httpx2.AsyncClient:
@@ -153,13 +143,13 @@ class ProviderFactory(Protocol):
         self,
         *,
         name: str,
-        resources: ProviderSharedResources,
+        resources: ProviderResources,
     ) -> Provider:
         """Return a provider the catalog knows as ``name``, sharing ``resources``."""
         ...
 
 
-class ModelCatalog(ProviderSharedResources, Protocol):
+class ModelCatalog(ProviderResources, Protocol):
     """Every provider, by name, sharing one set of resources."""
 
     factories: Mapping[str, ProviderFactory]
@@ -190,11 +180,6 @@ class ModelCatalog(ProviderSharedResources, Protocol):
         ...
 
 
-    def provider_info(self) -> tuple[ProviderInfo, ...]:
-        """Return catalog metadata without constructing providers."""
-        ...
-
-
 class Provider(Resource, Protocol):
     """Serves a vendor's models, billed to one account."""
 
@@ -207,21 +192,13 @@ class Provider(Resource, Protocol):
     """The other names it answers to, as ``acli``; its class's, read before it is built."""
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         ...
 
     @property
     def usage(self) -> tuple[UsageWindow, ...]:
         """Return the account's rate-limit windows, as last reported."""
-        ...
-
-    def native_usage(self) -> ProviderUsage | None:
-        """Return the provider's native quota and rate-limit state, if known."""
-        ...
-
-    async def refresh_usage(self) -> ProviderUsage | None:
-        """Fetch and return the freshest native quota state; default returns native_usage()."""
         ...
 
     def __getitem__(self, model: str) -> Model:
@@ -264,9 +241,7 @@ class Model(Resource, Protocol):
         """Return about how many tokens ``attachment`` adds, by the vendor's formula."""
         ...
 
-    def stream(
-        self, request: Request
-    ) -> AsyncIterator[TextChunk | ToolCallChunk | ToolResultChunk | Response]:
+    def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``."""
         ...
 
@@ -276,25 +251,15 @@ class HasLogin(Protocol):
     """A provider that signs in to an account."""
 
     async def login(self, *, headless: bool = False) -> None:
-        """Sign in, interactively; ``headless`` skips the browser and takes a pasted code."""
-        ...
-
-    @property
-    def logins(self) -> Logins:
-        """Return every account kept beside this provider's default login."""
+        """Sign in; ``headless`` authorizes elsewhere, without opening a local browser."""
         ...
 
 
 @runtime_checkable
-class HasConfiguration(Protocol):
-    """A provider that accepts frontend-supplied configuration."""
+class HasLogins(Protocol):
+    """A provider whose credential files support account selection and precedence."""
 
-    def configure(
-        self,
-        *,
-        base_url: str,
-        api_key: str | None = None,
-        model: str | None = None,
-    ) -> None:
-        """Persist provider configuration using the provider's own rules."""
+    @property
+    def logins(self) -> Logins:
+        """Return every account kept beside this provider's default login."""
         ...

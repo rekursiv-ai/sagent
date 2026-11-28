@@ -11,8 +11,9 @@ continues. Anything else -- a new system prompt, new tools, another model or
 effort, a rewritten history -- starts a fresh ``agy``, which reads the
 conversation as text.
 
-``agy`` keeps its own login, in the system keyring, and signs in with
-``agy`` itself: run it once. It takes text alone, so an image is named, not sent.
+``agy`` keeps its own login in the system keyring, or, with none, in a file under
+``~/.gemini``, which each home links to. ``login`` runs its own sign-in, at
+sagent's prompt. It takes text alone, so an image is named, not sent.
 
 Typical usage example:
 
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
 
@@ -37,27 +39,29 @@ import tempfile
 
 from treekle import ReadError, from_plain, json_dumps, json_loads, mutable
 
-from sagent.model.cost import TokenCount
-from sagent.model.exceptions import AuthError, DisconnectedError, RateLimitedError
-from sagent.model.types import Response, TextChunk
-from sagent.providers import google
-from sagent.providers.google import wire
-from sagent.providers.resources import SharedResources
-from sagent.providers.table import HasModels
-from sagent.providers.types import ProviderCategory
-from sagent.session.types import (
-    AgentToAgentMessage,
+from sagent.journal.types import (
+    AgentMessage,
     AssistantMessage,
     Attachment,
     ContextClear,
+    SessionContext,
     SessionRecord,
     SystemMessage,
     Thinking,
     ToolCall,
-    ToolResult,
-    TurnContext,
+    ToolMessage,
     UserMessage,
+    labeled_text,
 )
+from sagent.model.cost import TokenCount
+from sagent.model.exceptions import AuthError, DisconnectedError, RateLimitedError
+from sagent.model.types import Response, TextChunk
+from sagent.providers import google
+from sagent.providers.cli_login import cli_sign_in
+from sagent.providers.google import wire
+from sagent.providers.resources import SharedResources
+from sagent.providers.retry import account_key, retried
+from sagent.providers.table import HasModels
 from sagent.types import AsyncResource
 
 
@@ -72,7 +76,7 @@ if TYPE_CHECKING:
     )
     from sagent.model.types import Request
     from sagent.providers.types import (
-        ProviderSharedResources,
+        ProviderResources,
         ToolMount,
         UsageWindow,
     )
@@ -98,14 +102,15 @@ class GoogleCLI(HasModels, AsyncResource):
     section: ClassVar[str] = "google-cli"
     aliases: ClassVar[tuple[str, ...]] = ("gcli",)
     package: ClassVar[ModuleType] = google
-    display_name: ClassVar[str] = "Google Antigravity (Legacy CLI)"
-    category: ClassVar[ProviderCategory] = "subscription"
+
+    sign_in_grace_sec: ClassVar[float] = 1.0
+    """How long a failed sign-in's last words are waited for after ``agy`` exits."""
 
     def __init__(
         self,
         *,
         name: str = "",
-        resources: ProviderSharedResources | None = None,
+        resources: ProviderResources | None = None,
     ) -> None:
         self._name = name or self.section
         self._owns_resources = resources is None
@@ -120,7 +125,7 @@ class GoogleCLI(HasModels, AsyncResource):
         return self._name
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         return self._resources
 
@@ -135,6 +140,21 @@ class GoogleCLI(HasModels, AsyncResource):
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.models())
+
+    async def login(self, *, headless: bool = False) -> None:
+        """Sign in through ``agy``'s own sign-in, pasting the code its page shows.
+
+        Args:
+          headless: Open no browser. ``agy`` opens none itself, so one opens here.
+
+        """
+        await cli_sign_in(
+            "agy",
+            "acp",
+            "--login",
+            browser=not headless,
+            grace_sec=self.sign_in_grace_sec,
+        )
 
     @override
     async def aclose(self) -> None:
@@ -228,6 +248,9 @@ class GoogleCLIModel(AsyncResource):
     async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``.
 
+        Paced by ``agy``'s own login. Never started again, for the process holds
+        the turn.
+
         Args:
           request: What the model is asked.
 
@@ -235,6 +258,22 @@ class GoogleCLIModel(AsyncResource):
           event: Each ``TextChunk`` as the model writes it, then one ``Response``.
 
         """
+        key = account_key(
+            self.provider.section,
+            model=self.capability.model_id,
+            account="default",
+        )
+        async for event in retried(
+            partial(self._stream, request),
+            gate=self.provider.resources.gate,
+            key=key,
+            retries=0,
+            recheck_quota=request.recheck_quota,
+        ):
+            yield event
+
+    async def _stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+        """Yield one turn of ``agy``'s, unpaced."""
         records = tuple(request.records)
         mount = await self._mounted()
         mount.offer(request.tools)
@@ -259,7 +298,11 @@ class GoogleCLIModel(AsyncResource):
             ):
                 agy = await self._start(request, started_with=started_with)
             elif not continuing:
-                await agy.prompt(_said_text(unseen))
+                await agy.prompt(
+                    "\n\n".join(
+                        line for record in unseen if (line := _prompt_line(record))
+                    ),
+                )
             async for chunk in agy.read(turn, mount=mount):
                 yield chunk
             response = turn.response(capability=self.capability)
@@ -296,6 +339,7 @@ class GoogleCLIModel(AsyncResource):
             system=request.system,
             tools=request.tools,
             url=mount.url,
+            login=Path("~/.gemini/antigravity-cli/antigravity-oauth-token"),
         )
         argv = self.command(home / "workdir")
         # An API key would send ``agy`` to the Gemini API, not the plan.
@@ -435,24 +479,24 @@ class _Agy:
                 record,
                 (
                     UserMessage,
-                    AgentToAgentMessage,
+                    AgentMessage,
                     SystemMessage,
-                    TurnContext,
+                    SessionContext,
                     AssistantMessage,
                     Thinking,
                     ToolCall,
-                    ToolResult,
+                    ToolMessage,
                     ContextClear,
                 ),
             )
         ]
         if self.held:
             answered = {
-                record.call_id for record in unseen if isinstance(record, ToolResult)
+                record.call_id for record in unseen if isinstance(record, ToolMessage)
             }
             # A note that arrives with the results waits for the next user line.
             results = [
-                r for r in unseen if not isinstance(r, (SystemMessage, TurnContext))
+                r for r in unseen if not isinstance(r, (SystemMessage, SessionContext))
             ]
             exact = len(answered) == len(results) and answered == {
                 c.call_id for c in self.held
@@ -461,7 +505,7 @@ class _Agy:
         if unseen and all(
             isinstance(
                 record,
-                (UserMessage, AgentToAgentMessage, SystemMessage, TurnContext),
+                (UserMessage, AgentMessage, SystemMessage, SessionContext),
             )
             for record in unseen
         ):
@@ -487,7 +531,7 @@ class _Agy:
         calls = {call.call_id: call for call in self.held}
         try:
             for result in results:
-                if isinstance(result, ToolResult):
+                if isinstance(result, ToolMessage):
                     await mount.answer(calls[result.call_id], result)
         except TimeoutError:
             return False
@@ -683,8 +727,9 @@ def _furnish(
     system: Sequence[str],
     tools: Sequence[Tool],
     url: str,
+    login: Path,
 ) -> None:
-    """Lay out a home for ``agy``: our agent, our tool server, and its settings."""
+    """Lay out a home for ``agy``: our agent, our tool server, its settings and login."""
     (home / "workdir").mkdir(mode=0o700)
     config = home / ".gemini" / "config"
     agent = config / "agents" / "sagent"
@@ -708,6 +753,10 @@ def _furnish(
     )
     settings = home / ".gemini" / "antigravity-cli"
     settings.mkdir(mode=0o700)
+    # A host with no keyring keeps the login in this file; without it, every turn
+    # fails to sign in, however recently ``login`` ran.
+    if (kept := login.expanduser()).exists():
+        (settings / kept.name).symlink_to(kept)
     # Our tools ask for no approval; the caller already decided.
     (settings / "settings.json").write_text(
         json_dumps(
@@ -732,11 +781,6 @@ def _described(tools: Sequence[Tool]) -> list[str]:
     ]
 
 
-def _said_text(records: Sequence[SessionRecord]) -> str:
-    """Return the prompt that says the new user messages to a running ``agy``."""
-    return "\n\n".join(line for record in records if (line := _said(record)))
-
-
 def _transcript(records: Sequence[SessionRecord]) -> list[str]:
     lines: list[str] = []
     for record in records:
@@ -746,16 +790,16 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.extend(_transcript(history))
             case ContextClear(history=history):
                 lines.extend(_transcript(history))
-            case UserMessage(content=str() as text) if text:
-                lines.append(f"User: {_with_attachments(text, record.attachments)}")
-            case AgentToAgentMessage(content=str() as text, sender=str() as sender) if (
-                text
-            ):
-                lines.append(f"Agent {sender}: {text}")
-            case AgentToAgentMessage(content=str() as text) if text:
-                lines.append(f"Agent: {text}")
-            case SystemMessage() | TurnContext():
-                if note := _said(record):
+            # Labeled as a running process hears it (``_prompt_line``).
+            case (
+                UserMessage(content=str() as text)
+                | AgentMessage(
+                    content=str() as text,
+                )
+            ) if text:
+                lines.append(f"User: {_prompt_line(record)}")
+            case SystemMessage() | SessionContext():
+                if note := _prompt_line(record):
                     lines.append(note)
             case AssistantMessage(content=str() as text) if text:
                 lines.append(f"Assistant: {text}")
@@ -764,31 +808,24 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.append(
                     f"Assistant called {name} as {call_id}: {json_dumps(mutable(arguments))}",
                 )
-            case ToolResult():
+            case ToolMessage():
                 lines.append(f"{record.call_id} returned: {record.text()}")
             case _:
                 continue
     return lines
 
 
-def _said(record: SessionRecord) -> str:
+def _prompt_line(record: SessionRecord) -> str:
     """Return what a new prompt carries for ``record``: words, or a reminder."""
-    if isinstance(record, UserMessage):
-        return _with_attachments(record.content or "", record.attachments)
-    if isinstance(record, AgentToAgentMessage):
-        body = record.content or ""
-        return f"[from {record.sender}]: {body}" if record.sender is not None else body
+    if isinstance(record, UserMessage | AgentMessage):
+        return "\n".join(
+            [labeled_text(record), *(_named(a) for a in record.attachments)],
+        )
     if isinstance(record, SystemMessage) and record.content is not None:
         return f"<system-reminder>\n{record.content}\n</system-reminder>"
-    if isinstance(record, TurnContext) and record.text():
+    if isinstance(record, SessionContext) and record.text():
         return f"<system-reminder>\n{record.text()}\n</system-reminder>"
     return ""
-
-
-def _with_attachments(text: str, attachments: Sequence[Attachment]) -> str:
-    """Return ``text``, each attachment named after it: ``agy`` takes text alone."""
-    named = [_named(a) for a in attachments]
-    return "\n".join([text, *named]) if named else text
 
 
 def _named(attachment: Attachment) -> str:

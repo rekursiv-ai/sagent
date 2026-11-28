@@ -4,7 +4,7 @@ model = catalog["anthropic"]["opus"]
 model.capability.thinking_effort                    # every effort level offered
 model.capability.default                            # what a new model starts with
 model.settings.context_size.tokens
-model.capability.prices["auto", "smallcontext"]         # the size ``smallcontext`` names
+model.capability.prices["smallcontext"]             # the size ``smallcontext`` names
 """
 
 from __future__ import annotations
@@ -17,10 +17,11 @@ from sagent.model.cost import PriceCatalog, ServiceTier
 
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
 
 __all__ = [
+    "Compaction",
     "ModelCapability",
     "ModelLimits",
     "ModelSettingName",
@@ -59,6 +60,12 @@ type ThinkingOutput = Literal[
     "redacted",
 ]
 
+type Compaction = Literal[
+    "bespoke",
+    "provider",
+]
+"""Who summarizes a full context: sagent's own prompt, or the vendor's API."""
+
 type ModelSettingName = Literal[
     "thinking_effort",
     "thinking_budget",
@@ -66,6 +73,7 @@ type ModelSettingName = Literal[
     "service_tier",
     "cache_ttl_sec",
     "manage_context_server_side",
+    "compaction",
 ]
 """A ``ModelSettings`` field a model offers a choice of."""
 
@@ -152,6 +160,7 @@ class ModelSettings:
     service_tier: ServiceTier = "auto"
     cache_ttl_sec: float = 0.0
     manage_context_server_side: bool = False
+    compaction: Compaction = "bespoke"
     context_size: ContextSize = field(default_factory=ContextSize)
     pruning: PruningPolicy | None = field(default_factory=PruningPolicy)
 
@@ -178,6 +187,8 @@ class ModelSettings:
                 return self.cache_ttl_sec
             case "manage_context_server_side":
                 return self.manage_context_server_side
+            case "compaction":
+                return self.compaction
 
     def with_value(self, name: ModelSettingName, value: object) -> ModelSettings:
         """Return these settings with ``value`` chosen on ``name``; unchecked.
@@ -209,6 +220,8 @@ class ModelSettings:
                 return replace(self, cache_ttl_sec=float(value))
             case "manage_context_server_side" if isinstance(value, bool):
                 return replace(self, manage_context_server_side=value)
+            case "compaction" if value in literal_members(Compaction):
+                return replace(self, compaction=cast(Compaction, value))
             case _:
                 raise ValueError(f"{name}={value!r} is no choice")
 
@@ -227,20 +240,34 @@ class ModelCapability:
     service_tier: frozenset[ServiceTier] = frozenset({"auto", "default"})
     manage_context_server_side: frozenset[bool] = frozenset({False, True})
     cache_ttl_sec: frozenset[float] = frozenset({0.0})
+    compaction: frozenset[Compaction] = frozenset({"bespoke"})
     default: ModelSettings = field(default_factory=ModelSettings)
 
     model_id: str = ""
     wire_model_id: str = ""
     knowledge_cutoff: str | None = None
+    """ISO 8601 at the precision the vendor publishes: ``2026-06`` or ``2026-05-18``."""
+
+    tokenizer: str | None = None
+    """Declared tokenizer identity; omitted identities are local to provider/model."""
+
     approx_chars_per_token: float = 4.0
     limits: ModelLimits = field(default_factory=ModelLimits)
     prices: PriceCatalog = field(default_factory=PriceCatalog)
     effort_as_level: bool = False
+    thinking_off_max_effort: ThinkingEffort | None = None
+    """The highest effort at which ``thinking_budget='none'`` is taken; ``None``, any."""
+
     retries_internally: bool = False
     account_auth: bool = False
+    keeps_user_turns_apart: bool = False
+    """Whether the API keeps adjacent user turns apart instead of joining them."""
 
     def check(self, settings: ModelSettings) -> None:
-        """Raise unless this model offers every choice in ``settings``.
+        """Raise unless this model offers every choice in ``settings``, its size too.
+
+        A size is offered when it is what its own count names here: within the
+        window, in the band that count falls in.
 
         Args:
           settings: The choices to check.
@@ -251,6 +278,19 @@ class ModelCapability:
         """
         for name in model_setting_names():
             _check_offered(self.model_id, name, settings.value(name), self.values(name))
+        if self._thinking_off_refused(settings):
+            raise ValueError(
+                f"thinking_budget='none' is not offered by {self.model_id or 'this model'}"
+                f" at thinking_effort={settings.thinking_effort!r};"
+                f" allowed: thinking_effort up to {self.thinking_off_max_effort!r}",
+            )
+        size = settings.context_size
+        if size != self.prices[size.tokens or size.context_name]:
+            whole = self.prices.sizes()[-1].display_name
+            raise ValueError(
+                f"context_size={size.display_name} is not offered by"
+                f" {self.model_id or 'this model'}; allowed: 1 to {whole}",
+            )
 
     def values(self, name: ModelSettingName) -> tuple[object, ...]:
         """Return the values this model offers on the setting ``name``.
@@ -275,6 +315,8 @@ class ModelCapability:
                 return tuple(sorted(self.cache_ttl_sec))
             case "manage_context_server_side":
                 return tuple(sorted(self.manage_context_server_side))
+            case "compaction":
+                return _ladder(self.compaction, literal_members(Compaction))
 
     def parse_value(self, name: ModelSettingName, text: str) -> object:
         """Return the value this model offers on ``name`` that ``text`` types.
@@ -297,36 +339,57 @@ class ModelCapability:
             raise ValueError(f"{text!r} is not one of: {texts}")
         return hits[0]
 
+    def with_choices(
+        self,
+        settings: ModelSettings,
+        choices: Mapping[ModelSettingName, object],
+    ) -> ModelSettings:
+        """Return ``settings`` with ``choices`` made; what they conflict with yields.
+
+        Thinking off at an effort too high to take it: a budget chosen lowers the
+        effort to the highest that takes it; otherwise thinking turns on, at the
+        default budget, or else the least committing one offered. Two choices
+        that conflict stand, for ``check`` to refuse.
+
+        Args:
+          settings: The settings the choices are made on.
+          choices: Each value chosen, by setting.
+
+        Returns:
+          settings: The choices made, unchecked.
+
+        Raises:
+          ValueError: A value is no value of its setting's type.
+
+        """
+        for name, value in choices.items():
+            settings = settings.with_value(name, value)
+        return self._settled(settings, chosen=choices.keys())
+
     def fit(
         self,
         settings: ModelSettings,
         *,
         was: ModelCapability,
-        service_tier: ServiceTier | None = None,
     ) -> ModelSettings:
-        """Return ``settings`` as this model takes them, at ``service_tier``.
+        """Return ``settings`` as this model takes them.
 
-        Each choice this model offers is kept, the rest are its defaults. A size
-        ``was`` named stays named; a size counted stays that count, within the window.
+        Each choice this model offers is kept, the rest are its defaults; what
+        conflicts yields as ``with_choices`` says. A size ``was`` named stays
+        named; a size counted stays that count, within the window.
 
         Args:
           settings: Choices made on ``was``.
-          was: The model they were made on; this one, to change only the tier.
-          service_tier: The tier to move to; ``None`` keeps the one chosen.
+          was: The model they were made on.
 
         Returns:
           settings: Each choice offered here.
 
         """
         d = self.default
-        tier: ServiceTier = _kept(
-            service_tier or settings.service_tier,
-            self.service_tier,
-            d.service_tier,
-        )
         size = settings.context_size
-        named = was.prices[settings.service_tier, size.context_name] == size
-        return ModelSettings(
+        named = was.prices[size.context_name] == size
+        fitted = ModelSettings(
             thinking_effort=_kept(
                 settings.thinking_effort,
                 self.thinking_effort,
@@ -342,7 +405,11 @@ class ModelCapability:
                 self.thinking_output,
                 d.thinking_output,
             ),
-            service_tier=tier,
+            service_tier=_kept(
+                settings.service_tier,
+                self.service_tier,
+                d.service_tier,
+            ),
             cache_ttl_sec=_kept(
                 settings.cache_ttl_sec,
                 self.cache_ttl_sec,
@@ -353,8 +420,42 @@ class ModelCapability:
                 self.manage_context_server_side,
                 d.manage_context_server_side,
             ),
-            context_size=self.prices[tier, size.context_name if named else size.tokens],
+            compaction=_kept(settings.compaction, self.compaction, d.compaction),
+            context_size=self.prices[size.context_name if named else size.tokens],
             pruning=settings.pruning,
+        )
+        return self._settled(fitted, chosen=())
+
+    def _settled(
+        self,
+        settings: ModelSettings,
+        *,
+        chosen: Collection[ModelSettingName],
+    ) -> ModelSettings:
+        """Return ``settings`` with what conflicts with ``chosen`` yielded."""
+        cap = self.thinking_off_max_effort
+        if cap is None or not self._thinking_off_refused(settings):
+            return settings
+        budget_chosen = "thinking_budget" in chosen
+        if budget_chosen and "thinking_effort" in chosen:
+            return settings
+        if budget_chosen:
+            return replace(settings, thinking_effort=cap)
+        ladder: tuple[ThinkingBudget, ...] = literal_members(ThinkingBudget)
+        thinks = [
+            b
+            for b in (self.default.thinking_budget, *ladder)
+            if b != "none" and b in self.thinking_budget
+        ]
+        return replace(settings, thinking_budget=thinks[0]) if thinks else settings
+
+    def _thinking_off_refused(self, settings: ModelSettings) -> bool:
+        """Return whether ``settings`` turn thinking off above the effort that may."""
+        if settings.thinking_budget != "none" or self.thinking_off_max_effort is None:
+            return False
+        ladder: tuple[ThinkingEffort, ...] = literal_members(ThinkingEffort)
+        return ladder.index(settings.thinking_effort) > ladder.index(
+            self.thinking_off_max_effort,
         )
 
 
@@ -379,7 +480,7 @@ def literal_members[T](alias: object) -> tuple[T, ...]:
 
 def model_setting_names() -> tuple[ModelSettingName, ...]:
     """Return each ``ModelSettings`` field a model offers a choice of, in order."""
-    return cast(tuple[ModelSettingName, ...], literal_members(ModelSettingName))
+    return literal_members(ModelSettingName)
 
 
 def typed_text(value: object) -> str:

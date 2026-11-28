@@ -6,7 +6,7 @@ effort: a host with no audio, such as one over SSH, still succeeds.
 
 Typical usage example:
 
-  result = await PlayAudio().call(context, {"path": "done.wav"})
+  result = await settled(PlayAudio().call(context, {"path": "done.wav"}))
 """
 
 from __future__ import annotations
@@ -22,9 +22,15 @@ import platform
 import shutil
 import subprocess
 
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import PlayAudioResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import parse, schema_of
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -57,7 +63,7 @@ class PlayAudio:
     description = (files(__package__) / "assets" / "playaudio.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
 
@@ -77,11 +83,11 @@ class PlayAudio:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[PlayAudioResult, str, str]:
         """Play the file at ``path``.
 
         Args:
@@ -89,25 +95,41 @@ class PlayAudio:
           arguments: ``path``, relative to ``context.cwd``.
 
         Returns:
-          result: What played, or why the file could not; a host with no audio
+          streaming_result: What played, or why the file could not; a host with no audio
             still succeeds, saying so.
 
         """
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[PlayAudioResult, str, str]:
         path = context.path(parse(arguments, PlayAudio.Arguments).path)
         if not path.is_file():
-            return _error(f"Not a file: {path}")
+            return ToolOutput(
+                stderr=(f"Not a file: {path}",),
+                result=PlayAudioResult(exit_code=1),
+            )
         if path.suffix.lower() != ".wav":
-            return _error(
-                f"Unsupported format {path.suffix!r}; only .wav is supported.",
+            return ToolOutput(
+                stderr=(
+                    f"Unsupported format {path.suffix!r}; only .wav is supported.",
+                ),
+                result=PlayAudioResult(exit_code=1),
             )
         failure = await asyncio.to_thread(self._play, path)
         if failure:
             logger.warning("PlayAudio: %s", failure)
-            return UncategorizedToolResult(
-                call_id="",
-                content=f"Played {path.name} (best effort): {failure}",
+            return ToolOutput(
+                stdout=(f"Played {path.name} (best effort): {failure}",),
+                result=PlayAudioResult(path=str(path)),
             )
-        return UncategorizedToolResult(call_id="", content=f"Played {path.name}.")
+        return ToolOutput(
+            stdout=(f"Played {path.name}.",),
+            result=PlayAudioResult(path=str(path)),
+        )
 
     def _play(self, path: Path) -> str:
         """Play ``path``; return why it did not play, ``""`` when it did."""
@@ -150,7 +172,3 @@ class PlayAudio:
                 return ""
             tried.append(f"{argv[0]} (exit {done.returncode})")
         return "no audio backend worked: " + "; ".join(tried)
-
-
-def _error(message: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=message, is_error=True)

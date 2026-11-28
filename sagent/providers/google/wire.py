@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import base64
 import logging
@@ -35,6 +35,18 @@ from treekle import (
     mutable,
 )
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    ContextClear,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    labeled_text,
+)
 from sagent.model import image
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
@@ -47,17 +59,6 @@ from sagent.model.exceptions import (
     RequestTooLargeError,
 )
 from sagent.model.types import Response, TextChunk
-from sagent.session.types import (
-    AgentToAgentMessage,
-    AssistantMessage,
-    ContextClear,
-    SystemMessage,
-    Thinking,
-    ToolCall,
-    ToolResult,
-    TurnContext,
-    UserMessage,
-)
 
 
 if TYPE_CHECKING:
@@ -65,13 +66,13 @@ if TYPE_CHECKING:
 
     from treekle import MutablePlainTree, PlainTree
 
+    from sagent.journal.types import Attachment, SessionRecord
     from sagent.model.capability import (
         ModelCapability,
         ModelLimits,
         ModelSettings,
     )
     from sagent.model.types import Request
-    from sagent.session.types import Attachment, SessionRecord
 
 
 __all__ = [
@@ -86,6 +87,13 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+# Gemini can loop on one control character, such as ``\r``, after a finished answer
+# and keep going until its output limit: 65k carriage returns over 10-15 minutes,
+# invisible in Chat while the user's messages wait. A reply is cut at this many in
+# a row. Printable runs (base64), line feeds, and indentation can be intentional.
+_CONTROL_RUN = re.compile(r"([\x00-\x08\x0b-\x1f\x7f])\1*")
+_LOOP_LENGTH: Final = 128
 
 
 def encode(
@@ -232,6 +240,13 @@ class StreamReader:
         self._usage: dict[str, object] = {}
         self._finish: str | None = None
         self._blocked: str | None = None
+        self._pending: TextChunk | None = None
+        self._looping = ""
+
+    @property
+    def looping(self) -> bool:
+        """Return whether the reply was cut off for looping on a control character."""
+        return bool(self._looping)
 
     def feed(self, event: Mapping[str, object]) -> list[TextChunk]:
         """Take one event, and return the text it adds.
@@ -255,11 +270,14 @@ class StreamReader:
         finish = first.get("finishReason")
         if isinstance(finish, str) and finish:
             self._finish = finish
-        chunks: list[TextChunk] = []
-        for part in _objects(_object(first.get("content")).get("parts")):
-            chunk = self._part(part)
-            if chunk is not None:
-                chunks.append(chunk)
+        chunks = [
+            chunk
+            for part in _objects(_object(first.get("content")).get("parts"))
+            for chunk in self._part(part)
+        ]
+        if self._finish is not None and self._pending is not None:
+            pending, self._pending = self._pending, None
+            chunks.append(self._remember(pending.text, thinking=pending.thinking))
         return chunks
 
     def response(self) -> Response:
@@ -273,13 +291,22 @@ class StreamReader:
 
         """
         if self._blocked is not None:
-            stop_reason = "refusal"
+            stop_reason, stop_details = "refusal", self._blocked
+        elif self._looping:
+            # Reported as the length limit, which every caller already reads as
+            # an unfinished reply; the details say the client cut it.
+            stop_reason, stop_details = "max_tokens", self._looping
         elif self._finish is not None:
             stop_reason = _stop_reason(self._finish, called=bool(self._calls))
+            stop_details = self._finish if stop_reason == "refusal" else ""
         else:
             raise DisconnectedError("Gemini's stream ended before its reply finished.")
+        # The text signature is optional, unlike those on calls. After a local
+        # cutoff the final signature may be unread or the signed text changed.
         signed: dict[str, PlainTree] = (
-            {} if self._signature is None else {"thoughtSignature": self._signature}
+            {}
+            if self._signature is None or self._looping
+            else {"thoughtSignature": self._signature}
         )
         text = "".join(self._text)
         records: list[AssistantMessage | Thinking | ToolCall] = []
@@ -301,19 +328,21 @@ class StreamReader:
             ]
             * tokens,
             stop_reason=stop_reason,
+            stop_details=stop_details,
         )
 
-    def _part(self, part: Mapping[str, object]) -> TextChunk | None:
-        """Take one part of a candidate; return it as text when it is text."""
+    def _part(self, part: Mapping[str, object]) -> Iterator[TextChunk]:
+        """Take one part of a candidate and yield the text ready to show."""
         raw = part.get("thoughtSignature")
         signature = raw if isinstance(raw, str) and raw else None
+        # Complete calls in this event already arrived, even if its text was cut off.
         if "functionCall" in part:
             call = _object(part.get("functionCall"))
             name, call_id = call.get("name"), call.get("id")
             # A call with no name could never be answered; the next request
             # would carry it and fail.
             if not isinstance(name, str) or not name:
-                return None
+                return
             self._calls.append(
                 ToolCall(
                     # Gemini rarely names a call; ours need an id to pair results.
@@ -325,17 +354,42 @@ class StreamReader:
                     extra={} if signature is None else {"thoughtSignature": signature},
                 ),
             )
-            return None
+            return
         text = part.get("text")
-        if not isinstance(text, str):
-            return None
-        # Gemini 3 signs the reply's text; echoing it back keeps the model's
-        # reasoning, and a continuation without it is rejected.
+        if not isinstance(text, str) or self._looping:
+            return
+        # An empty terminal part can carry the thought signature.
         if signature is not None:
             self._signature = signature
-        if not text:
-            return None
-        if part.get("thought") is True:
+        if text:
+            yield from self._guarded_text(text, thinking=part.get("thought") is True)
+
+    def _guarded_text(self, text: str, *, thinking: bool) -> Iterator[TextChunk]:
+        """Hold only the trailing control run until it ends or hits the cutoff."""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            if pending.thinking == thinking:
+                text = pending.text + text
+            else:
+                yield self._remember(pending.text, thinking=pending.thinking)
+        for run in _CONTROL_RUN.finditer(text):
+            if run.end() - run.start() >= _LOOP_LENGTH:
+                self._looping = (
+                    f"Stopped at {_LOOP_LENGTH} consecutive"
+                    f" U+{ord(run[1]):04X} characters."
+                )
+                logger.warning("Gemini stream: %s", self._looping)
+                text = text[: run.start()]
+                break
+            if run.end() == len(text):
+                self._pending = TextChunk(text=run[0], thinking=thinking)
+                text = text[: run.start()]
+        if text:
+            yield self._remember(text, thinking=thinking)
+
+    def _remember(self, text: str, *, thinking: bool) -> TextChunk:
+        """Collect and return a chunk in its final response record."""
+        if thinking:
             self._thoughts.append(text)
             return TextChunk(text=text, thinking=True)
         self._text.append(text)
@@ -492,7 +546,43 @@ def _contents(
                 turns[-1][1].append(part)
             else:
                 turns.append((role, [part]))
+    # A model's calls are answered before anything else the user side says: a note
+    # taped among a turn's results is read after them. Images keep their response.
+    for role, parts in turns:
+        if role == "user" and any("functionResponse" in part for part in parts):
+            answered = _answers(parts)
+            parts[:] = [*answered, *(p for p in parts if not _in(p, answered))]
+        elif role == "model":
+            # Gemini 3+ rejects an unsigned function call in the current turn
+            # (400), as happens after switching from another provider; parallel
+            # calls sign only the first, so only an unsigned first call takes
+            # Google's bypass sentinel.
+            for part in parts:
+                if "functionCall" in part:
+                    part.setdefault(
+                        "thoughtSignature",
+                        "skip_thought_signature_validator",
+                    )
+                    break
     return [{"role": role, "parts": parts} for role, parts in turns]
+
+
+def _answers(parts: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    """Return each function response of ``parts`` with the images that follow it."""
+    answered: list[dict[str, object]] = []
+    following = False
+    for part in parts:
+        if "functionResponse" in part:
+            following = True
+        elif "inlineData" not in part:
+            following = False
+        if following:
+            answered.append(part)
+    return answered
+
+
+def _in(part: dict[str, object], parts: Sequence[dict[str, object]]) -> bool:
+    return any(part is each for each in parts)
 
 
 def _calls(records: Sequence[SessionRecord]) -> Iterator[ToolCall]:
@@ -511,29 +601,40 @@ def _parts(
 ) -> list[tuple[str, dict[str, object]]]:
     """Return the role and parts ``record`` becomes; none for bookkeeping records."""
     match record:
-        case UserMessage(content=text, attachments=attachments):
-            return [("user", p) for p in _said(text or "", attachments, limits=limits)]
-        case AgentToAgentMessage(content=text, sender=sender, attachments=attachments):
-            body = text if text is not None else ""
-            labeled = f"[from {sender}]: {body}" if sender is not None else body
-            return [("user", p) for p in _said(labeled, attachments, limits=limits)]
+        # Whoever is named is named: another agent, or a person not the session's user.
+        case UserMessage() | AgentMessage():
+            return [
+                ("user", p)
+                for p in _user_parts(
+                    labeled_text(record),
+                    record.attachments,
+                    limits=limits,
+                )
+            ]
         # A harness note is no one's turn; it rides the user side, marked.
         case SystemMessage(content=str() as text) if text:
             note = f"<system-reminder>\n{text}\n</system-reminder>"
             return [("user", {"text": note})]
-        case TurnContext() if record.text():
+        case SessionContext() if record.text():
             note = f"<system-reminder>\n{record.text()}\n</system-reminder>"
             return [("user", {"text": note})]
         case AssistantMessage(content=str() as text) if text:
+            # Trim control-character loops that older replies carried through
+            # compaction and back into Gemini requests.
+            if len(text) >= _LOOP_LENGTH and _CONTROL_RUN.fullmatch(
+                text[-_LOOP_LENGTH:],
+            ):
+                clean = text.rstrip(text[-1])
+                return [("model", {"text": clean})] if clean else []
             return [("model", _signed({"text": text}, extra=record.extra))]
         case ToolCall(name=name, arguments=arguments):
             call: dict[str, object] = {
                 "functionCall": {"name": name, "args": mutable(arguments)},
             }
             return [("model", _signed(call, extra=record.extra))]
-        case ToolResult():
+        case ToolMessage():
             text = record.text()
-            if record.is_error is True and text:
+            if record.is_error and text:
                 text = f"[Error] {text}"
             response: dict[str, object] = {
                 "functionResponse": {
@@ -561,7 +662,7 @@ def _parts(
             return []
 
 
-def _said(
+def _user_parts(
     text: str,
     attachments: Sequence[Attachment],
     *,
@@ -662,7 +763,13 @@ def _thinking(
     if capability.thinking_effort == frozenset({"none"}):
         return config
     if capability.effort_as_level:
-        levels = {"min": "minimal", "low": "low", "medium": "medium", "high": "high"}
+        levels = {
+            "min": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh",
+        }
         # Gemini 3 accepts ``thinkingBudget`` only for backwards compatibility.
         if effort not in levels:
             raise ValueError(f"Effort {effort!r} has no Gemini thinkingLevel.")
@@ -824,4 +931,5 @@ def _retry_after(fields: Mapping[str, object], *, headers: Mapping[str, str]) ->
     seconds = _number(lower.get("retry-after"))
     if seconds is not None:
         return seconds
-    return reset_sec(str(fields.get("message") or "").casefold())
+    # A missing message reads as ``none``, which names no reset.
+    return reset_sec(str(fields.get("message")).casefold())

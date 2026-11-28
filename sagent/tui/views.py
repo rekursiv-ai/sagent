@@ -36,10 +36,11 @@ from sagent.tui.render import Scrollback, error_text
 from sagent.tui.replay import replay
 from sagent.tui.slash import Commands
 from sagent.tui.status import Status
+from sagent.tui.theme import ThemeState
 
 
 if TYPE_CHECKING:
-    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit import key_binding
 
     from sagent.agent.team import Team
     from sagent.providers.types import ModelCatalog
@@ -49,7 +50,8 @@ if TYPE_CHECKING:
 else:
     from wrapt import lazy_import
 
-    KeyBindings = lazy_import("prompt_toolkit.key_binding", "KeyBindings")  # 80 ms.
+    # Annotation-only, so not eager; a module, so ``@dataclass`` never probes it.
+    key_binding = lazy_import("prompt_toolkit.key_binding")
 
 
 __all__ = [
@@ -74,7 +76,7 @@ class View:
     deferred: Deferred
     status: Status
     scrollback: Scrollback
-    keys: KeyBindings
+    keys: key_binding.KeyBindings
     commands: Commands
     uncommit: Callable[[], None]
 
@@ -89,6 +91,7 @@ class Views:
       catalog: Where each view's model settings find models.
       commands: Builds each view's commands.
       switched: Called after the focus moves.
+      theme: The terminal's theme, shared across agent views.
 
     """
 
@@ -101,7 +104,9 @@ class Views:
         catalog: ModelCatalog,
         commands: Callable[..., Commands] = Commands,
         switched: Callable[[], None] = lambda: None,
+        theme: ThemeState | None = None,
     ) -> None:
+        self.theme = theme if theme is not None else ThemeState()
         self.team = team
         self.printer = printer
         self.catalog = catalog
@@ -188,7 +193,7 @@ class Views:
         ]
         for view in gone:
             del self._views[view.label]
-            self._screens.pop(view.label, None)
+            del self._screens[view.label]
             self._close(view)
         self._joined &= set(lineage)
         self._adopt()
@@ -205,7 +210,7 @@ class Views:
     async def watch(self, interval_sec: float = 0.2) -> None:
         """Call ``follow`` each ``interval_sec``, until cancelled."""
         while True:
-            await asyncio.sleep(interval_sec)
+            await asyncio.sleep(interval_sec)  # house-ignore[sleep] -- A redraw tick.
             self.follow()
 
     def hold(self) -> None:
@@ -274,7 +279,7 @@ class Views:
         """Take every view off its runtime; wait for its commands and the stops."""
         if self.team is not None and self.team.to_user == self._to_user:
             self.team.to_user = None
-        self.release(show=False)
+        self.release(show=False)  # pragma: no mutate[truthiness] -- Only truth is read.
         self._hide(self.current)
         for view in self._views.values():
             self._close(view)
@@ -288,18 +293,18 @@ class Views:
 
     def _adopt(self) -> None:
         """Have each agent new to the team take up the settings its ancestors chose."""
-        if self.team is None:
+        team = self.team
+        if team is None:
             return
         root = self._views[self._root_label].commands
-        for label in self.team:
-            if label not in self._joined:
-                self._joined.add(label)
-                self._track(asyncio.create_task(self._inherit(root, label)))
+        for label in set(team) - self._joined:
+            self._joined.add(label)
+            self._track(asyncio.create_task(self._inherit(team, root, label)))
 
-    async def _inherit(self, root: Commands, label: str) -> None:
-        """Take up, for ``label``, what its ancestors chose."""
-        if self.team is not None and label in self.team:
-            _ = await root.commands_for(self.team, label)
+    async def _inherit(self, team: Team, root: Commands, label: str) -> None:
+        """Take up, for ``label``, what its ancestors chose, unless it left first."""
+        if label in team:
+            _ = await root.child_commands(team, label)
 
     def _track(self, task: asyncio.Task[None]) -> None:
         """Keep ``task`` until it ends; print why, if it fails."""
@@ -313,7 +318,6 @@ class Views:
         scrollback = Scrollback(
             self.printer,
             tools=agent.tools,
-            markers=runtime.markers,
             home=runtime.tool_context.origin,
         )
         status = Status(runtime, spend=agent.spend_usd)
@@ -330,12 +334,13 @@ class Views:
             commands=self._make(
                 agent,
                 catalog=self.catalog,
-                say=scrollback.show,
+                print_output=scrollback.show,
                 screen=self.screen(label),
                 panes=panes,
                 team=self.team,
                 focus=self.focus,
                 screens=self.screen,
+                theme=self.theme,
             ),
             uncommit=commit_panes(runtime, panes),
         )
@@ -369,7 +374,7 @@ class Views:
         self._tasks.discard(task)
         if not task.cancelled() and (e := task.exception()) is not None:
             logger.warning("stopping an agent failed", exc_info=e)
-            self.printer.error(error_text(e))
+            self.printer.error(error_text(e), prose=True)
 
 
 class _Screen:

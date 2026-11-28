@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import asyncio
 import logging
+import time
 
 import pytest
 
@@ -12,6 +15,7 @@ from sagent.runtime.exceptions import (
     RoundLimitError,
     UserFacingError,
     describe,
+    local_time,
     log_exception_or_warning,
     log_task_exception,
 )
@@ -32,6 +36,21 @@ def test_round_limit_names_rounds_and_cap() -> None:
     assert str(error) == "Tool-call rounds exhausted: 7 >= 5"
     assert error.rounds == 7
     assert error.max_rounds == 5
+
+
+def test_local_time_is_the_local_date_as_date_prints_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Pacific/Honolulu")
+    time.tzset()
+    try:
+        # 2026-10-31T16:00:00Z is 06:00 in Honolulu, which keeps no daylight time.
+        assert (
+            local_time(datetime(2026, 10, 31, 16, tzinfo=UTC)) == "Sat Oct 31 06:00:00"
+        )
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_describe_omits_an_empty_message() -> None:

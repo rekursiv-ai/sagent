@@ -1,8 +1,7 @@
 r"""The scrollback, printed with Rich.
 
 A call's header sits at the indent. Under it, at the output indent, come its
-input rows, the first after the mark, then its results with no mark: the mark
-says input, so a long body is not a column of boxes.
+input rows, then its results.
 
 A result names the call it belongs to, and the printer alone decides whether to
 label that call again: it does unless the last row on screen is that call's,
@@ -10,7 +9,7 @@ whoever wrote the rows since.
 
 Typical usage example:
 
-  printer = ConsolePrinter(Console(stderr=True))
+  printer = ConsolePrinter(Console(file=Screen(sys.stderr)))
   bash = Header(key="1", label="Bash list files\\nls -la", display=Bash().display)
   printer.call(bash)
   printer.output("a.py", display=bash.display, header=bash)
@@ -19,38 +18,40 @@ Typical usage example:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, override
+from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, Self, TextIO, override
 
 import contextlib
 import io
 import re
 import sys
 
+from rich.cells import cell_len
+from rich.console import Console
+from rich.style import Style
+from rich.text import Text
+
 from sagent.runtime import types
-from sagent.tools.display import Elided
+from sagent.tools.display import DisplaySpec, Elided
 from sagent.tui.diff import highlight_source, render_diff
 from sagent.tui.markdown import TightMarkdown
+from sagent.tui.theme import ThemeState, load_theme
 from sagent.tui.types import Sticky, fill, hang
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Iterable, Iterator, Sequence
+    from types import TracebackType
 
-    from rich.cells import cell_len
-    from rich.color import Color
-    from rich.console import Console
-    from rich.style import Style
-    from rich.text import Text
+    from prompt_toolkit.output.color_depth import ColorDepth
+    from prompt_toolkit.output.defaults import create_output
 
-    from sagent.tools.display import DisplaySpec, ToolDisplay
+    from sagent.tools.display import ToolDisplay
     from sagent.tui.types import Header
 else:
     from wrapt import lazy_import
 
-    cell_len = lazy_import("rich.cells", "cell_len")
-    Color = lazy_import("rich.color", "Color")
-    Style = lazy_import("rich.style", "Style")
-    Text = lazy_import("rich.text", "Text")
+    ColorDepth = lazy_import("prompt_toolkit.output.color_depth", "ColorDepth")
+    create_output = lazy_import("prompt_toolkit.output.defaults", "create_output")
 
 
 __all__ = [
@@ -59,53 +60,65 @@ __all__ = [
     "Screen",
     "TextStream",
     "Title",
+    "terminal_console",
 ]
+
+
+def terminal_console(file: TextIO) -> Console:
+    """Return a Rich console using prompt-toolkit's color-depth selection.
+
+    Args:
+      file: The destination stream, including its terminal status.
+
+    Returns:
+      console: A console with the same color depth as prompt-toolkit.
+
+    """
+    depth = create_output(stdout=file).get_default_color_depth()
+    systems: dict[ColorDepth, Literal["standard", "256", "truecolor"] | None] = {
+        ColorDepth.DEPTH_1_BIT: None,
+        ColorDepth.DEPTH_4_BIT: "standard",
+        ColorDepth.DEPTH_8_BIT: "256",
+        ColorDepth.DEPTH_24_BIT: "truecolor",
+    }
+    return Console(file=file, color_system=systems[depth])
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ConsoleStyle:
-    """The scrollback's colors, for a dark terminal."""
+    """Explicit scrollback style overrides, with the original appearance by default."""
 
-    quiet: Style = field(default_factory=lambda: Style(dim=True))
+    quiet: Style = field(default_factory=lambda: load_theme().style("muted"))
     """What the harness says: notes, calls, their input and output, reasoning."""
 
-    heading: Style = field(default_factory=lambda: Style(dim=True, italic=True))
+    heading: Style = field(
+        default_factory=lambda: load_theme().style("thinking"),
+    )
     """The ``∴ Thinking`` over the reasoning."""
 
-    user: Style = field(
-        default_factory=lambda: Style(
-            color=Color.from_ansi(7),
-            bgcolor=Color.from_rgb(55, 55, 55),
-        ),
-    )
+    user: Style = field(default_factory=lambda: load_theme().style("user"))
     """The bar of what the user said."""
 
     to_agent: Style = field(
-        default_factory=lambda: Style(
-            color=Color.from_ansi(7),
-            bgcolor=Color.from_rgb(25, 45, 70),
-        ),
+        default_factory=lambda: load_theme().style("to_agent"),
     )
     """The bar of what another agent sent this one."""
 
     to_user: Style = field(
-        default_factory=lambda: Style(
-            color=Color.from_ansi(0),
-            bgcolor=Color.from_rgb(150, 115, 30),
-        ),
+        default_factory=lambda: load_theme().style("to_user"),
     )
     """The bar of what an agent sent the user."""
 
     failure: Style = field(
-        default_factory=lambda: Style(dim=True, color=Color.from_ansi(1)),
+        default_factory=lambda: load_theme().style("failure"),
     )
     """What failed."""
 
-    rule: Style = field(default_factory=lambda: Style(color=Color.from_ansi(1)))
+    rule: Style = field(default_factory=lambda: load_theme().style("error"))
     """The rules around why the agent stopped."""
 
     halted: Style = field(
-        default_factory=lambda: Style(bold=True, color=Color.from_ansi(1)),
+        default_factory=lambda: load_theme().style("error") + Style(bold=True),
     )
     """Why the agent stopped, and what the user can do."""
 
@@ -114,24 +127,25 @@ class ConsolePrinter:
     """Scrollback on a Rich console.
 
     Args:
-      console: Where to print; built inside ``patch_stdout`` so its writes
-        land above the prompt.
+      console: Where to print: a console writing to a ``Screen``. A row the
+        screen counts between a call and its result, this printer's or another
+        writer's sent through it (as ``run`` sends stdout and stderr), labels
+        that call again.
       show_thinking: Whether reasoning shows; hidden by default, though the
         session keeps every summary the model returns.
       max_label_lines: The most rows one call's header may take; its input
         is bounded by its display's ``command.lines``.
-      style: The colors; dark-terminal ones when omitted.
-      mark: What a call's first input row shows in ``output_indent``'s middle.
-      screen: What every row reaches the terminal through, this printer's and
-        the rest of the program's, so a row written past this printer labels the
-        next result's call again; one over the console's own file when omitted.
+      style: Explicit scrollback overrides; the current theme when omitted.
+      theme: Shared live theme selection; original appearance when omitted.
+
+    Raises:
+      TypeError: ``console`` writes to no ``Screen``.
 
     """
 
     indent = "  "
     output_indent = indent + "  "
-    """What starts every row under a call's header but its first input row: the
-    header's indent, a cell for the mark, and a space."""
+    """What starts every row under a call's header."""
 
     def __init__(
         self,
@@ -140,23 +154,38 @@ class ConsolePrinter:
         show_thinking: bool = False,
         max_label_lines: int = 12,
         style: ConsoleStyle | None = None,
-        mark: str = "⎿",
-        screen: Screen | None = None,
+        theme: ThemeState | None = None,
     ) -> None:
-        self.screen = screen if screen is not None else Screen(console.file)
-        console.file = self.screen
+        if not isinstance(console.file, Screen):
+            raise TypeError(f"The console writes to {console.file!r}, not a Screen.")
+        self.screen = console.file
         self.console = console
         self.show_thinking = show_thinking
         self.max_label_lines = max_label_lines
-        self.style = style if style is not None else ConsoleStyle()
-        self.mark = mark
+        self.theme = theme if theme is not None else ThemeState()
+        self._style = style
         self.sticky = Sticky()
         self.gap_owed = False
-        # pragma: no mutate start -- no screen has written -1 rows, so this names no
-        # call's row before the first one prints.
-        self._last_row: tuple[str, int] = ("", -1)
-        """The call whose row is the last on screen, and ``screen.rows`` then."""
-        # pragma: no mutate end
+        self._tail: _Tail | None = None
+
+    @property
+    def style(self) -> ConsoleStyle:
+        """Return explicit overrides or the currently selected theme's styles."""
+        theme = self.theme.current
+        return (
+            self._style
+            if self._style is not None
+            else ConsoleStyle(
+                quiet=theme.style("muted"),
+                heading=theme.style("thinking"),
+                user=theme.style("user"),
+                to_agent=theme.style("to_agent"),
+                to_user=theme.style("to_user"),
+                failure=theme.style("failure"),
+                rule=theme.style("error"),
+                halted=theme.style("error") + Style(bold=True),
+            )
+        )
 
     @property
     def output_width(self) -> int:
@@ -164,9 +193,19 @@ class ConsolePrinter:
         return self.console.width - cell_len(self.output_indent)
 
     def line(self, text: str) -> None:
-        """Write ``text`` as it is, with no markup read in it."""
+        """Write ``text`` as it is, with no markup read in it.
+
+        Args:
+          text: The literal line to print in the current theme.
+
+        """
         self._gap()
-        self.console.print(_shown(text), markup=False, highlight=False)
+        self.console.print(
+            _shown(text),
+            style=self.theme.current.style("text"),
+            markup=False,
+            highlight=False,
+        )
 
     def note(self, text: str, *, lead: str = "", prose: bool = False) -> None:
         """Write ``text`` dim, after ``lead``.
@@ -188,7 +227,7 @@ class ConsolePrinter:
         )
 
     def user(self, text: str) -> None:
-        """Write ``text`` as dark-gray bars, between blank lines.
+        """Write ``text`` as user-styled bars, between blank lines.
 
         A user message starts a turn, so the turn's fills narrow again.
 
@@ -196,7 +235,7 @@ class ConsolePrinter:
           text: What the user said.
 
         """
-        self.sticky.row = 0
+        self.sticky = Sticky()
         self._bar("> ", text=_shown(text), style=self.style.user)
 
     def agent(self, sender: str, recipient: str | None, text: str) -> None:
@@ -217,7 +256,9 @@ class ConsolePrinter:
         """Write a block of the reply, after a blank line."""
         self.gap_owed = True
         self._gap()
-        self.console.print(TightMarkdown(_shown(text), sticky=self.sticky))
+        self.console.print(
+            TightMarkdown(_shown(text), sticky=self.sticky, theme=self.theme.current),
+        )
 
     def thinking(self, text: str, *, opens: bool, closes: bool) -> None:
         """Write the reasoning's rows, indented and dim.
@@ -240,7 +281,7 @@ class ConsolePrinter:
         self._rows(lines, first=indent, rest=indent, prose=True)
 
     def call(self, header: Header) -> None:
-        """Write the label, wrapped, then the input rows, the first after ``mark``.
+        """Write the label, wrapped, then the input rows at the output indent.
 
         A summary carries its argument whole, so the cap is here, where the
         width is known: ``max_label_lines`` rows, the last saying how many more.
@@ -256,7 +297,7 @@ class ConsolePrinter:
         name, sep, _ = label.partition(" ")
         # Continuations hang under the argument, so the tool name stands alone;
         # a name taking over half the width leaves too little room, so wrap flush.
-        under = cell_len(name) + 1 <= (self.console.width - cell_len(self.indent)) // 2
+        under = 2 * (cell_len(name) + 1) <= self.console.width - cell_len(self.indent)
         indent = Text(self.indent, style=self.style.quiet)
         hang(
             self.console,
@@ -272,15 +313,20 @@ class ConsolePrinter:
         rest = rest.rstrip("\n")
         if rest.strip():
             # An unknown or empty language highlights as plain text.
-            body = highlight_source(rest, display.command_language)
-            body.stylize(self.style.quiet)
+            body = highlight_source(
+                rest,
+                display.command_language,
+                theme=self.theme.current,
+            )
+            body.stylize_before(self.style.quiet)
+            output_indent = Text(self.output_indent, style=self.style.quiet)
             self._rows(
-                display.command.keep(list(body.split("\n", allow_blank=True))),
-                first=Text(f"{self.indent}{self.mark} ", style=self.style.quiet),
-                rest=Text(self.output_indent, style=self.style.quiet),
+                display.command.keep(list(body.split())),
+                first=output_indent,
+                rest=output_indent,
                 spec=display.command,
             )
-        self._last_row = (header.key, self.screen.rows)
+        self._tail = _Tail(key=header.key, rows=self.screen.rows)
 
     def output(
         self,
@@ -302,11 +348,15 @@ class ConsolePrinter:
         lines = display.output.keep(self._lines(text.rstrip("\n"), self.style.quiet))
         if not lines:
             return
-        self._relabel(header)
-        self._gap()
-        indent = Text(self.output_indent, style=self.style.quiet)
-        self._rows(lines, first=indent, rest=indent, spec=display.output)
-        self._record_last(header)
+        with self._under(header):
+            self._gap()
+            output_indent = Text(self.output_indent, style=self.style.quiet)
+            self._rows(
+                lines,
+                first=output_indent,
+                rest=output_indent,
+                spec=display.output,
+            )
 
     def diff(
         self,
@@ -325,27 +375,32 @@ class ConsolePrinter:
           header: The call it belongs to.
 
         """
-        self._relabel(header)
-        self._gap()
-        render_diff(
-            self.console,
-            _shown(diff),
-            row_indent=self.output_indent,
-            path=_shown(path),
-            lines=lines,
-            sticky=self.sticky,
-        )
-        self._record_last(header)
+        with self._under(header):
+            self._gap()
+            render_diff(
+                self.console,
+                _shown(diff),
+                row_indent=self.output_indent,
+                path=_shown(path),
+                lines=lines,
+                sticky=self.sticky,
+                theme=self.theme.current,
+            )
 
-    def error(self, text: str) -> None:
-        """Write what failed outside any call, red after ``✗`` at the indent."""
-        self._failure(text, indent=self.indent)
+    def error(self, text: str, *, prose: bool = False) -> None:
+        """Write what failed outside any call, red after ``✗`` at the indent.
+
+        Args:
+          text: What failed.
+          prose: Whether it is a sentence, which breaks between words.
+
+        """
+        self._failure(text, indent=self.indent, prose=prose)
 
     def failed(self, text: str, *, header: Header | None = None) -> None:
         """Write how the call ``header`` names failed, red after ``✗``, under it."""
-        self._relabel(header)
-        self._failure(text, indent=self.output_indent)
-        self._record_last(header)
+        with self._under(header):
+            self._failure(text, indent=self.output_indent)
 
     def halt(self, text: str) -> None:
         """Write ``text`` bold red, wrapped between two rules as wide as a fill.
@@ -383,7 +438,7 @@ class ConsolePrinter:
         self.gap_owed = True
 
     # Every row keeps all its text, wrapped under the text, never under ``✗``.
-    def _failure(self, text: str, *, indent: str) -> None:
+    def _failure(self, text: str, *, indent: str, prose: bool = False) -> None:
         """Write ``text`` in red after ``indent``, its first row after ``✗``; never nothing."""
         self._gap()
         shown = text.rstrip("\n") if text.strip() else "<no error message>"
@@ -391,6 +446,7 @@ class ConsolePrinter:
             self._lines(shown, self.style.failure),
             first=Text(f"{indent}✗ ", style=self.style.failure),
             rest=Text(f"{indent}  ", style=self.style.failure),
+            prose=prose,
         )
 
     # A dropped run's marker always folds: cut with ``…``, it would hide the count it
@@ -407,6 +463,8 @@ class ConsolePrinter:
         prose: bool = False,
     ) -> None:
         """Print each line hung after ``rest``, the very first after ``first``."""
+        width = width or self.console.width
+        spec = spec or DisplaySpec()
         for i, line in enumerate(lines):
             lead = first if i == 0 else rest
             if isinstance(line, Elided):
@@ -416,17 +474,22 @@ class ConsolePrinter:
                     marker,
                     first=lead,
                     rest=rest,
-                    width=width or self.console.width,
+                    width=width,
                 )
                 continue
+            # Words wrap under the column their line started in: a help row's
+            # under its words, not back under its name.
+            column = _column(line.plain) if prose else 0
+            if 2 * (rest.cell_len + column) > width:
+                column = 0
             hang(
                 self.console,
                 line,
                 first=lead,
-                rest=rest,
-                width=width or self.console.width,
-                limit=spec.width if spec is not None else 0,
-                overflow=spec.overflow if spec is not None else "fold",
+                rest=rest + " " * column,
+                width=width,
+                limit=spec.width,
+                overflow=spec.overflow,
                 prose=prose,
                 background=background,
             )
@@ -436,17 +499,21 @@ class ConsolePrinter:
         if not text:
             return []
         shown = Text(_shown(text).removesuffix("\n"), style=style)
-        return list(shown.split("\n", allow_blank=True))
+        return list(shown.split(allow_blank=True))
 
-    def _relabel(self, header: Header | None) -> None:
-        """Label the call ``header`` again, unless the last row on screen is its."""
-        if header is not None and self._last_row != (header.key, self.screen.rows):
+    # The call is labelled again unless the last row on screen is its, and its rows then
+    # end where the rows written inside do.
+    @contextlib.contextmanager
+    def _under(self, header: Header | None) -> Generator[None]:
+        """Print the rows written inside under the call ``header``, labelled if need be."""
+        if header is not None and self._tail != _Tail(
+            key=header.key,
+            rows=self.screen.rows,
+        ):
             self.call(header)
-
-    def _record_last(self, header: Header | None) -> None:
-        """Record that the last row on screen is the call ``header``'s."""
+        yield
         if header is not None:
-            self._last_row = (header.key, self.screen.rows)
+            self._tail = _Tail(key=header.key, rows=self.screen.rows)
 
     def _gap(self) -> None:
         """Print the blank line owed after a user bar or before a reply block."""
@@ -474,15 +541,23 @@ class TextStream(Protocol):
         """Return its file descriptor."""
         ...
 
+    @property
+    def encoding(self) -> str | None:
+        """Return the encoding it writes in; ``None`` for one held in memory."""
+        ...
 
-# A ``StringIO`` only for its type: Rich's ``Console.file`` takes an ``IO[str]``, and
-# typeshed reconciles ``TextIOBase`` with ``TextIO`` only there. Every write goes on
-# to ``stream``; the buffer stays empty.
-class Screen(io.StringIO):
-    """A stream to the terminal that counts the rows written through it.
+    @property
+    def errors(self) -> str | None:
+        """Return how it handles text its encoding cannot hold."""
+        ...
+
+
+class Screen(TextIO):
+    """A write-only stream to the terminal that counts the rows written through it.
 
     A row ends at a newline, so a write that moves nothing, such as the title's
-    escape, counts for none.
+    escape, counts for none. Its encoding and errors are its stream's; reading
+    and seeking raise ``io.UnsupportedOperation``, and it has no ``buffer``.
 
     Args:
       stream: Where the writes go.
@@ -490,7 +565,6 @@ class Screen(io.StringIO):
     """
 
     def __init__(self, stream: TextStream) -> None:
-        super().__init__()
         self.stream = stream
         self.rows = 0
         """Rows written so far: the newlines."""
@@ -500,6 +574,12 @@ class Screen(io.StringIO):
         """Write ``s`` to the stream, and count its rows."""
         self.rows += s.count("\n")
         return self.stream.write(s)
+
+    @override
+    def writelines(self, lines: Iterable[str], /) -> None:
+        """Write each of ``lines``."""
+        for line in lines:
+            self.write(line)
 
     @override
     def flush(self) -> None:
@@ -516,6 +596,125 @@ class Screen(io.StringIO):
         """Return the stream's file descriptor."""
         return self.stream.fileno()
 
+    @override
+    def writable(self) -> bool:
+        """Return ``True``: a screen is written."""
+        return True
+
+    @override
+    def readable(self) -> bool:
+        """Return ``False``: a screen is never read."""
+        return False
+
+    @override
+    def seekable(self) -> bool:
+        """Return ``False``: a screen only moves forward."""
+        return False
+
+    @property
+    @override
+    def encoding(self) -> str:
+        """Return the stream's encoding; ``utf-8``, as Rich reads none, if it has none."""
+        return self.stream.encoding or "utf-8"
+
+    @property
+    @override
+    def errors(self) -> str | None:
+        """Return how the stream handles text its encoding cannot hold."""
+        return self.stream.errors
+
+    @property
+    @override
+    def newlines(self) -> None:
+        """Return ``None``: nothing is read, so no newline was seen."""
+        return None
+
+    @property
+    @override
+    def buffer(self) -> BinaryIO:
+        """Raise ``AttributeError``: as ``StringIO`` has none, a screen has no bytes."""
+        raise AttributeError("buffer")
+
+    @property
+    @override
+    def line_buffering(self) -> bool:
+        """Return ``False``: the stream decides when to flush."""
+        return False
+
+    @property
+    @override
+    def mode(self) -> str:
+        """Return ``w``."""
+        return "w"
+
+    @property
+    @override
+    def name(self) -> str:
+        """Return ``<screen>``."""
+        return "<screen>"
+
+    @property
+    @override
+    def closed(self) -> bool:
+        """Return ``False``: closing the stream is its owner's."""
+        return False
+
+    @override
+    def close(self) -> None:
+        """Leave the stream open: its owner closes it."""
+
+    @override
+    def read(self, n: int = -1, /) -> str:
+        """Raise: a screen is never read."""
+        raise io.UnsupportedOperation("read")
+
+    @override
+    def readline(self, limit: int = -1, /) -> str:
+        """Raise: a screen is never read."""
+        raise io.UnsupportedOperation("readline")
+
+    @override
+    def readlines(self, hint: int = -1, /) -> list[str]:
+        """Raise: a screen is never read."""
+        raise io.UnsupportedOperation("readlines")
+
+    @override
+    def seek(self, offset: int, whence: int = 0, /) -> int:
+        """Raise: a screen only moves forward."""
+        raise io.UnsupportedOperation("seek")
+
+    @override
+    def tell(self) -> int:
+        """Raise: a screen only moves forward."""
+        raise io.UnsupportedOperation("tell")
+
+    @override
+    def truncate(self, size: int | None = None, /) -> int:
+        """Raise: a screen only moves forward."""
+        raise io.UnsupportedOperation("truncate")
+
+    @override
+    def __enter__(self) -> Self:
+        return self
+
+    @override
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        value: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> None:
+        del kind, value, traceback
+
+    @override
+    def __iter__(self) -> Iterator[str]:
+        raise io.UnsupportedOperation("iter")
+
+    @override
+    def __next__(self) -> str:
+        raise io.UnsupportedOperation("next")
+
 
 class Title:
     """The terminal's title bar, the agent's status; an observer of its runtime.
@@ -529,17 +728,17 @@ class Title:
 
     def __call__(self, event: types.RuntimeEvent) -> None:
         """Take ``event`` when it is a new status."""
-        if isinstance(event, types.StatusChanged):
+        if isinstance(event, types.SessionTitleChanged):
             self.update(event)
 
-    def update(self, given: types.StatusChanged) -> None:
+    def update(self, given: types.SessionTitleChanged) -> None:
         """Set the title to ``given``'s text, if that changes it.
 
         Args:
           given: The status, folded to one line of at most 80 characters.
 
         """
-        one = " ".join(_shown(given.text).split())
+        one = " ".join(_shown(given.title).split())
         one = one if len(one) <= 80 else one[:79] + "…"
         if one == self._text:
             return
@@ -555,12 +754,33 @@ class Title:
         return self._text
 
 
+# Only an indented line is a listing's row: a sentence's double space after a period
+# would otherwise hang its rows mid-line.
+def _column(plain: str) -> int:
+    """Return where a line's words start: an indented row's second column, else its indent."""
+    indent = len(plain) - len(plain.lstrip(" "))
+    gap = re.search(r"\S {2,}(?=\S)", plain) if indent else None
+    return gap.end() if gap else indent
+
+
 # What a model or a tool wrote reaches the terminal here, and Rich keeps ESC: left in,
 # it could clear the screen, retitle the window, or draw a fake prompt.
 def _shown(text: str) -> str:
     """Return ``text`` with each control character but tab and newline in caret form."""
     return re.sub(
-        r"[\x00-\x08\x0b-\x1f\x7f]",
+        # The C0 controls but tab and newline, then DEL.
+        r"[\000-\010\013-\037\177]",
         lambda m: f"^{chr(ord(m.group()) ^ 0x40)}",
         text,
     )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Tail:
+    """The call whose row is the last on screen, and where its rows end."""
+
+    key: str
+    """The call's ``Header.key``."""
+
+    rows: int
+    """``screen.rows`` right after its last row."""

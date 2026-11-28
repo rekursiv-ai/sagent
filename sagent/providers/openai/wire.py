@@ -29,6 +29,18 @@ import uuid
 
 from treekle import ReadError, from_plain, json_loads
 
+from sagent.journal.types import (
+    AgentMessage,
+    AssistantMessage,
+    ContextClear,
+    SessionContext,
+    SystemMessage,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    labeled_text,
+)
 from sagent.model import image
 from sagent.model.exceptions import (
     AuthError,
@@ -40,29 +52,25 @@ from sagent.model.exceptions import (
     RequestTooLargeError,
 )
 from sagent.providers.types import UsageWindow
-from sagent.session.types import (
-    AgentToAgentMessage,
-    ContextClear,
-    SystemMessage,
-    TurnContext,
-    UserMessage,
-)
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
 
-    from sagent.model.capability import ModelLimits
+    from sagent.journal.types import Attachment, SessionRecord
+    from sagent.model.capability import ModelLimits, ThinkingEffort
     from sagent.model.types import Request
-    from sagent.session.types import Attachment, SessionRecord
 
 
 __all__ = [
     "cache_key",
+    "effort",
     "events",
     "flatten",
+    "gpt_6",
     "image_url",
     "rate_limits",
+    "results_first",
     "to_exception",
     "user_content",
 ]
@@ -111,6 +119,49 @@ def flatten(records: Iterable[SessionRecord]) -> Iterator[SessionRecord]:
             yield record
 
 
+def results_first(records: Iterable[SessionRecord]) -> Iterator[SessionRecord]:
+    """Yield ``records`` flattened, each user-side record moved after the results it interrupts.
+
+    Args:
+      records: A conversation.
+
+    Yields:
+      record: Each record; one on the user's side (``user_content``) that falls
+        between a turn's calls and their results comes after the last result.
+
+    """
+    held: list[SessionRecord] = []
+    waiting: set[str] = set()
+    in_turn = False  # pragma: no mutate[truthiness] -- Only truth is read.
+    for record in flatten(records):
+        if isinstance(record, AssistantMessage | Thinking | ToolCall):
+            if not in_turn:
+                yield from held
+                held.clear()
+                waiting.clear()
+                in_turn = True
+            if isinstance(record, ToolCall):
+                waiting.add(record.call_id)
+            yield record
+        elif user_content(record) is not None:
+            in_turn = False  # pragma: no mutate[truthiness] -- Only truth is read.
+            # Sent here, it splits a turn's calls from their tool messages, which
+            # Chat Completions rejects with a 400: "An assistant message with
+            # 'tool_calls' must be followed by tool messages".
+            if waiting:
+                held.append(record)
+                continue
+            yield from held
+            held.clear()
+            yield record
+        else:
+            if isinstance(record, ToolMessage):
+                in_turn = False  # pragma: no mutate[truthiness] -- Only truth is read.
+                waiting.discard(record.call_id)
+            yield record
+    yield from held
+
+
 def user_content(record: SessionRecord) -> tuple[str, tuple[Attachment, ...]] | None:
     """Return the text and attachments ``record`` says on the user's side.
 
@@ -123,17 +174,13 @@ def user_content(record: SessionRecord) -> tuple[str, tuple[Attachment, ...]] | 
 
     """
     match record:
-        case UserMessage(content=text, attachments=attachments):
-            return text or "", attachments
-        case AgentToAgentMessage(content=text, sender=sender, attachments=attachments):
-            body = text or ""
-            return (f"[from {sender}]: {body}" if sender is not None else body), (
-                attachments
-            )
+        # Whoever is named is named: another agent, or a person not the session's user.
+        case UserMessage() | AgentMessage():
+            return labeled_text(record), record.attachments
         # A harness note is no one's turn; it rides the user side, marked.
         case SystemMessage(content=str() as text) if text:
             return f"<system-reminder>\n{text}\n</system-reminder>", ()
-        case TurnContext() if record.text():
+        case SessionContext() if record.text():
             return f"<system-reminder>\n{record.text()}\n</system-reminder>", ()
         case _:
             return None
@@ -154,10 +201,40 @@ def image_url(attachment: Attachment, *, limits: ModelLimits) -> str | None:
         return None
     return _data_url(
         attachment.data,
-        mime=attachment.mime_descriptor,
         max_edge_px=limits.max_image_edge_px,
         max_bytes=limits.max_image_bytes,
     )
+
+
+def effort(effort: ThinkingEffort) -> str:
+    """Return ``effort`` as OpenAI names it: ``min`` is ``minimal``."""
+    return "minimal" if effort == "min" else effort
+
+
+def gpt_6(model_id: str) -> bool:
+    """Return whether ``model_id`` is of GPT-5.6 or later, which reason and see alike.
+
+    Args:
+      model_id: The model's exact name.
+
+    Returns:
+      newer: Whether it reasons over every turn and bills an image by the patch
+        with no budget.
+
+    """
+    return model_id in {
+        "astra-6.2",
+        "sol-6.2",
+        "astra-6.0",
+        "sol-6.1",
+        "terra-6.1",
+        "sol-6.0",
+        "luna-6.0",
+        "sol-5.6",
+        "gpt-5.6",
+        "terra-5.6",
+        "luna-5.6",
+    }
 
 
 def cache_key(request: Request) -> str:
@@ -205,8 +282,10 @@ def to_exception(
     lower = text.lower()
     if _too_large(status, lower=lower):
         return RequestTooLargeError(text)
-    if code in ("context_length_exceeded", "string_above_max_length") or _overflowed(
-        lower,
+    if (
+        code in ("context_length_exceeded", "string_above_max_length")
+        or kind == "exceed_context_size_error"
+        or _overflowed(lower)
     ):
         return ContextOverflowError(text)
     if code in ("content_policy_violation", "content_filter") or (
@@ -301,7 +380,7 @@ def rate_limits(headers: Mapping[str, str]) -> tuple[UsageWindow, ...]:
 # Every request resends the whole conversation, so without the cache each image
 # would be shrunk and encoded again on every turn.
 @lru_cache(maxsize=64)
-def _data_url(data: bytes, *, mime: str, max_edge_px: int, max_bytes: int) -> str:
+def _data_url(data: bytes, *, max_edge_px: int, max_bytes: int) -> str:
     data, mime = image.shrink(data, max_edge_px=max_edge_px, max_bytes=max_bytes)
     return f"data:{mime};base64,{base64.b64encode(data).decode()}"
 
@@ -339,6 +418,11 @@ def _overflowed(lower: str) -> bool:
 # The spellings of every OpenAI-compatible server, pooled: a spelling only one
 # server's code knew once reached the runtime raw, and every retry repeated it.
 def _names_overflow(lower: str) -> bool:
+    if re.match(
+        r"request \(\d+ tokens\) exceeds the available context size \(\d+ tokens\)",
+        lower,
+    ):
+        return True
     phrases = (
         "context_length_exceeded",
         "maximum context length",
@@ -375,8 +459,8 @@ def _retry_after(headers: Mapping[str, str], *, fields: Mapping[str, object]) ->
             wait = None
     # A ChatGPT login's spent window says when it refills in the body.
     if wait is None:
-        wait = _number(str(fields.get("resets_in_seconds", "")))
-    if wait is None and (at := _number(str(fields.get("resets_at", "")))) is not None:
+        wait = _number(fields.get("resets_in_seconds"))
+    if wait is None and (at := _number(fields.get("resets_at"))) is not None:
         wait = at - time.time()
     if wait is not None:
         return wait
@@ -391,11 +475,11 @@ def _retry_after(headers: Mapping[str, str], *, fields: Mapping[str, object]) ->
     return max(delays, default=0.0)
 
 
-def _number(raw: str | None) -> float | None:
-    if raw is None:
-        return None
+def _number(raw: object) -> float | None:
+    """Return ``raw``, a header's text or a body's field, as a finite number."""
+    # Read as text, so a missing value, a ``bool`` or an object is no number.
     try:
-        value = float(raw)
+        value = float(str(raw))
     except ValueError:
         return None
     return value if math.isfinite(value) else None

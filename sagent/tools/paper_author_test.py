@@ -6,7 +6,7 @@ it, so nothing reaches the network.
 
 from __future__ import annotations
 
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from wesearch.fetch import FetchSession
@@ -24,7 +24,7 @@ import pytest
 
 from sagent.tools import paper_author
 from sagent.tools.paper_author import PaperAuthor
-from sagent.tools.types import ToolContext
+from sagent.tools.types import ToolContext, settled
 
 
 if TYPE_CHECKING:
@@ -36,11 +36,6 @@ if TYPE_CHECKING:
 _ADA = AuthorRecord(author_id="1741101", name="Ada", h_index=40, paper_count=120)
 _BOB = AuthorRecord(author_id="2262347", name="Bob")
 _PAPER = PaperRecord(title="Attention", year=2017, abstract="All you need, really.")
-
-
-def test_a_lookup_needs_the_session_it_shares() -> None:
-    (session,) = [f for f in fields(PaperAuthor) if f.name == "session"]
-    assert (session.default, session.default_factory) == (MISSING, MISSING)
 
 
 @pytest.mark.parametrize(
@@ -58,11 +53,13 @@ def test_summary_names_what_the_call_does(
     arguments: dict[str, PlainTree],
     label: str,
 ) -> None:
-    assert _tool().summary(arguments) == label
+    assert PaperAuthor().summary(arguments) == label
 
 
 def test_lookups_run_beside_anything(tmp_path: Path) -> None:
-    assert _tool().serialize_key(ToolContext(cwd=tmp_path), {"query": "x"}) is None
+    assert (
+        PaperAuthor().serialize_key(ToolContext(cwd=tmp_path), {"query": "x"}) is None
+    )
 
 
 @pytest.mark.asyncio
@@ -70,14 +67,25 @@ async def test_a_name_finds_authors_and_is_kept(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    session = FetchSession()
     calls = _fake(
         monkeypatch,
         "search_authors",
         AuthorSearchResult(records=[_ADA, _BOB], total=9),
     )
-    tool = _tool()
-    first = await tool.call(ToolContext(cwd=tmp_path), {"query": " Ada ", "limit": 2})
-    again = await tool.call(ToolContext(cwd=tmp_path), {"query": "Ada", "limit": 2})
+    tool = PaperAuthor()
+    first = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"query": " Ada ", "limit": 2},
+        ),
+    )
+    again = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"query": "Ada", "limit": 2},
+        ),
+    )
     assert (
         first.text()
         == again.text()
@@ -87,7 +95,7 @@ async def test_a_name_finds_authors_and_is_kept(
         )
     )
     assert first.call_id == ""
-    assert calls == [_Call(args=("Ada",), kwargs={"limit": 2, "session": tool.session})]
+    assert calls == [_Call(args=("Ada",), kwargs={"limit": 2, "session": session})]
 
 
 @pytest.mark.asyncio
@@ -96,7 +104,9 @@ async def test_a_name_that_finds_no_one_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fake(monkeypatch, "search_authors", AuthorSearchResult(records=[], total=0))
-    result = await _tool().call(ToolContext(cwd=tmp_path), {"query": "Nobody"})
+    result = await settled(
+        PaperAuthor().call(ToolContext(cwd=tmp_path), {"query": "Nobody"}),
+    )
     assert result.text() == "(no results)"
 
 
@@ -105,12 +115,20 @@ async def test_ids_are_looked_up_in_one_batch_and_kept_when_all_are_found(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    session = FetchSession()
     calls = _fake(monkeypatch, "author_metadata", [_ADA, _BOB])
-    tool = _tool()
-    first = await tool.call(ToolContext(cwd=tmp_path), {"ids": "1741101, 2262347"})
-    again = await tool.call(
-        ToolContext(cwd=tmp_path),
-        {"ids": ["1741101", "2262347"]},
+    tool = PaperAuthor()
+    first = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"ids": "1741101, 2262347"},
+        ),
+    )
+    again = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"ids": ["1741101", "2262347"]},
+        ),
     )
     assert (
         first.text()
@@ -118,7 +136,7 @@ async def test_ids_are_looked_up_in_one_batch_and_kept_when_all_are_found(
         == (f"{format_author_block(_ADA)}\n\n{format_author_block(_BOB)}")
     )
     assert calls == [
-        _Call(args=(["1741101", "2262347"],), kwargs={"session": tool.session}),
+        _Call(args=(["1741101", "2262347"],), kwargs={"session": session}),
     ]
 
 
@@ -128,10 +146,13 @@ async def test_an_id_not_found_says_so_and_is_asked_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _fake(monkeypatch, "author_metadata", [_ADA, None], [_ADA, None])
-    tool = _tool()
+    tool = PaperAuthor()
     for _ in range(2):
-        result = await tool.call(ToolContext(cwd=tmp_path), {"ids": ["1741101", "9"]})
+        result = await settled(
+            tool.call(ToolContext(cwd=tmp_path), {"ids": ["1741101", "9"]}),
+        )
         assert result.text() == f"{format_author_block(_ADA)}\n\n9: not found"
+        assert result.call_id == ""
     assert len(calls) == 2
 
 
@@ -140,13 +161,14 @@ async def test_an_authors_papers_come_with_every_filter_and_are_kept(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    session = FetchSession()
     calls = _fake(
         monkeypatch,
         "author_papers",
         Listing(records=[_PAPER], complete=False),
         Listing(records=[], complete=True),
     )
-    tool = _tool()
+    tool = PaperAuthor()
     arguments: dict[str, PlainTree] = {
         "ids": "1741101",
         "operation": "papers",
@@ -155,11 +177,17 @@ async def test_an_authors_papers_come_with_every_filter_and_are_kept(
         "year_to": 2020,
         "abstract_chars": 3,
     }
-    first = await tool.call(ToolContext(cwd=tmp_path), arguments)
-    again = await tool.call(ToolContext(cwd=tmp_path), arguments)
-    none = await tool.call(
-        ToolContext(cwd=tmp_path),
-        {"ids": "2262347", "operation": "papers"},
+    first = await settled(
+        tool.call(ToolContext(cwd=tmp_path, fetch_session=session), arguments),
+    )
+    again = await settled(
+        tool.call(ToolContext(cwd=tmp_path, fetch_session=session), arguments),
+    )
+    none = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"ids": "2262347", "operation": "papers"},
+        ),
     )
     assert (
         first.text()
@@ -176,7 +204,7 @@ async def test_an_authors_papers_come_with_every_filter_and_are_kept(
             "limit": 5,
             "year_from": 2015,
             "year_to": 2020,
-            "session": tool.session,
+            "session": session,
         },
     )
     assert len(calls) == 2
@@ -188,9 +216,11 @@ async def test_a_complete_listing_has_no_notice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _fake(monkeypatch, "author_papers", Listing(records=[_PAPER], complete=True))
-    result = await _tool().call(
-        ToolContext(cwd=tmp_path),
-        {"ids": "1741101", "operation": "papers"},
+    result = await settled(
+        PaperAuthor().call(
+            ToolContext(cwd=tmp_path),
+            {"ids": "1741101", "operation": "papers"},
+        ),
     )
     assert result.text() == format_record(_PAPER)
 
@@ -211,9 +241,9 @@ async def test_a_failed_lookup_is_an_error_and_is_not_kept(
     arguments: dict[str, PlainTree],
 ) -> None:
     calls = _fake(monkeypatch, name, PaperError("S2 is down"), PaperError("still down"))
-    tool = _tool()
-    first = await tool.call(ToolContext(cwd=tmp_path), arguments)
-    again = await tool.call(ToolContext(cwd=tmp_path), arguments)
+    tool = PaperAuthor()
+    first = await settled(tool.call(ToolContext(cwd=tmp_path), arguments))
+    again = await settled(tool.call(ToolContext(cwd=tmp_path), arguments))
     assert (first.is_error, first.text()) == (True, "S2 is down")
     assert again.text() == "still down"
     assert len(calls) == 2
@@ -223,18 +253,21 @@ async def test_a_failed_lookup_is_an_error_and_is_not_kept(
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ({}, "Set exactly one of 'query' or 'ids'."),
+        ({}, r"^Set exactly one of 'query' or 'ids'\.$"),
         ({"query": "  ", "ids": []}, "Set exactly one of 'query' or 'ids'."),
         ({"query": "Ada", "ids": "1741101"}, "Set exactly one of 'query' or 'ids'."),
         (
             {"query": "Ada", "operation": "papers"},
-            "'operation=papers' needs exactly one id",
+            r"^'operation=papers' needs exactly one id in 'ids'\.$",
         ),
         (
             {"ids": ["1", "2"], "operation": "papers"},
             "'operation=papers' needs exactly one id",
         ),
-        ({"ids": "1", "year_from": 2000}, "only apply to operation='papers'"),
+        (
+            {"ids": "1", "year_from": 2000},
+            r"^'year_from' / 'year_to' only apply to operation='papers'\.$",
+        ),
         ({"query": "Ada", "year_to": 2000}, "only apply to operation='papers'"),
         (
             {"ids": "1", "operation": "papers", "year_from": 2021, "year_to": 2020},
@@ -260,8 +293,77 @@ async def test_arguments_that_contradict_are_refused_before_any_lookup(
         for name in ("search_authors", "author_metadata", "author_papers")
     ]
     with pytest.raises(ValueError, match=message):
-        await _tool().call(ToolContext(cwd=tmp_path), arguments)
+        await PaperAuthor().call(ToolContext(cwd=tmp_path), arguments).result
     assert calls == [[], [], []]
+
+
+@pytest.mark.asyncio
+async def test_each_lookup_is_kept_apart_from_the_others(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    search = _fake(
+        monkeypatch,
+        "search_authors",
+        AuthorSearchResult(records=[_ADA], total=1),
+    )
+    metadata = _fake(monkeypatch, "author_metadata", [_ADA])
+    papers = _fake(
+        monkeypatch,
+        "author_papers",
+        Listing(records=[_PAPER, _PAPER], complete=True),
+    )
+    tool = PaperAuthor()
+    context = ToolContext(cwd=tmp_path)
+    found = await settled(tool.call(context, {"query": "1741101"}))
+    ada = await settled(tool.call(context, {"ids": "1741101"}))
+    listed = await settled(
+        tool.call(context, {"ids": "1741101", "operation": "papers"}),
+    )
+    kept = await settled(tool.call(context, {"ids": "1741101", "operation": "papers"}))
+    assert found.text() == format_author_line(_ADA)
+    assert ada.text() == format_author_block(_ADA)
+    assert (
+        listed.text()
+        == kept.text()
+        == f"{format_record(_PAPER)}\n{format_record(_PAPER)}"
+    )
+    assert (len(search), len(metadata), len(papers)) == (1, 1, 1)
+    assert (kept.call_id, ada.call_id) == ("", "")
+
+
+@pytest.mark.asyncio
+async def test_another_id_or_abstract_cut_is_another_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    metadata = _fake(monkeypatch, "author_metadata", [_ADA], [_BOB])
+    papers = _fake(
+        monkeypatch,
+        "author_papers",
+        Listing(records=[_PAPER], complete=True),
+        Listing(records=[_PAPER], complete=True),
+    )
+    tool = PaperAuthor()
+    context = ToolContext(cwd=tmp_path)
+    ada = await settled(tool.call(context, {"ids": "1741101"}))
+    bob = await settled(tool.call(context, {"ids": "2262347"}))
+    full = await settled(tool.call(context, {"ids": "1", "operation": "papers"}))
+    cut = await settled(
+        tool.call(
+            context,
+            {"ids": "1", "operation": "papers", "abstract_chars": 3},
+        ),
+    )
+    assert (ada.text(), bob.text()) == (
+        format_author_block(_ADA),
+        format_author_block(_BOB),
+    )
+    assert (full.text(), cut.text()) == (
+        format_record(_PAPER),
+        format_record(_PAPER, abstract_chars=3),
+    )
+    assert (len(metadata), len(papers)) == (2, 2)
 
 
 @pytest.mark.asyncio
@@ -270,9 +372,11 @@ async def test_equal_years_bound_one_year(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls = _fake(monkeypatch, "author_papers", Listing(records=[], complete=True))
-    await _tool().call(
-        ToolContext(cwd=tmp_path),
-        {"ids": "1", "operation": "papers", "year_from": 2020, "year_to": 2020},
+    await settled(
+        PaperAuthor().call(
+            ToolContext(cwd=tmp_path),
+            {"ids": "1", "operation": "papers", "year_from": 2020, "year_to": 2020},
+        ),
     )
     assert [(c.kwargs["year_from"], c.kwargs["year_to"]) for c in calls] == [
         (2020, 2020),
@@ -285,10 +389,6 @@ class _Call:
 
     args: tuple[object, ...]
     kwargs: dict[str, object]
-
-
-def _tool() -> PaperAuthor:
-    return PaperAuthor(session=FetchSession())
 
 
 def _fake(

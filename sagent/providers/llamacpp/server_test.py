@@ -14,19 +14,22 @@ from typing import TYPE_CHECKING, override
 
 import asyncio
 import gc
+import os
 import signal
 import socket
+import sys
 
 from treekle import json_dumps
 
 import httpx2
 import pytest
 
+from sagent.journal.types import AssistantMessage, UserMessage
+from sagent.lib.posix.pids import kill_and_reap, written_pid
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers.llamacpp import server
 from sagent.providers.llamacpp.server import LlamaCpp
 from sagent.providers.resources import SharedResources
-from sagent.session.types import AssistantMessage, UserMessage
 
 
 if TYPE_CHECKING:
@@ -41,7 +44,7 @@ _LIVES = (
     'echo "loading model"\nprintf "%s\\n" "$@" > "$FAKE_LLAMA_ARGS.tmp"\n'
     'mv "$FAKE_LLAMA_ARGS.tmp" "$FAKE_LLAMA_ARGS"\nexec sleep 30\n'
 )
-_DIES = 'echo "error: failed to open model"\necho "done"\nexit 1\n'
+_DIES = 'echo "error: failed to open model"\necho "done" >&2\nexit 1\n'
 # Each ``sleep`` off the server's stdout: one holding the pipe outlives the
 # kill, the test's loop closes first, and the transport it strands, collected
 # in a later test, pins that test's frames -- a dropped provider is never freed.
@@ -288,18 +291,40 @@ async def test_docker_desktops_server_is_found_when_none_is_on_path(
 
 @pytest.mark.asyncio
 async def test_no_model_named_is_an_error_before_anything_starts() -> None:
-    with pytest.raises(RuntimeError, match="LLAMA_CPP_MODEL"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"^Name a GGUF file with model_path= or LLAMA_CPP_MODEL\.$",
+    ):
         await LlamaCpp().endpoint()
 
 
 @pytest.mark.asyncio
 async def test_no_server_found_says_how_to_name_one() -> None:
-    with pytest.raises(RuntimeError, match="set LLAMA_CPP_SERVER"):
+    with pytest.raises(
+        RuntimeError,
+        match=r"^llama-server was not found; set LLAMA_CPP_SERVER\.$",
+    ):
         await LlamaCpp(model_path="/m.gguf").endpoint()
 
 
 @pytest.mark.asyncio
-async def test_a_server_that_exits_reports_its_log(bare: Path) -> None:
+async def test_a_server_that_exits_reports_its_log(
+    bare: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its error output is its log too; its reader gets a moment to catch up."""
+    real = asyncio.wait
+    waited: list[float | None] = []
+
+    async def wait(
+        tasks: set[asyncio.Task[None]],
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109 -- ``asyncio.wait``'s own.
+    ) -> tuple[set[asyncio.Task[None]], set[asyncio.Task[None]]]:
+        waited.append(timeout)
+        return await real(tasks, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait", wait)
     _install(bare, _DIES)
     fake = _Http(up=False)
     async with (
@@ -312,6 +337,79 @@ async def test_a_server_that_exits_reports_its_log(bare: Path) -> None:
     assert str(raised.value) == (
         "llama-server exited; its log:\nerror: failed to open model\ndone"
     )
+    # The stop that follows waits on the reader too, unbounded.
+    assert waited[0] == 1.0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Reads its stdin from /proc.")
+@pytest.mark.asyncio
+async def test_the_server_reads_nothing_from_the_terminal(
+    bare: Path,
+    tmp_path: Path,
+) -> None:
+    _install(bare, f"readlink /proc/$$/fd/0 > {tmp_path / 'stdin'}\nexit 1\n")
+    # Our own stdin a pipe, as a terminal would be: the server must not get it.
+    ours, theirs = os.pipe()
+    saved = os.dup(0)
+    os.dup2(ours, 0)
+    try:
+        async with (
+            _Served(_Http(up=False)) as shared,
+            LlamaCpp(resources=shared, model_path="/m.gguf") as local,
+        ):
+            with pytest.raises(RuntimeError, match="exited"):
+                await local.endpoint()
+    finally:
+        os.dup2(saved, 0)
+        for fd in (saved, ours, theirs):
+            os.close(fd)
+
+    assert (tmp_path / "stdin").read_text() == "/dev/null\n"
+
+
+@pytest.mark.asyncio
+async def test_a_server_whose_job_holds_its_output_still_stops(
+    bare: Path,
+    tmp_path: Path,
+) -> None:
+    """A job it started keeps the log open; the reader is stopped, not waited out."""
+    job = tmp_path / "job.pid"
+    _install(bare, f"sleep 60 &\necho $! > {job}\n{_LIVES}")
+    try:
+        async with _Served(_Http(ready=tmp_path / "args.txt")) as shared:
+            local = LlamaCpp(resources=shared, model_path="/m.gguf")
+            await local.endpoint()
+            await asyncio.wait_for(local.aclose(), timeout=5)
+    finally:
+        kill_and_reap([await written_pid(job)])
+
+
+@pytest.mark.asyncio
+async def test_a_line_that_is_not_utf8_is_logged_as_near_as_it_reads() -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"bad \xff byte\n")
+    reader.feed_eof()
+    log = server._Log()
+    await server._read_log(reader, into=log)
+    assert log.failure("x") == "x; its log:\nbad \ufffd byte"
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_exits_as_it_is_asked_to_is_left_alone() -> None:
+    """It can exit between the check and the signal."""
+
+    def gone(pid: int, sig: int) -> None:
+        del pid, sig
+        raise ProcessLookupError
+
+    running = await asyncio.create_subprocess_exec("sleep", "60")
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "kill", gone)
+            server._terminate(running)
+    finally:
+        running.kill()
+        await running.wait()
 
 
 @pytest.mark.asyncio
@@ -368,7 +466,10 @@ async def test_a_server_that_ignores_the_request_to_stop_is_killed(
         await local.endpoint()
         process = local._process
         assert process is not None
+        started = asyncio.get_running_loop().time()
         await local.aclose()
+        # Killed once the grace given ran out, not some other.
+        assert asyncio.get_running_loop().time() - started < 0.5
     assert process.returncode == -signal.SIGKILL
 
 
@@ -389,7 +490,7 @@ async def test_a_close_cancelled_midway_still_stops_the_server(
         assert process is not None
         assert reading is not None
         closing = asyncio.create_task(local.aclose())
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
         closing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(closing, timeout=5)
@@ -400,14 +501,22 @@ async def test_a_close_cancelled_midway_still_stops_the_server(
 @pytest.mark.asyncio
 async def test_a_provider_dropped_without_closing_stops_its_server(bare: Path) -> None:
     _install(bare, _LIVES)
-    async with _Served(_Http()) as shared:
-        local = LlamaCpp(resources=shared, model_path="/m.gguf")
-        await local.endpoint()
-        process = local._process
-        assert process is not None
-        del local
-        gc.collect()
-        assert await asyncio.wait_for(process.wait(), timeout=5.0) == -signal.SIGTERM
+    # Frozen, the session's heap is left out of the collection below, which then
+    # reads only what this test made: a whole worker's heap took 0.4s on CI.
+    gc.freeze()
+    try:
+        async with _Served(_Http()) as shared:
+            local = LlamaCpp(resources=shared, model_path="/m.gguf")
+            await local.endpoint()
+            process = local._process
+            assert process is not None
+            del local
+            gc.collect()
+            assert (
+                await asyncio.wait_for(process.wait(), timeout=5.0) == -signal.SIGTERM
+            )
+    finally:
+        gc.unfreeze()
 
 
 @pytest.mark.asyncio
@@ -444,11 +553,17 @@ async def test_a_running_server_is_checked_once_and_never_started(
 
 @pytest.mark.asyncio
 async def test_a_running_server_that_answers_an_error_is_not_up() -> None:
+    """Asked again promptly, each ask given a second."""
     fake = _Http(statuses=[503, 200])
+    loop = asyncio.get_running_loop()
+    began = loop.time()
     async with _Served(fake) as shared:
         local = LlamaCpp(resources=shared, base_url="http://box/v1")
         assert await local.endpoint() == "http://box/v1"
+    assert loop.time() - began < 0.5
     assert len(fake.requests) == 2
+    each = dict.fromkeys(("connect", "read", "write", "pool"), 1.0)
+    assert [request.extensions["timeout"] for request in fake.requests] == [each] * 2
 
 
 def test_a_port_is_read_only_from_an_ipv4_socket(
@@ -460,7 +575,10 @@ def test_a_port_is_read_only_from_an_ipv4_socket(
     monkeypatch.chdir(tmp_path)
     with socket.socket(socket.AF_UNIX) as unix:
         unix.bind("s")
-        with pytest.raises(TypeError, match="IPv4"):
+        with pytest.raises(
+            TypeError,
+            match=r"^The socket is not bound to an IPv4 address\.$",
+        ):
             server._port(unix)
     with socket.socket() as ipv4:
         ipv4.bind(("127.0.0.1", 0))
@@ -511,7 +629,7 @@ async def _written(path: Path) -> None:
         while True:
             if _has_text(path):
                 return
-            await asyncio.sleep(0.005)
+            await asyncio.sleep(0.005)  # house-ignore[sleep] -- Its file is the signal.
 
 
 def _has_text(path: Path) -> bool:

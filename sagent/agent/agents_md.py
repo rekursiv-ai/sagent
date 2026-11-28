@@ -29,7 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import fnmatch
 import logging
@@ -37,7 +37,6 @@ import os
 import platform
 import re
 
-from markdown_it import MarkdownIt
 from treekle import ReadError, from_plain
 
 import yaml
@@ -50,12 +49,21 @@ from sagent.model.capability import literal_members
 if TYPE_CHECKING:
     from collections.abc import Collection, Iterable
 
+    from markdown_it import MarkdownIt
     from markdown_it.token import Token
+else:
+    from wrapt import lazy_import
+
+    # Parses only a file found: an agent whose folders hold no AGENTS.md would load
+    # it, ~13 ms, at every start for nothing.
+    MarkdownIt = lazy_import("markdown_it", "MarkdownIt")
 
 
 __all__ = [
+    "TIERS",
     "AgentsMdConfig",
     "Directives",
+    "Tier",
     "directives",
     "frontmatter",
 ]
@@ -70,6 +78,9 @@ type Tier = Literal[
     "Project",
     "Local",
 ]
+
+TIERS: Final[frozenset[Tier]] = frozenset(literal_members(Tier))
+"""Every tier: what an agent reads unless told to read fewer."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -93,7 +104,7 @@ class AgentsMdConfig:
     additional_dirs: tuple[Path, ...] = ()
     """Project directories walked after the working directory's ancestors."""
 
-    tiers: frozenset[Tier] = frozenset(literal_members(Tier))
+    tiers: frozenset[Tier] = TIERS
     """The tiers read. An agent whose directory another account writes reads no
     ``Project`` or ``Local`` file, which would put in its prompt any file it
     ``@``-includes; one serving people the host's directives are not for reads none."""
@@ -161,8 +172,8 @@ class Directives:
     _framed: set[str] = field(default_factory=set[str], init=False)
     _read: set[str] = field(default_factory=set[str], init=False)
 
-    skipped: list[str] = field(default_factory=list[str], init=False)
-    """Why each file left unread was, in the order they were reached."""
+    skipped: list[Path] = field(default_factory=list[Path], init=False)
+    """Each file left unread, in the order they were reached; the log says why."""
 
     def start(self) -> str:
         """Forget the last window; return the root's unconditional files, as one section.
@@ -231,7 +242,7 @@ class Directives:
 
     def _reach(self, directory: Path) -> None:
         """Read ``directory`` and each above it, up to the first already read."""
-        if not {"Project", "Local"} & self.config.tiers:
+        if not bool({"Project", "Local"} & self.config.tiers):
             return
         d = directory
         while d not in self._checked:
@@ -276,7 +287,8 @@ def frontmatter(raw: str, *, source: str = "") -> tuple[dict[str, object], str]:
 
     Args:
       raw: The file's text; a leading byte-order mark is dropped.
-      source: Where ``raw`` came from, named in errors.
+      source: Where ``raw`` came from, named in errors; empty for a caller whose
+        own message names it.
 
     Returns:
       meta: The frontmatter's mapping; empty when there is none, or it is no
@@ -292,8 +304,9 @@ def frontmatter(raw: str, *, source: str = "") -> tuple[dict[str, object], str]:
     if split is None:
         return {}, raw.removeprefix("\ufeff")
     parsed, body = split
+    # Empty frontmatter parses to ``None``, which is no mapping either.
     try:
-        return from_plain(parsed, dict[str, object], default={}), body
+        return from_plain(parsed, dict[str, object]), body
     except ReadError:
         return {}, body
 
@@ -305,7 +318,7 @@ def _globs(meta: dict[str, object]) -> tuple[str, ...]:
     parts = (
         paths.replace("\n", ",").split(",")
         if isinstance(paths, str)
-        else from_plain(paths, list[str], default=[])
+        else from_plain(paths, list[str], default=list[str]())
     )
     globs = [p for part in parts if (p := part.strip())]
     return () if all(g == "**" for g in globs) else tuple(globs)
@@ -342,7 +355,8 @@ def _strip_comments(text: str) -> str:
         if not (raw.startswith("<!--") and "-->" in raw):
             continue
         start, end = tok.map
-        residue = re.sub(r"<!--[\s\S]*?-->", "", "".join(lines[start:end]))
+        # At the top level a block's content is its lines, verbatim.
+        residue = re.sub(r"<!--[\s\S]*?-->", "", tok.content)
         if residue.strip():
             replaced[start] = residue if residue.endswith("\n") else residue + "\n"
             dropped.update(range(start + 1, end))
@@ -362,9 +376,8 @@ def _includes(text: str, base: Path) -> list[Path]:
 
 def _walk(tokens: Iterable[Token], *, base: Path, paths: list[Path]) -> None:
     """Collect ``@path`` includes from the text of ``tokens``, skipping code."""
+    # Only text is scanned: code and inline HTML are tokens of their own.
     for tok in tokens:
-        if tok.type in ("code_block", "fence", "code_inline", "html_inline"):
-            continue
         if tok.type == "html_block":
             if tok.content.lstrip().startswith("<!--") and "-->" in tok.content:
                 _scan(
@@ -406,18 +419,18 @@ def _discover(
     cfg: AgentsMdConfig,
     seen: set[str],
     *,
-    skipped: list[str],
+    skipped: list[Path],
 ) -> list[_File]:
     """Return every directive file not in ``seen``, lowest precedence first; add each."""
     out: list[_File] = []
-    read = partial(_read, seen=seen, depth=0, cfg=cfg, skipped=skipped)
+    read = partial(_read, seen=seen, cfg=cfg, skipped=skipped)
     if "Managed" in cfg.tiers:
         out.extend(read(cfg.system_dir / cfg.filename, "Managed"))
         out.extend(_read_dir(cfg.system_dir / "rules", "Managed", seen, cfg, skipped))
     if "User" in cfg.tiers:
         out.extend(read(cfg.user_dir / cfg.filename, "User"))
         out.extend(_read_dir(cfg.user_dir / "rules", "User", seen, cfg, skipped))
-    if not {"Project", "Local"} & cfg.tiers:
+    if not bool({"Project", "Local"} & cfg.tiers):
         return out
     resolved = cwd.resolve()
     for d in [*reversed(resolved.parents), resolved, *cfg.additional_dirs]:
@@ -442,11 +455,11 @@ def _read_project(
     seen: set[str],
     cfg: AgentsMdConfig,
     *,
-    skipped: list[str],
+    skipped: list[Path],
 ) -> list[_File]:
     """Return one directory's project and local files, in their order, each governing ``d``."""
     name = Path(cfg.filename)
-    read = partial(_read, seen=seen, depth=0, cfg=cfg, skipped=skipped)
+    read = partial(_read, seen=seen, cfg=cfg, skipped=skipped)
     found = [
         *read(d / cfg.filename, "Project"),
         *read(d / cfg.dot_dir / cfg.filename, "Project"),
@@ -462,7 +475,7 @@ def _read_dir(
     tier: Tier,
     seen: set[str],
     cfg: AgentsMdConfig,
-    skipped: list[str],
+    skipped: list[Path],
 ) -> list[_File]:
     """Return every ``.md`` file under ``d``, sorted."""
     if not d.is_dir():
@@ -471,7 +484,7 @@ def _read_dir(
         found = sorted(d.rglob("*.md"))
     except OSError:
         return []
-    read = partial(_read, seen=seen, depth=0, cfg=cfg, skipped=skipped)
+    read = partial(_read, seen=seen, cfg=cfg, skipped=skipped)
     return [f for p in found if p.is_file() for f in read(p, tier)]
 
 
@@ -482,12 +495,12 @@ def _read(
     tier: Tier,
     *,
     seen: set[str],
-    depth: int,
     cfg: AgentsMdConfig,
-    skipped: list[str],
+    skipped: list[Path],
+    depth: int = 0,
     globs: tuple[str, ...] = (),
 ) -> list[_File]:
-    """Return ``path`` and what it includes, each once; add why to ``skipped`` if not."""
+    """Return ``path`` and what it includes, each once; add each unread to ``skipped``."""
     if depth >= cfg.max_depth:
         return []
     try:
@@ -498,16 +511,20 @@ def _read(
         return []
     seen.add(str(resolved))
     try:
-        raw = resolved.read_text(encoding="utf-8")
+        raw = resolved.read_bytes().decode()
     except (OSError, UnicodeDecodeError):
         return []
     # A rule whose ``paths:`` cannot be read would govern every path.
+    # The warning names the file, so the error need not.
     try:
-        meta, body = frontmatter(raw, source=str(resolved))
+        meta, body = frontmatter(raw)
     except yaml.YAMLError as e:
-        why = f"Skipping {resolved}: its frontmatter will not parse: {e}"
-        logger.warning(why)
-        skipped.append(why)
+        logger.warning(
+            "Skipping %s: its frontmatter will not parse: %s",  # pragma: no mutate[diagnostic-text] -- Only an operator reads this log line; no test matches it.
+            resolved,
+            e,
+        )
+        skipped.append(resolved)
         return []
     body = _strip_comments(body)
     if not body.strip():

@@ -39,6 +39,7 @@ import threading
 
 from treekle import from_plain, json_dumps, mutable
 
+from sagent.journal.types import AssistantMessage, Thinking, ToolCall, ToolMessage
 from sagent.model.capability import (
     ModelCapability,
     ModelLimits,
@@ -53,8 +54,6 @@ from sagent.providers.openai import wire
 from sagent.providers.resources import SharedResources
 from sagent.providers.selfhosted.calls import read_calls
 from sagent.providers.table import ModelTags
-from sagent.providers.types import ProviderCategory
-from sagent.session.types import AssistantMessage, Thinking, ToolCall, ToolResult
 from sagent.types import AsyncResource
 
 
@@ -66,9 +65,9 @@ if TYPE_CHECKING:
     import torch
     import transformers
 
+    from sagent.journal.types import Attachment
     from sagent.model.types import Request
-    from sagent.providers.types import ProviderSharedResources, UsageWindow
-    from sagent.session.types import Attachment
+    from sagent.providers.types import ProviderResources, UsageWindow
     from sagent.tools.types import Tool
 else:
     from wrapt import lazy_import
@@ -104,19 +103,12 @@ class SelfHosted(AsyncResource):
     aliases: ClassVar[tuple[str, ...]] = ()
     """The other names it answers to."""
 
-    display_name: ClassVar[str] = "Hugging Face Transformers"
-
-    category: ClassVar[ProviderCategory] = "local"
-    """The provider category."""
-
-    default_model: ClassVar[str] = "Qwen/Qwen3.6-27B"
-
     def __init__(
         self,
         *,
         name: str = "",
-        resources: ProviderSharedResources | None = None,
-        model: str = default_model,
+        resources: ProviderResources | None = None,
+        model: str = "Qwen/Qwen3.6-27B",
         trust_remote_code: bool = False,
     ) -> None:
         self._name = name or self.section
@@ -134,7 +126,7 @@ class SelfHosted(AsyncResource):
         return self._name
 
     @property
-    def resources(self) -> ProviderSharedResources:
+    def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         return self._resources
 
@@ -142,11 +134,6 @@ class SelfHosted(AsyncResource):
     def usage(self) -> tuple[UsageWindow, ...]:
         """Return ``()``: a local model has no rate limits."""
         return ()
-
-    @classmethod
-    def catalog_models(cls) -> tuple[str, ...]:
-        """Return the default local model without loading it."""
-        return (cls.default_model,)
 
     def __getitem__(self, model: str) -> SelfHostedModel:
         roles = ("default", "best", "everyday", "utility")
@@ -261,7 +248,7 @@ class SelfHostedModel(AsyncResource):
                 # A chat template told nothing thinks.
                 default=ModelSettings(
                     thinking_effort="high",
-                    context_size=prices["auto", "fullcontext"],
+                    context_size=prices["fullcontext"],
                 ),
             )
         return self._capability
@@ -273,7 +260,7 @@ class SelfHostedModel(AsyncResource):
             capability = self.capability
             self._settings = replace(
                 capability.default,
-                context_size=capability.prices["auto", self._size],
+                context_size=capability.prices[self._size],
             )
         return self._settings
 
@@ -286,7 +273,7 @@ class SelfHostedModel(AsyncResource):
     async def count(self, request: Request) -> int:
         """Return the tokens ``request`` renders to, as the model's tokenizer counts."""
         loaded = await self._loaded()
-        return _render(loaded.tokenizer, request, settings=self.settings).shape[-1]
+        return _render(loaded.tokenizer, request, settings=self.settings).size(1)
 
     def attachment_tokens(self, attachment: Attachment) -> int:
         """Return ``0``: the chat template renders text alone, so no attachment is sent."""
@@ -305,7 +292,7 @@ class SelfHostedModel(AsyncResource):
         """
         loaded = await self._loaded()
         ids = _render(loaded.tokenizer, request, settings=self.settings)
-        prompt = ids.shape[-1]
+        prompt = ids.size(1)
         limits = self.capability.limits
         budget = min(
             request.response_tokens(limits),
@@ -325,7 +312,7 @@ class SelfHostedModel(AsyncResource):
         if said:
             yield TextChunk(text=said)
         records = (*((AssistantMessage(content=said),) if said else ()), *calls)
-        tokens = TokenCount(request=prompt, response=new.shape[-1])
+        tokens = TokenCount(request=prompt, response=new.size(0))
         # ``generate`` says no finish reason; a reply that spent its budget ran out.
         stop_reason = (
             "max_tokens"
@@ -514,7 +501,7 @@ def _generate(
     )
     with torch.inference_mode():
         out = loaded.model.generate(ids, **options)
-    return out[0, ids.shape[-1] :]
+    return out[0, ids.size(1) :]
 
 
 def _options(
@@ -554,7 +541,6 @@ class _Stopped:
         return torch.full(
             (input_ids.shape[0],),
             self._event.is_set(),
-            dtype=torch.bool,
             device=input_ids.device,
         )
 
@@ -565,12 +551,12 @@ def _messages(request: Request) -> list[dict[str, object]]:
     messages: list[dict[str, object]] = []
     if system := "\n\n".join(text for text in request.system if text):
         messages.append({"role": "system", "content": system})
-    turn: dict[str, object] | None = None
-    for record in wire.flatten(request.records):
+    for record in wire.results_first(request.records):
         if isinstance(record, (AssistantMessage, ToolCall)):
-            if turn is None:
-                turn = {"role": "assistant", "content": ""}
-                messages.append(turn)
+            # The model's records since another turn merge into one message.
+            if not messages or messages[-1]["role"] != "assistant":
+                messages.append({"role": "assistant", "content": ""})
+            turn = messages[-1]
             if isinstance(record, AssistantMessage):
                 turn["content"] = f"{turn['content']}{record.content or ''}"
             else:
@@ -581,18 +567,14 @@ def _messages(request: Request) -> list[dict[str, object]]:
             continue
         said = wire.user_content(record)
         if said is not None:
-            turn = None
             messages.append({"role": "user", "content": said[0]})
-        elif isinstance(record, ToolResult):
-            turn = None
+        elif isinstance(record, ToolMessage):
             text = record.text()
             messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": ids.setdefault(record.call_id, f"call_{len(ids)}"),
-                    "content": f"[Error] {text}"
-                    if record.is_error is True and text
-                    else text,
+                    "content": f"[Error] {text}" if record.is_error and text else text,
                 },
             )
     return messages
@@ -705,7 +687,11 @@ def _window(path: str, *, trust_remote_code: bool) -> int:
             trust_remote_code=trust_remote_code,
         ).to_dict(),
     )
-    text = from_plain(config.get("text_config"), dict[str, object], default={})
+    text = from_plain(
+        config.get("text_config"),
+        dict[str, object],
+        default=dict[str, object](),
+    )
     stated = config.get("max_position_embeddings", text.get("max_position_embeddings"))
     if stated is None:
         raise ValueError(f"{path!r}'s config states no max_position_embeddings.")

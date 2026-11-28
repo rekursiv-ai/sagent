@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from importlib import machinery, util
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import TYPE_CHECKING, Final, cast
-from unittest.mock import patch
+from typing import TYPE_CHECKING, cast, override
 
 import inspect
+import locale
 import os
-import subprocess
 import sys
 import textwrap
 import traceback
@@ -22,6 +20,7 @@ from sagent.lib.testing import resources
 from sagent.lib.testing.resources import (
     apply_golden_marker,
     apply_resource_markers,
+    ascii_locale,
     cap_math_threads,
     module_path,
     pytest_collection_modifyitems,
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 
-_CWD: Final = Path(__file__).resolve().parent
+pytest_plugins = ("pytester",)
 
 
 @pytest.fixture(autouse=True)
@@ -56,24 +55,21 @@ def fresh_call_graph() -> Iterator[None]:
         cached.cache_clear()
 
 
-def _run_pytest(tmp_path: Path, *, bindings: int) -> subprocess.CompletedProcess[str]:
+def _run_pytest(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    bindings: int,
+) -> pytest.RunResult:
     """Collect a tree carrying an unregistered marker under ``bindings`` hooks."""
-    conftest = textwrap.dedent(
-        """
-        import sys
-
-        sys.path.insert(0, {root!r})
-
-        from sagent.lib.testing.resources import pytest_collection_modifyitems
-
-        __all__ = ["pytest_collection_modifyitems"]
-        """,
-    ).format(root=str(_CWD.parents[2]))
-    package = tmp_path / "pkg"
-    package.mkdir()
+    conftest = (
+        "from sagent.lib.testing.resources import pytest_collection_modifyitems\n\n"
+        '__all__ = ["pytest_collection_modifyitems"]\n'
+    )
+    package = pytester.mkpydir("pkg")
     (package / "conftest.py").write_text(conftest, encoding="utf-8")
     if bindings > 1:
-        (tmp_path / "conftest.py").write_text(conftest, encoding="utf-8")
+        pytester.makeconftest(conftest)
     (package / "probe_test.py").write_text(
         textwrap.dedent(
             """
@@ -86,26 +82,26 @@ def _run_pytest(tmp_path: Path, *, bindings: int) -> subprocess.CompletedProcess
         ),
         encoding="utf-8",
     )
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "pkg/probe_test.py",
-            "--collect-only",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
+    # The installed plugins are no part of how the hook's error surfaces, nor is
+    # pytest's own warning for the unregistered mark, which this run's warnings-as-
+    # errors would raise before the hook sees it.
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    pytester.makeini(
+        "[pytest]\nfilterwarnings =\n    ignore::pytest.PytestUnknownMarkWarning\n",
+    )
+    return pytester.runpytest_inprocess(
+        "pkg/probe_test.py",
+        "--collect-only",
+        "-q",
+        "-p",
+        "no:cacheprovider",
     )
 
 
-@pytest.mark.cli_python_subprocess
-def test_unknown_resource_marker_reports_a_usage_error(tmp_path: Path) -> None:
+def test_unknown_resource_marker_reports_a_usage_error(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """An unregistered resource marker must report, not crash the runner.
 
     The check runs inside ``pytest_collection_modifyitems``. pytest turns an
@@ -113,26 +109,28 @@ def test_unknown_resource_marker_reports_a_usage_error(tmp_path: Path) -> None:
     buries the one line naming the offending marker; ``UsageError`` is the
     exception it renders as a plain message instead.
     """
-    result = _run_pytest(tmp_path, bindings=1)
+    result = _run_pytest(pytester, monkeypatch, bindings=1)
 
-    output = result.stdout + result.stderr
-    assert result.returncode == pytest.ExitCode.USAGE_ERROR
+    output = "\n".join([*result.outlines, *result.errlines])
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
     assert "INTERNALERROR" not in output
     assert "Unknown resource marker: network_notreal" in output
 
 
-@pytest.mark.cli_python_subprocess
-def test_double_bound_hook_reports_a_usage_error(tmp_path: Path) -> None:
+def test_double_bound_hook_reports_a_usage_error(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Two conftests binding the hook report the same way as one.
 
     A root conftest and a package conftest both bind it whenever the export
     ships tests outside the package directory, so the second binding must not
     change how a bad marker surfaces.
     """
-    result = _run_pytest(tmp_path, bindings=2)
+    result = _run_pytest(pytester, monkeypatch, bindings=2)
 
-    output = result.stdout + result.stderr
-    assert result.returncode == pytest.ExitCode.USAGE_ERROR
+    output = "\n".join([*result.outlines, *result.errlines])
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
     assert "INTERNALERROR" not in output
     assert "Unknown resource marker: network_notreal" in output
 
@@ -145,6 +143,29 @@ def test_collection_hook_registers_the_golden_marker() -> None:
     pytest_collection_modifyitems(cast(pytest.Config, cast(object, config)), [])
 
     assert registered == [("markers", "golden: tests that assert against a golden")]
+
+
+def test_each_binding_after_the_first_walks_no_item() -> None:
+    """Every package conftest re-exports the hook, and pytest calls each one."""
+    config = cast(pytest.Config, cast(object, _Config([])))
+    walked: list[None] = []
+
+    class _Counted(_Item):
+        @override
+        def iter_markers(self, name: str | None = None) -> Iterator[pytest.Mark]:
+            walked.append(None)
+            return super().iter_markers(name)
+
+    items = cast(list[pytest.Item], cast(object, [_Counted()]))
+    pytest_collection_modifyitems(config, items)
+    pytest_collection_modifyitems(config, items)
+
+    assert len(walked) == 1
+    pytest_collection_modifyitems(cast(pytest.Config, cast(object, _Config([]))), items)
+    assert len(walked) == 2
+    # A lazily collecting xdist worker passes one list per file on one config.
+    pytest_collection_modifyitems(config, [*items])
+    assert len(walked) == 3
 
 
 @pytest.mark.parametrize(("markexpr", "marked"), [("golden", True), ("", False)])
@@ -273,7 +294,9 @@ def test_call_through_a_from_imported_submodule_is_marked(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    package = tmp_path / "pkg"
+    # A name no other test imports: a ``pkg`` already in ``sys.modules`` would
+    # resolve the submodule against that package's path instead.
+    package = tmp_path / "golden_records_pkg"
     package.mkdir()
     (package / "__init__.py").write_text("", encoding="utf-8")
     (package / "records.py").write_text(
@@ -282,11 +305,12 @@ def test_call_through_a_from_imported_submodule_is_marked(
     )
     module = tmp_path / "submodule_test.py"
     module.write_text(
-        "from pkg import records\n"
+        "from golden_records_pkg import records\n"
         '\ndef test_submodule():\n    records.golden_path("g.pt")\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    monkeypatch.delitem(sys.modules, "golden_records_pkg", raising=False)
     monkeypatch.setattr(
         "sagent.lib.testing.resources._CWD",
         tmp_path / "a" / "b",
@@ -328,28 +352,44 @@ def test_module_path_ignores_invalid_and_external_specs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def invalid_spec(name: str) -> object:
-        del name
-        raise ValueError("module __spec__ is None")
+    (tmp_path / "external.py").write_text("", encoding="utf-8")
+    # A namespace package: a directory with no ``__init__.py`` has no source.
+    (tmp_path / "spaced").mkdir()
+    monkeypatch.syspath_prepend(str(tmp_path))
 
-    monkeypatch.setattr(util, "find_spec", invalid_spec)
-    assert module_path("torch._C._jit_tree_views") is None
-
-    external = tmp_path / "external.py"
-    external.write_text("", encoding="utf-8")
-    spec = util.spec_from_file_location("external", external)
-    assert spec is not None
-
-    def external_spec(name: str) -> machinery.ModuleSpec:
-        del name
-        return spec
-
-    monkeypatch.setattr(util, "find_spec", external_spec)
     assert module_path("external") is None
-
-    monkeypatch.undo()
+    assert module_path("spaced") is None
     assert module_path("no_such_module_anywhere") is None
     assert module_path("sys") is None
+    assert module_path("") is None
+    # A module, not a package: nothing can sit below it.
+    assert module_path("external.inner") is None
+
+
+def test_module_path_finds_an_in_repo_module(tmp_path: Path) -> None:
+    del tmp_path
+    assert module_path("sagent.lib.testing.resources") == Path(resources.__file__)
+    assert module_path("sagent.lib.testing") == Path(resources.__file__).with_name(
+        "__init__.py",
+    )
+
+
+def test_module_path_imports_no_package_above_the_module(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``util.find_spec`` runs every parent's ``__init__``: torch's took a second."""
+    package = tmp_path / "loud_package"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "raise AssertionError('imported')\n",
+        encoding="utf-8",
+    )
+    (package / "quiet.py").write_text("", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert module_path("loud_package.quiet") is None
+    assert "loud_package" not in sys.modules
 
 
 def test_openml_cold_fetch_keeps_its_hosted_runner_timeout_budget() -> None:
@@ -494,6 +534,7 @@ class _Config:
         self.markers: list[str] = []
         self.registered = registered
         self.markexpr = markexpr
+        self.stash = pytest.Stash()
 
     def getini(self, name: str) -> list[str]:
         if name == "markers":
@@ -608,6 +649,41 @@ def test_isolated_base_directories_exist() -> None:
         assert helper().stat().st_mode & 0o777 == 0o700
 
 
+def test_home_is_the_isolated_roots_too(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """A vendor's fixed path under ``~`` (``~/.claude``) is not the operator's either."""
+    home = Path("~").expanduser()
+    assert home.is_relative_to(tmp_path_factory.getbasetemp())
+    assert home.is_dir()
+    assert home.stat().st_mode & 0o777 == 0o700
+
+
+def test_toolchain_homes_stay_the_operators(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """``cargo`` is a rustup proxy; under a tmp ``~`` it finds no toolchain."""
+    for variable in ("RUSTUP_HOME", "CARGO_HOME"):
+        toolchain = Path(os.environ[variable])
+        assert toolchain.is_absolute()
+        assert not toolchain.is_relative_to(tmp_path_factory.getbasetemp())
+
+
+def test_an_operators_own_toolchain_home_is_kept(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RUSTUP_HOME", str(tmp_path / "rustup"))
+    monkeypatch.delenv("CARGO_HOME")
+
+    _allocate(request, tmp_path_factory, monkeypatch)
+
+    assert os.environ["RUSTUP_HOME"] == str(tmp_path / "rustup")
+    assert Path(os.environ["CARGO_HOME"]).name == ".cargo"
+
+
 def test_configure_declares_the_exported_opt_out_marker(
     pytestconfig: pytest.Config,
 ) -> None:
@@ -631,6 +707,8 @@ def test_configure_declares_the_exported_opt_out_marker(
         ("gpu_cuda_runtime", False),
         ("slow and not cuda", True),
         ("not integration", False),
+        # Only a ``cuda`` test carrying both others is selected.
+        ("integration and slow", False),
     ],
 )
 def test_a_run_that_deselects_cuda_sees_no_gpu(
@@ -654,12 +732,22 @@ def test_isolation_does_not_scan_prior_test_directories(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with patch("os.scandir", wraps=os.scandir) as scandir:
+    # Allocation alone: deleting the previous test's root walks only that root.
+    del request.config.stash[resources._LAST_ROOT]
+    scanned: list[object] = []
+    real = os.scandir
+
+    def scandir(path: str) -> Iterator[os.DirEntry[str]]:
+        scanned.append(path)
+        return real(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
         root = _allocate(request, tmp_path_factory, monkeypatch)
 
     assert isinstance(root, Path)
     assert root.is_dir()
-    scandir.assert_not_called()
+    assert scanned == []
 
 
 def test_isolation_does_not_grow_pytests_numbered_directory_parent(
@@ -688,12 +776,27 @@ def test_isolated_roots_are_unique_and_outside_tmp_path(
 
     assert isinstance(second, Path)
     assert first != second
-    assert first.is_dir()
     assert second.is_dir()
-    assert first.is_relative_to(tmp_path_factory.getbasetemp())
     assert second.is_relative_to(tmp_path_factory.getbasetemp())
     assert not (config_dir() / "rekursiv-ai").exists()
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_next_tests_setup_removes_the_previous_root(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Roots kept until exit made one serial delete of 420k dirs after the summary."""
+    first = _allocate(request, tmp_path_factory, monkeypatch)
+    assert isinstance(first, Path)
+    (first / "state" / "rekursiv-ai").mkdir()
+
+    second = _allocate(request, tmp_path_factory, monkeypatch)
+
+    assert isinstance(second, Path)
+    assert not first.exists()
+    assert second.is_dir()
 
 
 @pytest.mark.real_user_dirs
@@ -712,6 +815,27 @@ def test_real_user_dirs_marker_restores_the_operators_directories(
         assert not resolved.is_relative_to(tmp_path_factory.getbasetemp()), (
             f"{helper.__name__} still resolved into a pytest tmp root"
         )
+    assert not Path("~").expanduser().is_relative_to(tmp_path_factory.getbasetemp())
+
+
+def test_opting_out_allocates_no_root_and_repoints_nothing(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fixture body itself honors the marker, however the conftest wires it.
+
+    An export whose conftest does not re-export ``isolate_user_dirs`` never runs
+    it on the marked test above, so the opt-out is driven directly here.
+    """
+    cast(pytest.Item, request.node).add_marker(pytest.mark.real_user_dirs)
+    variables = [variable for _, variable in _HELPERS]
+    before = {variable: os.environ.get(variable) for variable in variables}
+    last_root = request.config.stash.get(resources._LAST_ROOT, None)
+
+    assert _allocate(request, tmp_path_factory, monkeypatch) is None
+    assert {variable: os.environ.get(variable) for variable in variables} == before
+    assert request.config.stash.get(resources._LAST_ROOT, None) == last_root
 
 
 def _allocate(
@@ -761,7 +885,7 @@ def test_unset_variables_get_one_thread_and_the_pinned_kernel(
 
     assert [os.environ[name] for name in names] == ["1"] * len(names)
     assert os.environ["MKL_CBWR"] == "COMPATIBLE"
-    assert os.environ["OPENBLAS_CORETYPE"] == "Haswell"
+    assert "OPENBLAS_CORETYPE" not in os.environ
     assert os.environ["OMP_WAIT_POLICY"] == "PASSIVE"
 
 
@@ -854,6 +978,232 @@ def test_the_recursion_limit_is_restored_on_exit() -> None:
         _depth(100)
 
     assert sys.getrecursionlimit() == before
+
+
+def _skip_reasons(item: _Item) -> list[str]:
+    return [cast(str, marker.kwargs["reason"]) for marker in item.iter_markers("skip")]
+
+
+@pytest.mark.parametrize(
+    ("env", "marks", "reasons"),
+    [
+        (
+            {},
+            ("cli_real_llm",),
+            ["cli_real_llm test skipped (set RUN_REAL_LLM=1 to run live model CLIs)"],
+        ),
+        ({"RUN_REAL_LLM": "1"}, ("cli_real_llm",), []),
+        ({}, ("network_github",), []),
+        (
+            {"CI": "1"},
+            ("gpu_nvidia",),
+            [
+                (
+                    "gpu_nvidia test skipped in CI (no live credentials/services/devices;"
+                    " set RUN_INTEGRATION=1 to opt in)"
+                ),
+            ],
+        ),
+        ({"CI": "1", "RUN_INTEGRATION": "1"}, ("gpu_nvidia",), []),
+        ({"CI": "1"}, ("network_github",), []),
+        ({}, ("gpu_nvidia",), []),
+    ],
+    ids=[
+        "live-llm-unset",
+        "live-llm-set",
+        "no-live-mark",
+        "ci",
+        "ci-opted-in",
+        "ci-unskipped-mark",
+        "not-ci",
+    ],
+)
+def test_a_skip_names_why_and_only_where_its_resource_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    marks: tuple[str, ...],
+    reasons: list[str],
+) -> None:
+    for name in ("RUN_REAL_LLM", "CI", "RUN_INTEGRATION"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    item = _Item(*marks)
+
+    apply_resource_markers([item], resource_markers=marks)
+
+    assert _skip_reasons(item) == reasons
+
+
+def test_a_timeout_the_test_sets_itself_is_kept() -> None:
+    item = _Item("network_github", "timeout")
+
+    apply_resource_markers([item], resource_markers=("network_github",))
+
+    assert [marker.name for marker in item.iter_markers("timeout")] == ["timeout"]
+    assert [marker.args for marker in item.iter_markers("timeout")] == [()]
+
+
+def test_registered_resource_markers_are_the_concrete_family_names() -> None:
+    config = _Config([])
+    config.markers = [
+        "network_github: one: two",
+        "compute_torch_compile: a",
+        "slow: no family",
+        "gpu: no specific name",
+        "foo_bar: not a family",
+        "db_postgres",
+    ]
+
+    assert resources.registered_resource_markers(
+        cast(pytest.Config, cast(object, config)),
+    ) == ("network_github", "compute_torch_compile", "db_postgres")
+
+
+@pytest.mark.parametrize(
+    ("marker", "message"),
+    [("network", r"^Expected separator\.$"), ("unknown_probe", r"^Expected family")],
+)
+def test_resource_marker_family_names_what_is_wrong(marker: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        resources.resource_marker_family(marker)
+
+
+def test_a_family_is_the_name_up_to_its_first_underscore() -> None:
+    assert resources.resource_marker_family("compute_torch_compile") == "compute"
+
+
+def test_an_unknown_marker_is_found_by_its_first_underscore() -> None:
+    with pytest.raises(pytest.UsageError, match="network_open_ai"):
+        resources._fail_on_unknown_resource_markers(
+            {"network_open_ai"},
+            resource_markers=set(),
+        )
+
+
+def test_a_family_name_alone_is_not_an_unknown_resource_marker() -> None:
+    resources._fail_on_unknown_resource_markers({"network"}, resource_markers=set())
+
+
+def test_an_item_without_a_module_file_or_test_name_is_not_marked() -> None:
+    nameless = _Item()
+    nameless.obj = SimpleNamespace()
+    unfiled = _Item()
+
+    apply_golden_marker([nameless, unfiled])
+
+    assert list(nameless.iter_markers()) == []
+    assert list(unfiled.iter_markers()) == []
+
+
+def _golden_item(tmp_path: Path, *marks: str) -> _Item:
+    module = tmp_path / "golden_test.py"
+    module.write_text(
+        "from numerics.testing.golden import assert_matches_golden\n"
+        "\ndef test_golden():\n    assert_matches_golden()\n",
+        encoding="utf-8",
+    )
+    item = _Item(*marks, test_name="test_golden")
+    item.module = type("Module", (), {"__file__": str(module)})
+    return item
+
+
+def test_a_golden_module_s_assertion_is_a_golden(tmp_path: Path) -> None:
+    item = _golden_item(tmp_path)
+
+    apply_golden_marker([item])
+
+    assert [marker.name for marker in item.iter_markers()] == ["golden"]
+
+
+def test_a_gpu_test_reaching_a_golden_is_not_marked(tmp_path: Path) -> None:
+    item = _golden_item(tmp_path, "gpu_nvidia")
+
+    apply_golden_marker([item])
+
+    assert [marker.name for marker in item.iter_markers()] == ["gpu_nvidia"]
+
+
+def test_a_test_already_marked_golden_is_not_marked_again(tmp_path: Path) -> None:
+    item = _golden_item(tmp_path, "golden")
+
+    apply_golden_marker([item])
+
+    assert [marker.name for marker in item.iter_markers()] == ["golden"]
+
+
+def test_expecting_a_golden_mismatch_is_a_golden(tmp_path: Path) -> None:
+    module = tmp_path / "mismatch_test.py"
+    module.write_text(
+        "from numerics.testing.golden import expect_golden_mismatch\n"
+        "\ndef test_mismatch():\n    expect_golden_mismatch()\n",
+        encoding="utf-8",
+    )
+
+    assert resources._function_facts(module, "test_mismatch") == (True, ())
+
+
+def test_a_call_into_a_module_with_no_function_named_is_no_edge(
+    tmp_path: Path,
+) -> None:
+    module = tmp_path / "module_call_test.py"
+    # ``resources`` is the one sibling every export ships beside this test.
+    module.write_text(
+        "import sagent.lib.testing.resources\n"
+        "from sagent.lib.testing import resources as helpers\n"
+        "\ndef test_calls():\n    resources()\n    helpers.smuggle(1, int)\n",
+        encoding="utf-8",
+    )
+
+    assert resources._function_facts(module, "test_calls") == (
+        False,
+        ((Path(resources.__file__), "smuggle"),),
+    )
+
+
+def test_a_dotted_import_is_known_by_its_last_name(tmp_path: Path) -> None:
+    module = tmp_path / "dotted_test.py"
+    module.write_text(
+        "import sagent.lib.testing.resources\n\ndef test_dotted():\n    resources.smuggle()\n",
+        encoding="utf-8",
+    )
+
+    assert resources._function_facts(module, "test_dotted") == (
+        False,
+        ((Path(resources.__file__), "smuggle"),),
+    )
+
+
+def test_a_module_level_name_outside_testdata_marks_nothing(tmp_path: Path) -> None:
+    module = tmp_path / "names_test.py"
+    module.write_text(
+        'OTHER = 1\nGOLDEN: object = _CWD / "testdata" / "g.pt"\n'
+        "\ndef test_other():\n    print(OTHER)\n"
+        "\ndef test_golden():\n    print(GOLDEN)\n",
+        encoding="utf-8",
+    )
+
+    assert resources._function_facts(module, "test_other") == (False, ())
+    assert resources._function_facts(module, "test_golden") == (True, ())
+
+
+def test_ascii_locale_refuses_non_ascii_text_that_names_no_encoding(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "x.txt"
+    path.write_text("é", encoding="utf-8")
+
+    with ascii_locale(), pytest.raises(UnicodeDecodeError):
+        path.read_text()
+
+
+def test_ascii_locale_restores_the_locale_on_exit() -> None:
+    before = locale.setlocale(locale.LC_CTYPE)
+
+    with ascii_locale():
+        assert locale.setlocale(locale.LC_CTYPE) == "C"
+
+    assert locale.setlocale(locale.LC_CTYPE) == before
 
 
 if __name__ == "__main__":

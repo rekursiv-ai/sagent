@@ -6,21 +6,22 @@ it, so nothing reaches the network.
 
 from __future__ import annotations
 
-from dataclasses import MISSING, dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import importlib
+import runpy
 
 from wesearch.fetch import FetchSession
 from wesearch.paper.errors import PaperError
 
 import pytest
 
-from sagent.lib.userdirs import cache_dir
+from sagent.journal.types import PaperFetchResult
+from sagent.lib.userdirs import base_dir_variables, cache_dir
 from sagent.tools import paper_fetch
 from sagent.tools.paper_fetch import PaperFetch
-from sagent.tools.types import ToolContext
+from sagent.tools.types import ToolContext, settled
 
 
 if TYPE_CHECKING:
@@ -28,11 +29,6 @@ if TYPE_CHECKING:
 
 
 _PDF = b"%PDF-1.7\n" + b"x" * 200
-
-
-def test_a_download_needs_the_session_it_shares() -> None:
-    (session,) = [f for f in fields(PaperFetch) if f.name == "session"]
-    assert (session.default, session.default_factory) == (MISSING, MISSING)
 
 
 def test_pdfs_are_kept_in_the_users_cache_by_default() -> None:
@@ -43,28 +39,31 @@ def test_the_description_is_read_as_utf8_whatever_the_locale(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The asset holds an em dash, which a Latin-1 locale would read as three letters."""
+    isolated = base_dir_variables()
     real = Path.read_text
+    descriptions: list[str] = []
 
     def latin1_default(
         self: Path,
         encoding: str | None = None,
         errors: str | None = None,
     ) -> str:
-        return real(
-            self,
-            encoding=encoding or "latin-1",
-            errors=errors,
-        )
+        text = real(self, encoding=encoding or "latin-1", errors=errors)
+        if self.name == "paperfetch.md":
+            descriptions.append(text)
+        return text
 
-    monkeypatch.setattr(Path, "read_text", latin1_default)
-    try:
-        importlib.reload(paper_fetch)
-        description = paper_fetch.PaperFetch.description
-    finally:
-        monkeypatch.undo()
-        importlib.reload(paper_fetch)
+    with monkeypatch.context() as local:
+        local.setattr(Path, "read_text", latin1_default)
+        _ = runpy.run_path(
+            paper_fetch.__file__ or "",
+            run_name=f"{paper_fetch.__name__}_fresh",
+        )
+    assert base_dir_variables() == isolated
+    (description,) = descriptions
     assert "\u2014" in description
     assert "â€" not in description
+    assert paper_fetch.PaperFetch is PaperFetch
 
 
 def test_summary_names_the_ids() -> None:
@@ -83,20 +82,27 @@ async def test_one_paper_is_downloaded_and_kept(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    session = FetchSession()
     calls = _downloads(monkeypatch, {"2106.15928": (_PDF, "arXiv")})
     batches = _batches(monkeypatch)
     tool = _tool(tmp_path)
-    result = await tool.call(ToolContext(cwd=tmp_path), {"ids": "arXiv:2106.15928"})
+    result = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"ids": "arXiv:2106.15928"},
+        ),
+    )
     path = tmp_path / "arxiv_2106.15928.pdf"
     assert result.text() == f"Downloaded via arXiv: {path}"
     assert result.is_error is False
+    assert result.result == PaperFetchResult()
     assert result.call_id == ""
     assert path.read_bytes() == _PDF
     assert batches == []
     assert calls == [
         _Call(
             args=("arxiv", "2106.15928"),
-            kwargs={"oa_url": None, "oa_looked_up": False, "session": tool.session},
+            kwargs={"oa_url": None, "oa_looked_up": False, "session": session},
         ),
     ]
 
@@ -108,7 +114,9 @@ async def test_a_kept_pdf_is_returned_without_a_download(
 ) -> None:
     (tmp_path / "doi_10.1000_x.pdf").write_bytes(_PDF)
     calls = _downloads(monkeypatch)
-    result = await _tool(tmp_path).call(ToolContext(cwd=tmp_path), {"ids": "10.1000/x"})
+    result = await settled(
+        _tool(tmp_path).call(ToolContext(cwd=tmp_path), {"ids": "10.1000/x"}),
+    )
     assert result.text() == f"Cached: {tmp_path / 'doi_10.1000_x.pdf'}"
     assert calls == []
 
@@ -127,7 +135,9 @@ async def test_a_kept_file_that_is_no_pdf_is_downloaded_again(
     path = tmp_path / "doi_10.1000_x.pdf"
     path.write_bytes(kept)
     _downloads(monkeypatch, {"10.1000/x": (_PDF, "open access")})
-    result = await _tool(tmp_path).call(ToolContext(cwd=tmp_path), {"ids": "10.1000/x"})
+    result = await settled(
+        _tool(tmp_path).call(ToolContext(cwd=tmp_path), {"ids": "10.1000/x"}),
+    )
     assert result.text() == f"Downloaded via open access: {path}"
     assert path.read_bytes() == _PDF
 
@@ -137,6 +147,7 @@ async def test_many_papers_share_one_lookup_and_report_in_input_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    session = FetchSession()
     batches = _batches(monkeypatch, ["https://oa/a.pdf", None])
     calls = _downloads(
         monkeypatch,
@@ -146,9 +157,11 @@ async def test_many_papers_share_one_lookup_and_report_in_input_order(
         },
     )
     tool = _tool(tmp_path)
-    result = await tool.call(
-        ToolContext(cwd=tmp_path),
-        {"ids": ["10.1000/a", "10.1000/b"]},
+    result = await settled(
+        tool.call(
+            ToolContext(cwd=tmp_path, fetch_session=session),
+            {"ids": ["10.1000/a", "10.1000/b"]},
+        ),
     )
     assert result.text() == (
         f"Downloaded via open access: {tmp_path / 'doi_10.1000_a.pdf'}\n"
@@ -158,11 +171,33 @@ async def test_many_papers_share_one_lookup_and_report_in_input_order(
     assert batches == [
         _Call(
             args=(["DOI:10.1000/a", "DOI:10.1000/b"],),
-            kwargs={"session": tool.session},
+            kwargs={"session": session},
         ),
     ]
     assert [c.kwargs["oa_url"] for c in calls] == ["https://oa/a.pdf", None]
     assert [c.kwargs["oa_looked_up"] for c in calls] == [True, True]
+
+
+@pytest.mark.asyncio
+async def test_each_paper_is_written_in_order_once_it_and_those_before_are_had(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _batches(monkeypatch, [None, None])
+    _downloads(
+        monkeypatch,
+        {"10.1000/a": PaperError("no a"), "10.1000/b": (_PDF, "arXiv")},
+    )
+    result = await settled(
+        _tool(tmp_path).call(
+            ToolContext(cwd=tmp_path),
+            {"ids": ["10.1000/a", "10.1000/b"]},
+        ),
+    )
+    assert result.stdout == (
+        "no a\n",
+        f"Downloaded via arXiv: {tmp_path / 'doi_10.1000_b.pdf'}",
+    )
 
 
 @pytest.mark.asyncio
@@ -175,9 +210,11 @@ async def test_a_failed_lookup_leaves_each_download_to_find_its_own(
         monkeypatch,
         {"2106.15928": (_PDF, "arXiv"), "2106.15929": (_PDF, "arXiv")},
     )
-    result = await _tool(tmp_path).call(
-        ToolContext(cwd=tmp_path),
-        {"ids": "2106.15928, 2106.15929"},
+    result = await settled(
+        _tool(tmp_path).call(
+            ToolContext(cwd=tmp_path),
+            {"ids": "2106.15928, 2106.15929"},
+        ),
     )
     assert result.is_error is False
     assert [(c.kwargs["oa_url"], c.kwargs["oa_looked_up"]) for c in calls] == [
@@ -196,9 +233,11 @@ async def test_every_paper_failing_is_one_error(
         monkeypatch,
         {"10.1000/a": PaperError("no a"), "10.1000/b": PaperError("no b")},
     )
-    result = await _tool(tmp_path).call(
-        ToolContext(cwd=tmp_path),
-        {"ids": ["10.1000/a", "10.1000/b"]},
+    result = await settled(
+        _tool(tmp_path).call(
+            ToolContext(cwd=tmp_path),
+            {"ids": ["10.1000/a", "10.1000/b"]},
+        ),
     )
     assert (result.is_error, result.text()) == (True, "no a\nno b")
     assert _names(tmp_path) == []
@@ -225,7 +264,7 @@ async def test_ids_that_name_no_paper_are_refused_before_any_download(
     calls = _downloads(monkeypatch)
     batches = _batches(monkeypatch)
     with pytest.raises(ValueError, match=message):
-        await _tool(tmp_path).call(ToolContext(cwd=tmp_path), arguments)
+        await _tool(tmp_path).call(ToolContext(cwd=tmp_path), arguments).result
     assert (calls, batches) == ([], [])
 
 
@@ -238,15 +277,7 @@ class _Call:
 
 
 def _tool(directory: Path | None = None) -> PaperFetch:
-    session = FetchSession()
-    return (
-        PaperFetch(session=session)
-        if directory is None
-        else PaperFetch(
-            session=session,
-            directory=directory,
-        )
-    )
+    return PaperFetch() if directory is None else PaperFetch(directory=directory)
 
 
 # The downloads run at once, so the order they arrive in is no order at all.

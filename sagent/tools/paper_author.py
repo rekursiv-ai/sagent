@@ -2,10 +2,9 @@
 
 Typical usage example:
 
-  result = await PaperAuthor(session=session).call(context, {"query": "Yoshua Bengio"})
-  result = await PaperAuthor(session=session).call(
-      context, {"ids": "1741101", "operation": "papers", "year_from": 2022},
-  )
+  result = await settled(PaperAuthor().call(context, {"query": "Yoshua Bengio"}))
+  streaming_result = PaperAuthor().call(context, {"ids": "1741101", "operation": "papers", "year_from": 2022})
+  result = await settled(streaming_result)
 """
 
 from __future__ import annotations
@@ -16,7 +15,6 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 import asyncio
 
-from wesearch.fetch import FetchSession
 from wesearch.paper.authors import author_metadata, author_papers, search_authors
 from wesearch.paper.errors import PaperError
 from wesearch.paper.render import (
@@ -28,16 +26,24 @@ from wesearch.paper.render import (
 
 import cachetools
 
-from sagent.session.types import UncategorizedToolResult
+from sagent.journal.types import PaperAuthorResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.paper_common import error, paper_ids, summary_ids
-from sagent.tools.types import Arg, parse, schema_of
+from sagent.tools.paper_common import paper_ids, summary_ids
+from sagent.tools.types import (
+    Arg,
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from treekle import PlainTree
+    from wesearch.fetch import FetchSession
 
     from sagent.tools.types import ToolContext
 
@@ -100,12 +106,9 @@ class PaperAuthor:
     description = (files(__package__) / "assets" / "paperauthor.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay())
-
-    session: FetchSession = field(repr=False)
-    """Connections, browser, and egress every lookup reuses; whoever made it closes it."""
 
     cache: cachetools.LRUCache[tuple[object, ...], str] = field(
         default_factory=lambda: cachetools.LRUCache[tuple[object, ...], str](
@@ -144,11 +147,11 @@ class PaperAuthor:
         del context, arguments
         return None
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[PaperAuthorResult, str, str]:
         """Search authors, look up ``ids``, or list one author's papers.
 
         Args:
@@ -156,15 +159,22 @@ class PaperAuthor:
           arguments: What the model passed, as ``PaperAuthor.Arguments``.
 
         Returns:
-          result: One line per candidate, a block per author, or one line per
+          streaming_result: One line per candidate, a block per author, or one line per
             paper.
 
         Raises:
           ValueError: The arguments contradict each other.
 
         """
-        del context
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[PaperAuthorResult, str, str]:
         a = parse(arguments, PaperAuthor.Arguments)
+        session = context.fetch_session
         query = a.query.strip()
         # Author ids are integer strings, so a bundle splits on digits.
         ids = paper_ids(a.ids, looks_like_id=str.isdigit)
@@ -185,44 +195,62 @@ class PaperAuthor:
             raise ValueError(
                 f"'year_from' ({a.year_from}) must not exceed 'year_to' ({a.year_to}).",
             )
-        if query:
-            key: tuple[object, ...] = ("search", query, a.limit)
-        elif a.operation == "papers":
-            key = ("papers", ids[0], a.limit, a.year_from, a.year_to, a.abstract_chars)
-        else:
-            key = ("authors", tuple(ids))
+        key = (
+            query,
+            tuple(ids),
+            a.operation,
+            a.limit,
+            a.year_from,
+            a.year_to,
+            a.abstract_chars,
+        )
         cached = self.cache.get(key)
         if cached is not None:
-            return UncategorizedToolResult(call_id="", content=cached)
+            return ToolOutput(
+                stdout=(cached,),
+                result=PaperAuthorResult(operation=a.operation),
+            )
         try:
             if query:
-                text = await self._search(query, limit=a.limit)
+                text = await self._search(query, limit=a.limit, session=session)
             elif a.operation == "papers":
-                text = await self._papers(ids[0], a)
+                text = await self._papers(ids[0], a, session=session)
             else:
                 records = await asyncio.to_thread(
                     author_metadata,
                     ids,
-                    session=self.session,
+                    session=session,
                 )
                 text = "\n\n".join(
                     format_author_block(r) if r is not None else f"{label}: not found"
                     for label, r in zip(ids, records, strict=True)
                 )
                 if any(r is None for r in records):
-                    return UncategorizedToolResult(call_id="", content=text)
+                    return ToolOutput(
+                        stdout=(text,),
+                        result=PaperAuthorResult(operation=a.operation),
+                    )
         except PaperError as e:
-            return error(str(e))
+            return ToolOutput(stderr=(str(e),), result=PaperAuthorResult(exit_code=1))
         self.cache[key] = text
-        return UncategorizedToolResult(call_id="", content=text)
+        return ToolOutput(
+            stdout=(text,),
+            result=PaperAuthorResult(operation=a.operation),
+        )
 
-    async def _search(self, query: str, *, limit: int | None) -> str:
+    async def _search(
+        self,
+        query: str,
+        *,
+        limit: int | None,
+        session: FetchSession,
+    ) -> str:
         """Return the authors named like ``query``, most prolific first."""
         found = await asyncio.to_thread(
             search_authors,
             query,
             limit=limit,
-            session=self.session,
+            session=session,
         )
         if not found.records:
             return "(no results)"
@@ -230,7 +258,13 @@ class PaperAuthor:
             truncation_notice(len(found.records), found.total)
         )
 
-    async def _papers(self, author_id: str, a: PaperAuthor.Arguments) -> str:
+    async def _papers(
+        self,
+        author_id: str,
+        a: PaperAuthor.Arguments,
+        *,
+        session: FetchSession,
+    ) -> str:
         """Return one author's papers, one per line."""
         listing = await asyncio.to_thread(
             author_papers,
@@ -238,7 +272,7 @@ class PaperAuthor:
             limit=a.limit,
             year_from=a.year_from,
             year_to=a.year_to,
-            session=self.session,
+            session=session,
         )
         if not listing.records:
             return "(no results)"

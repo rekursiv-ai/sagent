@@ -206,7 +206,24 @@ def test_small_and_mid_are_the_band_tops_and_full_the_window(
     tops: tuple[int, ...],
     sizes: list[ContextSize],
 ) -> None:
-    assert _banded(*tops).sizes("auto") == tuple(sizes)
+    assert _banded(*tops).sizes() == tuple(sizes)
+
+
+def test_a_size_is_the_models_whatever_tier_bills_it() -> None:
+    catalog = PriceCatalog(
+        prices={
+            PriceCondition(token_size_range=(0, 272_001)): TokenPrice(),
+            PriceCondition(token_size_range=(272_001, math.inf)): TokenPrice(),
+            PriceCondition(service_tier="priority"): TokenPrice(request=2.0),
+        },
+        window=1_000_000,
+    )
+
+    assert catalog.sizes() == (
+        _size("smallcontext", 272_000, "272k"),
+        _size("fullcontext", 1_000_000, "1m"),
+    )
+    assert catalog["priority", "smallcontext", date.min].request == 2.0
 
 
 @pytest.mark.parametrize(
@@ -225,21 +242,66 @@ def test_a_size_resolves_by_name_or_as_a_count_held_to_the_window(
     spec: ContextSizeName | int,
     size: ContextSize,
 ) -> None:
-    assert _banded(32_000, 256_000)["auto", spec] == size
+    assert _banded(32_000, 256_000)[spec] == size
 
 
 def test_a_name_no_band_reaches_is_the_window() -> None:
-    assert _banded()["auto", "smallcontext"] == _size("fullcontext", 1_000_000, "1m")
+    assert _banded()["smallcontext"] == _size("fullcontext", 1_000_000, "1m")
 
 
 def test_a_count_below_one_is_no_size() -> None:
-    with pytest.raises(KeyError):
-        _ = _banded()["auto", 0]
+    with pytest.raises(KeyError) as raised:
+        _ = _banded()[0]
+    assert raised.value.args == (0,)
+    assert _banded()[1] == _size("fullcontext", 1, "1")
 
 
-def test_default_names_and_bills_as_auto() -> None:
+@pytest.mark.parametrize(
+    ("window", "spec", "size"),
+    [
+        # A window unknown holds no count back, and every count is the whole.
+        (0, 5, _size("fullcontext", 5, "5")),
+        (1, 5, _size("fullcontext", 1, "1")),
+    ],
+)
+def test_a_count_is_held_to_a_window_only_when_one_is_known(
+    window: int,
+    spec: int,
+    size: ContextSize,
+) -> None:
+    assert _banded(window=window)[spec] == size
+
+
+@pytest.mark.parametrize(
+    ("tops", "window", "small"),
+    [
+        # A window unknown keeps every band.
+        ((100,), 0, 100),
+        ((100,), 1, None),
+        # A band that ends at the window's last token is one.
+        ((99,), 100, 99),
+    ],
+)
+def test_a_band_is_named_while_it_ends_within_the_window(
+    tops: tuple[int, ...],
+    window: int,
+    small: int | None,
+) -> None:
+    sizes = {s.context_name: s.tokens for s in _banded(*tops, window=window).sizes()}
+
+    assert sizes.get("smallcontext") == small
+
+
+def test_only_two_bands_are_named() -> None:
+    assert [s.context_name for s in _banded(10, 20, 30).sizes()] == [
+        "smallcontext",
+        "midcontext",
+        "fullcontext",
+    ]
+
+
+def test_default_bills_as_auto() -> None:
     catalog = _banded(272_000)
-    assert catalog["default", "smallcontext"] == catalog["auto", "smallcontext"]
     assert catalog["default", 1, date.min] == catalog["auto", 1, date.min]
     assert catalog.service_tiers == {"auto", "default"}
 
@@ -268,13 +330,16 @@ def test_the_latest_price_in_effect_applies() -> None:
 
 
 def test_a_tier_priced_nowhere_raises() -> None:
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError) as raised:
         _ = _banded()["priority", 1, date.min]
+    assert raised.value.args == (("priority", 1, date.min),)
 
 
 def test_an_empty_catalog_raises_rather_than_billing_zero() -> None:
+    catalog = PriceCatalog()
+    assert catalog.service_tiers == frozenset()
     with pytest.raises(KeyError):
-        _ = PriceCatalog()["auto", 1, date.min]
+        _ = catalog["auto", 1, date.min]
 
 
 def test_a_request_before_any_price_raises() -> None:

@@ -8,7 +8,8 @@ from PIL import Image
 
 import pytest
 
-from sagent.model.scripted import ScriptedModel, ScriptedProvider
+from sagent.journal.types import Attachment
+from sagent.model.scripted import ScriptedProvider
 from sagent.providers.anthropic import wire as anthropic_wire
 from sagent.providers.anthropic.api import Anthropic, AnthropicModel
 from sagent.providers.anthropic.cli import AnthropicCLI, AnthropicCLIModel
@@ -25,23 +26,25 @@ from sagent.providers.minimax.api import MiniMax
 from sagent.providers.moonshot.api import Moonshot
 from sagent.providers.openai import token_count
 from sagent.providers.openai.api import OpenAI
-from sagent.providers.openai.compat import OpenAIModel
+from sagent.providers.openai.compat import OpenAICompatible, OpenAIModel
 from sagent.providers.openai.sub import OpenAISub
-from sagent.providers.resources import SharedResources, SubprocessPool
+from sagent.providers.resources import SharedResources
 from sagent.providers.selfhosted.server import SelfHosted, SelfHostedModel
-from sagent.providers.tool_server import McpMount, McpToolServer
+from sagent.providers.table import ModelTable
+from sagent.providers.tool_server import McpMount
 from sagent.providers.types import (
     HasLogin,
+    HasLogins,
     Model,
     ModelCatalog,
     ProcessPool,
     Provider,
-    ProviderSharedResources,
+    ProviderResources,
     ToolMount,
     ToolServer,
     UsageWindow,
 )
-from sagent.session.types import Attachment
+from sagent.providers.vertex.api import Vertex
 
 
 def _members(protocol: type) -> set[str]:
@@ -69,11 +72,25 @@ async def test_every_catalog_provider_is_a_provider_and_serves_models() -> None:
         Moonshot.section: OpenAIModel,
         LlamaCpp.section: OpenAIModel,
         SelfHosted.section: SelfHostedModel,
+        Vertex.section: GoogleModel,
+    }
+    expected |= {
+        listed.section: OpenAIModel
+        for listed in listings()
+        if isinstance(listed, type) and issubclass(listed, OpenAICompatible)
     }
     async with SharedResources() as shared:
         offered = listings()
         providers: list[Provider] = [
             listed(name="", resources=shared) for listed in offered
+        ]
+        row = OpenAI.models()["default"]
+        table = ModelTable(rows=(row,), roles={"default": row.model_id})
+        providers = [
+            type(provider)(resources=shared, models=table)
+            if isinstance(provider, OpenAICompatible) and not list(provider)
+            else provider
+            for provider in providers
         ]
         models: list[Model] = [p["default"] for p in providers]
         served = {
@@ -129,9 +146,8 @@ async def test_each_model_bills_an_attachment_by_its_vendors_formula() -> None:
 
 def test_a_scripted_provider_is_a_provider_too() -> None:
     provider: Provider = ScriptedProvider()
-    model: Model = provider["any"]
+    provider["any"]
 
-    assert isinstance(model, ScriptedModel)
     assert list(provider) == ["scripted"]
     assert provider.usage == ()
 
@@ -139,23 +155,24 @@ def test_a_scripted_provider_is_a_provider_too() -> None:
 def test_a_provider_without_a_login_is_no_login() -> None:
     assert not isinstance(OpenAI(), HasLogin)
     assert isinstance(OpenAISub(), HasLogin)
+    assert isinstance(GoogleCLI(), HasLogin)
+    assert isinstance(OpenAISub(), HasLogins)
+    assert not isinstance(GoogleCLI(), HasLogins)
 
 
 @pytest.mark.asyncio
 async def test_the_shared_resources_meet_their_protocols() -> None:
     async with Catalog() as catalog:
-        shared: ProviderSharedResources = catalog
+        shared: ProviderResources = catalog
         typed: ModelCatalog = catalog
         pool: ProcessPool = shared.process_pool("claude")
         server: ToolServer = shared.tool_server
         mount: ToolMount = McpMount("http://127.0.0.1:1/token")
 
         assert typed["anthropic"] is catalog["anthropic"]
-        assert isinstance(pool, SubprocessPool)
-        assert isinstance(server, McpToolServer)
         assert mount.url == "http://127.0.0.1:1/token"
         for protocol, value in (
-            (ProviderSharedResources, shared),
+            (ProviderResources, shared),
             (ModelCatalog, typed),
             (ProcessPool, pool),
             (ToolServer, server),

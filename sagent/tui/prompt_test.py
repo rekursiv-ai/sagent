@@ -4,19 +4,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, Mock, call
 
 import asyncio
 import contextlib
-import signal
 import weakref
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.enums import DEFAULT_BUFFER
 from prompt_toolkit.formatted_text import FormattedText
 from prompt_toolkit.history import InMemoryHistory
-from prompt_toolkit.input import DummyInput, create_pipe_input
+from prompt_toolkit.input import DummyInput
+from prompt_toolkit.input.ansi_escape_sequences import ANSI_SEQUENCES
 from prompt_toolkit.key_binding import KeyBindings, KeyPressEvent
 from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import Layout, Window
@@ -26,10 +28,23 @@ from prompt_toolkit.output import DummyOutput
 import pytest
 import pytest_asyncio
 
+from sagent.journal.types import (
+    AgentIdle,
+    AgentMessage,
+    Attachment,
+    Cancelled,
+    Failed,
+    ModelIdle,
+    Succeeded,
+    ToolCall,
+    UserMessage,
+)
 from sagent.model.scripted import ScriptedProvider, reply
-from sagent.runtime import types
+from sagent.runtime import (
+    runtime as runtime_module,
+    types,
+)
 from sagent.runtime.runtime import Await, Runtime
-from sagent.session.types import AgentToAgentMessage, Attachment, UserMessage
 from sagent.tui.prompt import (
     OPEN_TREE,
     Deferred,
@@ -54,12 +69,20 @@ if TYPE_CHECKING:
 _PNG = Attachment(mime_descriptor="image/png", data=b"png")
 
 
-async def _forever() -> None:
-    await asyncio.Event().wait()
-
-
 def _runtime() -> Runtime:
     return Runtime(model=ScriptedProvider()["scripted"])
+
+
+def _waiting_on(runtime: Runtime, call_id: str, task: asyncio.Task[None]) -> None:
+    """Have ``runtime`` wait on a call ``call_id`` that ``task`` runs."""
+    runtime._calls[call_id] = runtime_module._Call(
+        call=ToolCall(call_id=call_id, name="echo", arguments={}),
+        key=None,
+        task=task,
+        background=False,
+        status="waited",
+        refusal=None,
+    )
 
 
 @dataclass(slots=True, kw_only=True)
@@ -76,6 +99,7 @@ class _Prompt:
 
     def __post_init__(self) -> None:
         self.buffer = Buffer(
+            name=DEFAULT_BUFFER,
             history=InMemoryHistory(),
             multiline=True,
             accept_handler=self._accept,
@@ -174,7 +198,7 @@ def test_sending_a_pane_pushes_it_and_empties_it() -> None:
     assert panes.send_deferred(runtime) is True
     assert runtime.inbox.drain_nowait() == [
         UserMessage(content="q"),
-        types.UserDeferredMessage(text="d", attachments=(_PNG,)),
+        UserMessage(due_after=AgentIdle, content="d", attachments=(_PNG,)),
     ]
     assert (panes.queue, panes.deferred) == (None, None)
 
@@ -213,7 +237,13 @@ def test_an_earlier_hook_s_event_wins_and_its_silence_lets_the_queue_through() -
     assert seen == [turn, turn]
 
 
-@pytest.mark.parametrize("edge", [types.AgentIdle(), types.ClearComplete()])
+@pytest.mark.parametrize(
+    "edge",
+    [
+        AgentIdle(),
+        types.SessionClearCompleted(outcome=Succeeded(value=None)),
+    ],
+)
 def test_an_idle_or_a_finished_clear_sends_the_queue_first_then_the_deferred(
     edge: types.RuntimeEvent,
 ) -> None:
@@ -224,7 +254,9 @@ def test_an_idle_or_a_finished_clear_sends_the_queue_first_then_the_deferred(
     runtime.publish(edge)
     assert runtime.inbox.drain_nowait() == [UserMessage(content="q")]
     runtime.publish(edge)
-    assert runtime.inbox.drain_nowait() == [types.UserDeferredMessage(text="d")]
+    assert runtime.inbox.drain_nowait() == [
+        UserMessage(due_after=AgentIdle, content="d"),
+    ]
     runtime.publish(edge)
     assert runtime.inbox.drain_nowait() == []
 
@@ -233,8 +265,16 @@ def test_other_events_send_nothing() -> None:
     runtime, panes = _runtime(), Panes()
     commit_panes(runtime, panes)
     panes.stage("q", deferred=False)
-    runtime.publish(types.ModelIdle())
-    runtime.publish(types.ModelResponseComplete(response=reply("x")))
+    # A turn that stopped short among them: what waits is not sent into a halt.
+    for outcome in (
+        Succeeded(value=None),
+        Cancelled(),
+        Failed(exception=ValueError("x")),
+    ):
+        runtime.publish(ModelIdle(outcome=outcome))
+    runtime.publish(
+        types.ModelResponseCompleted(outcome=Succeeded(value=reply("x"))),
+    )
     assert runtime.inbox.drain_nowait() == []
 
 
@@ -254,7 +294,7 @@ def test_the_undo_restores_the_hook_and_removes_the_observer_once() -> None:
     assert runtime.before_tool_spawn is earlier
     assert runtime.observers == before
     panes.stage("q", deferred=False)
-    runtime.publish(types.AgentIdle())
+    runtime.publish(AgentIdle())
     assert runtime.inbox.drain_nowait() == []
 
 
@@ -292,16 +332,17 @@ def test_the_deferred_frame_compares_equal_until_what_waits_changes() -> None:
     assert deferred.frame() == (("class:queued_input_pane", "queued"), ("", "\n"))
 
 
-def test_the_panes_and_pending_user_messages_show_above_the_prompt() -> None:
+def test_the_panes_and_pending_user_messages_show_above_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runtime, panes = _runtime(), Panes()
     panes.stage("queued", deferred=False)
     panes.stage("line one\nline two", deferred=True)
-    runtime._mid_stream_queue.extend(
-        [
-            UserMessage(content="typed mid-stream"),
-            AgentToAgentMessage(content="from a child"),
-        ],
+    pending = (
+        UserMessage(content="typed mid-stream"),
+        AgentMessage(content="from a child"),
     )
+    monkeypatch.setattr(runtime, "pending_mid_stream", lambda: pending)
     assert _prompt_text(runtime, panes) == FormattedText(
         [
             ("", "\n"),
@@ -315,9 +356,12 @@ def test_the_panes_and_pending_user_messages_show_above_the_prompt() -> None:
     )
 
 
-def test_an_agent_s_pending_message_alone_shows_nothing() -> None:
+def test_an_agent_s_pending_message_alone_shows_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     runtime = _runtime()
-    runtime._mid_stream_queue.append(AgentToAgentMessage(content="x"))
+    pending = (AgentMessage(content="x"),)
+    monkeypatch.setattr(runtime, "pending_mid_stream", lambda: pending)
     assert _prompt_text(runtime, Panes()) == FormattedText(
         [("", "\n"), ("class:input_pane", "> ")],
     )
@@ -336,22 +380,25 @@ def test_tab_while_idle_sends_the_line_deferred() -> None:
     prompt = _Prompt()
     prompt.type("later")
     prompt.press(Keys.ControlI)
-    assert prompt.pushed() == [types.UserDeferredMessage(text="later")]
+    assert prompt.pushed() == [UserMessage(due_after=AgentIdle, content="later")]
     assert prompt.buffer.text == ""
     assert list(prompt.buffer.history.get_strings()) == ["later"]
 
 
 @pytest.mark.asyncio
 async def test_enter_and_tab_while_streaming_stage_into_their_panes() -> None:
+    """A streamed chunk not yet taken from the inbox is no halt to make room for."""
     prompt = _Prompt()
     prompt.runtime.model_call = asyncio.create_task(asyncio.sleep(0))
+    chunk = types.ModelResponseTextStreamed(text="Sure", response_record_index=0)
+    prompt.runtime.inbox.push_back(chunk)
     for text in ("q1", "q2"):
         prompt.type(text)
         prompt.press(Keys.ControlM)
     for text in ("d1", "d2"):
         prompt.type(text)
         prompt.press(Keys.ControlI)
-    assert prompt.pushed() == []
+    assert prompt.pushed() == [chunk]
     assert prompt.panes.queue == Staged(text="q1\n\nq2")
     assert prompt.panes.deferred == Staged(text="d1\n\nd2")
     assert prompt.buffer.text == ""
@@ -377,7 +424,7 @@ async def test_enter_after_a_halt_is_queued_still_sends() -> None:
     prompt.runtime.halt()
     prompt.type("redirect")
     prompt.press(Keys.ControlM)
-    assert prompt.pushed() == [types.Halt(), UserMessage(content="redirect")]
+    assert prompt.pushed() == [types.ModelHalt(), UserMessage(content="redirect")]
     await prompt.runtime.model_call
 
 
@@ -388,47 +435,53 @@ async def test_an_armed_gate_takes_enter_and_tab_even_mid_stream(
     key: Keys,
 ) -> None:
     """A halt parks the inbox; the line is what releases it, so it must not stage."""
-    busy.runtime.inbox.push_front(Await(types=(UserMessage,)))
+    busy.runtime.inbox.push_front(gate=Await(types=(UserMessage,)))
     busy.type("go")
     busy.press(key)
     assert busy.pushed() == [
         UserMessage(content="go")
         if key == Keys.ControlM
-        else types.UserDeferredMessage(text="go"),
+        else UserMessage(due_after=AgentIdle, content="go"),
     ]
     assert (busy.panes.queue, busy.panes.deferred) == (None, None)
 
 
-def test_an_armed_gate_does_not_send_tab_past_a_running_cohort() -> None:
+@pytest.mark.asyncio
+async def test_an_armed_gate_does_not_send_tab_past_a_running_cohort() -> None:
     prompt = _Prompt()
-    prompt.runtime.cohort.add("c1")
-    prompt.runtime.inbox.push_front(Await(types=(UserMessage,)))
+    task = asyncio.create_task(asyncio.sleep(0))
+    _waiting_on(prompt.runtime, "c1", task)
+    prompt.runtime.inbox.push_front(gate=Await(types=(UserMessage,)))
     prompt.type("go")
     prompt.press(Keys.ControlI)
     assert prompt.pushed() == []
     assert prompt.panes.deferred == Staged(text="go")
+    await task
 
 
-def test_mid_cohort_enter_redirects_and_tab_waits() -> None:
+@pytest.mark.asyncio
+async def test_mid_cohort_enter_redirects_and_tab_waits() -> None:
     prompt = _Prompt()
-    prompt.runtime.cohort.add("c1")
+    task = asyncio.create_task(asyncio.sleep(0))
+    _waiting_on(prompt.runtime, "c1", task)
     prompt.type("redirect")
     prompt.press(Keys.ControlM)
     prompt.type("after")
     prompt.press(Keys.ControlI)
     assert prompt.pushed() == [UserMessage(content="redirect")]
     assert prompt.panes.deferred == Staged(text="after")
+    await task
 
 
 @pytest.mark.asyncio
 async def test_tab_waits_behind_a_running_tool() -> None:
     prompt = _Prompt()
-    prompt.runtime.running_tools["c1"] = asyncio.create_task(asyncio.sleep(0))
+    _waiting_on(prompt.runtime, "c1", asyncio.create_task(asyncio.sleep(0)))
     prompt.type("after")
     prompt.press(Keys.ControlI)
     assert prompt.pushed() == []
     assert prompt.panes.deferred == Staged(text="after")
-    await prompt.runtime.running_tools["c1"]
+    await prompt.runtime._calls["c1"].task
 
 
 @pytest.mark.parametrize("key", [Keys.ControlM, Keys.ControlI])
@@ -471,7 +524,7 @@ def test_alt_enter_inserts_a_newline() -> None:
 async def busy() -> AsyncIterator[_Prompt]:
     """Return a prompt whose runtime streams, so a pane written back stays a pane."""
     prompt = _Prompt()
-    stream = asyncio.create_task(_forever())
+    stream = asyncio.create_task(asyncio.wait_for(asyncio.Future[None](), None))
     prompt.runtime.model_call = stream
     yield prompt
     stream.cancel()
@@ -488,13 +541,17 @@ def test_up_with_nothing_to_walk_does_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_down_at_the_input_clears_it(busy: _Prompt) -> None:
+async def test_down_at_the_input_abandons_the_line_and_up_brings_it_back(
+    busy: _Prompt,
+) -> None:
     busy.press(Keys.Down)
     assert busy.buffer.text == ""
     busy.type("typed")
     busy.press(Keys.Down)
     assert busy.buffer.text == ""
     assert busy.nav.cursor == 0
+    busy.press(Keys.Up)
+    assert busy.buffer.text == "typed"
 
 
 @pytest.mark.asyncio
@@ -553,7 +610,24 @@ def test_tab_at_an_idle_deferred_stop_sends_its_attachments() -> None:
     prompt.panes.stage("D", (_PNG,), deferred=True)
     prompt.press(Keys.Up)
     prompt.press(Keys.ControlI)
-    assert prompt.pushed() == [types.UserDeferredMessage(text="D", attachments=(_PNG,))]
+    assert prompt.pushed() == [
+        UserMessage(due_after=AgentIdle, content="D", attachments=(_PNG,)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_pane_left_edited_is_given_up_even_once_edited_back(
+    busy: _Prompt,
+) -> None:
+    busy.history("h1", "h2")
+    busy.panes.stage("Q", deferred=False)
+    busy.press(Keys.Up)
+    busy.buffer.text = "Q2"
+    busy.press(Keys.Up)
+    busy.press(Keys.Down)
+    busy.buffer.text = "Q"
+    busy.press(Keys.Up)
+    assert (busy.buffer.text, busy.panes.queue) == ("h2", None)
 
 
 @pytest.mark.asyncio
@@ -623,7 +697,7 @@ def test_a_pane_left_unedited_on_an_idle_agent_is_sent() -> None:
     prompt.press(Keys.Up)
     assert prompt.pushed() == [
         UserMessage(content="Q"),
-        types.UserDeferredMessage(text="D"),
+        UserMessage(due_after=AgentIdle, content="D"),
     ]
     assert (prompt.panes.queue, prompt.panes.deferred) == (None, None)
 
@@ -832,15 +906,20 @@ def test_ctrl_c_while_idle_abandons_the_line_to_history_without_a_halt() -> None
 @pytest.mark.parametrize("busy_with", ["model_call", "compact_task", "cohort"])
 async def test_ctrl_c_halts_a_busy_agent(busy_with: str) -> None:
     prompt = _Prompt()
+    prompt.type("abandoned")
+    (interrupt,) = [b for b in prompt.keys.bindings if b.keys == (Keys.ControlC,)]
+    assert not interrupt.eager()
     task = asyncio.create_task(asyncio.sleep(0))
     if busy_with == "model_call":
         prompt.runtime.model_call = task
     elif busy_with == "compact_task":
         prompt.runtime.compact_task = task
     else:
-        prompt.runtime.cohort.add("c1")
+        _waiting_on(prompt.runtime, "c1", task)
     prompt.press(Keys.ControlC)
-    assert prompt.pushed() == [types.Halt()]
+    assert prompt.pushed() == [types.ModelHalt()]
+    assert prompt.buffer.text == ""
+    assert list(prompt.buffer.history.get_strings()) == ["abandoned"]
     await task
 
 
@@ -866,58 +945,110 @@ def test_the_keys_that_send_stop_once_the_prompt_is_accepted() -> None:
     assert {keys for keys, active in done.items() if not active} == guarded
 
 
+@pytest.mark.parametrize("query", ["", "find"])
+def test_only_suspend_is_global_while_a_search_buffer_is_focused(query: str) -> None:
+    keys = key_bindings(_runtime(), Panes(), Navigation())
+    session: PromptSession[str] = PromptSession(
+        input=DummyInput(),
+        output=DummyOutput(),
+        key_bindings=keys,
+    )
+    session.search_buffer.text = query
+    session.app.layout.focus(session.search_buffer)
+    with set_app(session.app):
+        active = {tuple(binding.keys) for binding in keys.bindings if binding.filter()}
+    assert active == {(Keys.ControlZ,)}
+
+
 async def _line(
-    keys: str,
+    *answers: str | BaseException,
     panes: Panes | None = None,
-    *,
-    bound: KeyBindings | None = None,
 ) -> tuple[str | None, list[str]]:
     notices: list[str] = []
-    with create_pipe_input() as pipe:
-        session: PromptSession[str] = PromptSession(
-            input=pipe,
-            output=DummyOutput(),
-            key_bindings=bound,
-        )
-        pipe.send_text(keys)
-        source = PromptSource(session, panes=panes or Panes(), notice=notices.append)
-        line = await source.line()
+    reading = AsyncMock(side_effect=answers)
+    focus = Mock()
+    session = Mock(
+        spec=PromptSession,
+        prompt_async=reading,
+        app=Mock(layout=Mock(focus=focus)),
+    )
+    source = PromptSource(session, panes=panes or Panes(), notice=notices.append)
+    line = await source.line()
+    assert reading.await_args_list == [
+        call(set_exception_handler=False, handle_sigint=False),
+    ] * len(answers)
+    assert focus.call_args_list == [call(DEFAULT_BUFFER)] * len(answers)
     return line, notices
 
 
 @pytest.mark.asyncio
 async def test_a_typed_line_is_returned() -> None:
-    assert await _line("hello\r") == ("hello", [])
+    assert await _line("hello") == ("hello", [])
 
 
-_LEFT = "\x1b[D"
+def test_left_on_an_empty_line_asks_for_the_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = _Prompt()
+    exiting = Mock()
+    monkeypatch.setattr(prompt.app, "exit", exiting)
+    prompt.press(Keys.Left)
+    exiting.assert_called_once_with(result=OPEN_TREE)
+    assert prompt.pushed() == []
+
+
+def test_left_on_a_typed_line_moves_the_cursor_and_opens_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompt = _Prompt()
+    exiting = Mock()
+    monkeypatch.setattr(prompt.app, "exit", exiting)
+    prompt.type("/ac")
+    prompt.press(Keys.Left)
+    prompt.buffer.insert_text("b")
+    assert prompt.buffer.text == "/abc"
+    assert prompt.buffer.cursor_position == 3
+    exiting.assert_not_called()
+    assert prompt.pushed() == []
 
 
 @pytest.mark.asyncio
-async def test_left_on_an_empty_line_asks_for_the_tree() -> None:
-    keys = key_bindings(_runtime(), Panes(), Navigation())
-    assert await _line(_LEFT, bound=keys) == (OPEN_TREE, [])
+async def test_reopening_the_prompt_restores_focus_before_reading() -> None:
+    focus = Mock()
+
+    def focused(**kwargs: object) -> str:
+        del kwargs
+        focus.assert_called_once_with(DEFAULT_BUFFER)
+        return "/after"
+
+    reading = AsyncMock(side_effect=focused)
+    session = Mock(
+        spec=PromptSession,
+        prompt_async=reading,
+        app=Mock(layout=Mock(focus=focus)),
+    )
+    source = PromptSource(session, panes=Panes(), notice=list[str]().append)
+    assert await source.line() == "/after"
+    reading.assert_awaited_once_with(set_exception_handler=False, handle_sigint=False)
 
 
-@pytest.mark.asyncio
-async def test_left_on_a_typed_line_moves_the_cursor_and_opens_nothing() -> None:
-    keys = key_bindings(_runtime(), Panes(), Navigation())
-    # A command, so Enter returns the line rather than sending it.
-    assert await _line(f"/ac{_LEFT}b\r", bound=keys) == ("/abc", [])
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "shift_enter",
-    ["\x1b[13;2u", "\x1b[27;2;13~", "\x1b\r"],
-    ids=["csi-u", "xterm-modify-other-keys", "alt-enter"],
+    ["\x1b[13;2u", "\x1b[27;2;13~"],
+    ids=["csi-u", "xterm-modify-other-keys"],
 )
-async def test_shift_enter_as_a_terminal_sends_it_is_a_newline(
+def test_shift_enter_as_a_terminal_sends_it_is_a_newline(
     shift_enter: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    keys = key_bindings(_runtime(), Panes(), Navigation())
-    # A command, so Enter returns the line rather than sending it.
-    assert await _line(f"/a{shift_enter}b\r", bound=keys) == ("/a\nb", [])
+    monkeypatch.delitem(ANSI_SEQUENCES, shift_enter, raising=False)
+    prompt = _Prompt()
+    assert ANSI_SEQUENCES[shift_enter] == (Keys.Escape, Keys.ControlM)
+    prompt.type("/a")
+    prompt.press(Keys.Escape, Keys.ControlM)
+    prompt.buffer.insert_text("b")
+    assert prompt.buffer.text == "/a\nb"
+    assert prompt.pushed() == []
 
 
 def test_an_unchanged_frame_never_repaints_and_a_changed_one_does() -> None:
@@ -940,86 +1071,44 @@ def test_an_unchanged_frame_never_repaints_and_a_changed_one_does() -> None:
     assert len(repaints) == 1
 
 
+def test_the_screen_is_compared_five_times_a_second(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waited: list[float] = []
+
+    async def tick(delay_sec: float) -> None:
+        waited.append(delay_sec)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(asyncio, "sleep", tick)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(repaint_on_change(lambda: None, lambda: "idle"))
+    assert waited == [0.2]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("keys", ["\x04", "/quit\r", "/exit\r", "  /QUIT \r"])
-async def test_ctrl_d_quit_and_exit_end_the_session(keys: str) -> None:
-    assert await _line(keys) == (None, [])
+@pytest.mark.parametrize("answer", [EOFError(), "/quit", "/exit", "  /QUIT "])
+async def test_ctrl_d_quit_and_exit_end_the_session(answer: str | EOFError) -> None:
+    assert await _line(answer) == (None, [])
 
 
 @pytest.mark.asyncio
 async def test_a_stray_interrupt_reprompts_instead_of_quitting() -> None:
-    assert await _line("abc\x03next\r") == ("next", [])
-
-
-@pytest.mark.asyncio
-async def test_our_ctrl_c_wins_over_the_session_s_own() -> None:
-    """The session's own binding raises; ours halts a busy agent and keeps the line."""
-    runtime, panes = _runtime(), Panes()
-    runtime.cohort.add("c1")
-    history = InMemoryHistory()
-    keys = key_bindings(runtime, panes, Navigation())
-    with create_pipe_input() as pipe:
-        session: PromptSession[str] = PromptSession(
-            input=pipe,
-            output=DummyOutput(),
-            key_bindings=keys,
-            history=history,
-        )
-        pipe.send_text("abc\x03/after\r")
-        line = await PromptSource(
-            session,
-            panes=panes,
-            notice=list[str]().append,
-        ).line()
-    assert line == "/after"
-    assert runtime.inbox.drain_nowait() == [types.Halt()]
-    assert "abc" in list(history.get_strings())
-
-
-@pytest.mark.asyncio
-async def test_a_prompt_leaves_the_loop_s_exception_handler_alone() -> None:
-    """Prompt-toolkit's own handler waits for Enter on any error in the loop."""
-    loop = asyncio.get_running_loop()
-    handler = loop.get_exception_handler()
-    seen: list[object] = []
-    with create_pipe_input() as pipe:
-        session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
-        source = PromptSource(session, panes=Panes(), notice=list[str]().append)
-        reading = asyncio.create_task(source.line())
-        await asyncio.sleep(0.02)
-        seen.append(loop.get_exception_handler())
-        pipe.send_text("x\r")
-        assert await reading == "x"
-    assert seen == [handler]
-
-
-@pytest.mark.asyncio
-async def test_a_prompt_leaves_the_loop_s_sigint_handler_installed() -> None:
-    """Prompt-toolkit removes the handler on exit, so a later Ctrl+C did nothing."""
-    loop = asyncio.get_running_loop()
-    hits: list[str] = []
-    loop.add_signal_handler(signal.SIGINT, hits.append, "sigint")
-    try:
-        assert await _line("x\r") == ("x", [])
-        signal.raise_signal(signal.SIGINT)
-        await asyncio.sleep(0.02)
-    finally:
-        loop.remove_signal_handler(signal.SIGINT)
-    assert hits == ["sigint"]
+    assert await _line(KeyboardInterrupt(), "next") == ("next", [])
 
 
 @pytest.mark.asyncio
 async def test_quitting_says_what_waiting_input_it_discards() -> None:
     panes = Panes()
     panes.stage("queued\n  text", deferred=False)
-    assert await _line("\x04", panes) == (
+    assert await _line(EOFError(), panes=panes) == (
         None,
         ["[discarding 1 queued message: queued text]"],
     )
     assert (panes.queue, panes.deferred) == (None, None)
     panes.stage("q", deferred=False)
     panes.stage("d", deferred=True)
-    assert await _line("/quit\r", panes) == (
+    assert await _line("/quit", panes=panes) == (
         None,
         ["[discarding 2 queued messages: q d]"],
     )

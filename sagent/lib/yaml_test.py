@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 import yaml
 
-from sagent.lib.yaml import parse, split_frontmatter
+from sagent.lib.yaml import parse, position, split_frontmatter
 
 
 if TYPE_CHECKING:
@@ -64,6 +64,24 @@ def test_an_alias_is_refused_at_its_use_unless_allowed(text: str, line: int) -> 
     assert parse(text, aliases=True) == yaml.safe_load(text)
 
 
+def test_a_repeated_key_in_any_value_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"^f\.yaml, line 1: the key 'x' is given"):
+        parse("a: {x: 1, x: 2}\nb: 1\n", source="f.yaml")
+
+
+def test_a_nested_key_that_is_no_string_is_refused() -> None:
+    with pytest.raises(ValueError, match=r"^line 2: YAML mapping keys must be strings"):
+        parse("a:\n  1: x\n")
+
+
+def test_an_allowed_alias_to_its_own_container_ends() -> None:
+    document = parse("a: &x [*x]\n", aliases=True)
+
+    assert isinstance(document, dict)
+    looped = cast(dict[str, object], document)["a"]
+    assert looped == [looped]
+
+
 def test_a_refusal_is_a_yaml_error_too() -> None:
     # Callers already catch ``yaml.YAMLError`` for a malformed document.
     with pytest.raises(yaml.YAMLError):
@@ -104,7 +122,14 @@ def test_frontmatter_is_split_from_the_body(
 
 @pytest.mark.parametrize(
     "text",
-    ["body only\n", "---\nname: a\nno closing line\n", "", "text\n---\nname: a\n---\n"],
+    [
+        "body only\n",
+        "---\nname: a\nno closing line\n",
+        "",
+        "text\n---\nname: a\n---\n",
+        "  ---\nname: a\n---\nbody\n",
+        "\t---\nname: a\n---\nbody\n",
+    ],
 )
 def test_text_that_opens_with_no_block_has_no_frontmatter(text: str) -> None:
     assert split_frontmatter(text) is None
@@ -118,6 +143,31 @@ def test_a_frontmatter_error_names_the_file_and_its_line() -> None:
 def test_a_frontmatter_error_without_a_source_names_only_the_line() -> None:
     with pytest.raises(ValueError, match=r"^line 3: the key 'a' is given twice\.$"):
         split_frontmatter("---\na: 1\na: 2\n---\nbody\n")
+
+
+@pytest.mark.parametrize("loader", [yaml.SafeLoader, yaml.CSafeLoader])
+def test_a_composed_node_and_a_scanned_token_say_where_they_are(
+    loader: type[yaml.SafeLoader | yaml.CSafeLoader],
+) -> None:
+    """Both parsers mark what they build, each with a mark class of its own."""
+    root = yaml.compose("a:\n  b: cc\n", Loader=loader)
+    assert isinstance(root, yaml.MappingNode)
+    ((_, inner),) = root.value
+    assert isinstance(inner, yaml.MappingNode)
+    ((_, value),) = inner.value
+    start, end = position(value), position(value, end=True)
+    assert (start.line, start.column, start.index) == (1, 5, 8)
+    assert (end.line, end.column, end.index) == (1, 7, 10)
+    (anchor,) = [t for t in yaml.scan("x: &k 1\n") if isinstance(t, yaml.AnchorToken)]
+    assert (position(anchor).line, position(anchor).column) == (0, 3)
+
+
+def test_a_node_built_by_hand_has_no_position() -> None:
+    """The representer builds nodes with no marks: only composing gives them one."""
+    with pytest.raises(ValueError, match=r"^ScalarNode has no start mark"):
+        position(yaml.ScalarNode("tag:yaml.org,2002:str", "x"))
+    with pytest.raises(ValueError, match=r"^ScalarNode has no end mark"):
+        position(yaml.ScalarNode("tag:yaml.org,2002:str", "x"), end=True)
 
 
 @pytest.mark.parametrize(("text", "passes"), [("a: [1, 2]\n", 0), ("a: '*'\n", 1)])
@@ -140,6 +190,32 @@ def test_only_a_document_holding_a_star_is_read_twice(
     monkeypatch.setattr(yaml, "parse", counted)
     parse(text)
     assert len(calls) == passes
+
+
+@pytest.mark.skipif(not yaml.__with_libyaml__, reason="PyYAML built without libyaml")
+@pytest.mark.parametrize(
+    ("libyaml", "expected"),
+    [(True, yaml.CSafeLoader), (False, yaml.SafeLoader)],
+)
+def test_the_c_parser_is_used_when_pyyaml_has_it(
+    monkeypatch: pytest.MonkeyPatch,
+    libyaml: bool,
+    expected: type[yaml.SafeLoader | yaml.CSafeLoader],
+) -> None:
+    events = yaml.parse
+    loaders: list[type[yaml.SafeLoader | yaml.CSafeLoader]] = []
+
+    def recorded(
+        stream: str,
+        Loader: type[yaml.SafeLoader | yaml.CSafeLoader],  # noqa: N803 -- PyYAML's name.
+    ) -> Iterator[yaml.Event]:
+        loaders.append(Loader)
+        return events(stream, Loader=Loader)
+
+    monkeypatch.setattr(yaml, "__with_libyaml__", libyaml)
+    monkeypatch.setattr(yaml, "parse", recorded)
+    assert parse("a: '*'\n") == {"a": "*"}
+    assert loaders == [expected]
 
 
 if __name__ == "__main__":

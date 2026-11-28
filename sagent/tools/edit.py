@@ -5,9 +5,8 @@ model knows what it is replacing. A file read and then changed may not.
 
 Typical usage example:
 
-  result = await Edit().call(
-      context, {"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"}
-  )
+  streaming_result = Edit().call(context, {"file_path": "a.py", "old_string": "x = 1", "new_string": "x = 2"})
+  result = await settled(streaming_result)
 """
 
 from __future__ import annotations
@@ -19,7 +18,8 @@ from typing import TYPE_CHECKING, Annotated, cast
 import asyncio
 import re
 
-from sagent.session.types import FileEditResult, Splice, UncategorizedToolResult
+from sagent.journal.types import EditResult, Splice
+from sagent.providers.login import file_lock
 from sagent.tools.command_analyzer import (
     Invocation,
     operands,
@@ -27,8 +27,14 @@ from sagent.tools.command_analyzer import (
     resolve,
 )
 from sagent.tools.display import DisplaySpec, ToolDisplay
-from sagent.tools.types import parse, schema_of
-from sagent.tools.write import write_file
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
+from sagent.tools.write import file_lock_path, write_file
 
 
 if TYPE_CHECKING:
@@ -61,7 +67,7 @@ class Edit:
     description = (files(__package__) / "assets" / "edit.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
 
     display: ToolDisplay = field(default=ToolDisplay(output=DisplaySpec()))
 
@@ -93,19 +99,18 @@ class Edit:
           arguments: The Edit call making the same change, or ``None``.
 
         """
-        takes_value = frozenset({"-e", "-f", "--expression", "--file"})
         # Bash fills in ``$x`` before sed sees it; Edit would write it as is.
-        if invocation.expands or not replaceable(
-            invocation,
-            exes=frozenset({"sed"}),
-            takes_value=takes_value,
-        ):
+        if invocation.expands or not replaceable(invocation, exes=frozenset({"sed"})):
             return None
         args = invocation.args
+        # Any flag but the one that edits in place, ``-e`` and ``-f`` among them,
+        # refuses the call, so no flag's value is ever taken for an operand.
         flags = [a for a in args if a.startswith("-")]
-        given = operands(args, takes_value=takes_value)
-        script = re.fullmatch(r"s/([^/]*)/([^/]*)/(g?)", given[0]) if given else None
-        if flags not in (["-i"], ["--in-place"]) or len(given) != 2 or script is None:
+        given = operands(args)
+        if flags not in (["-i"], ["--in-place"]) or len(given) != 2:
+            return None
+        script = re.fullmatch(r"s/([^/]*)/([^/]*)/(g?)", given[0])
+        if script is None:
             return None
         files = given[1:]
         # Every group takes part in a match, so none is ``None``.
@@ -123,11 +128,11 @@ class Edit:
             "replace_all": bool(every),
         }
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> FileEditResult | UncategorizedToolResult:
+    ) -> ToolStreamingResult[EditResult, Splice | str, str]:
         """Replace ``old_string`` with ``new_string`` in ``file_path``.
 
         ``old_string`` must occur once, unless ``replace_all``.
@@ -137,32 +142,53 @@ class Edit:
           arguments: What the model passed, as ``Edit.Arguments``.
 
         Returns:
-          result: Each replacement made, or why none was.
+          streaming_result: The line the model reads, then each replacement made; or why
+            none was.
 
         """
-        return await asyncio.to_thread(_edit, context, parse(arguments, Edit.Arguments))
+        return whole_output(self._run(context, arguments))
+
+    async def _run(
+        self,
+        context: ToolContext,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[EditResult, Splice | str, str]:
+        a = parse(arguments, Edit.Arguments)
+        async with file_lock(file_lock_path(context.path(a.file_path))):
+            return await asyncio.to_thread(_edit, context, a)
 
 
 def _edit(
     context: ToolContext,
     a: Edit.Arguments,
-) -> FileEditResult | UncategorizedToolResult:
-    """Make the replacement ``a`` asks for."""
+) -> ToolOutput[EditResult, Splice | str, str]:
+    """Make the replacement ``a`` asks for, if the file is as the model last saw it."""
     path = context.path(a.file_path)
     # ``str.replace("", ...)`` inserts between every character.
     if not a.old_string:
-        return _error("old_string is empty.")
+        return ToolOutput(
+            stderr=("old_string is empty.",),
+            result=EditResult(exit_code=1),
+        )
     if not path.is_file():
-        return _error(f"{path} is not a file.")
+        return ToolOutput(
+            stderr=(f"{path} is not a file.",),
+            result=EditResult(exit_code=1),
+        )
     if context.files.changed(path):
-        return _error(
-            f"{path} changed since it was read, by the user, a linter, or"
-            " another agent. Read it again before editing it.",
+        return ToolOutput(
+            stderr=(
+                f"{path} changed since it was read, by the user, a linter, or another agent. Read it again before editing it.",
+            ),
+            result=EditResult(exit_code=1),
         )
     try:
-        raw = path.read_bytes().decode("utf-8")
+        raw = path.read_bytes().decode()
     except UnicodeDecodeError:
-        return _error(f"{path} is not UTF-8. Use Bash with an explicit decoder.")
+        return ToolOutput(
+            stderr=(f"{path} is not UTF-8. Use Bash with an explicit decoder.",),
+            result=EditResult(exit_code=1),
+        )
     # Read shows a CRLF file with ``\n``, so the strings the model quotes have
     # ``\n``; the file keeps its ``\r\n``. A file of mixed endings is matched as is.
     crlf = "\r\n" in raw and raw.count("\r\n") == raw.count("\n")
@@ -171,37 +197,40 @@ def _edit(
         text, old, new = (s.replace("\r\n", "\n") for s in (raw, old, new))
     count = text.count(old)
     if count == 0:
-        return _error("old_string not found in file.")
-    if count > 1 and not a.replace_all:
-        return _error(
-            f"old_string found {count} times. Set replace_all, or give more"
-            " context to make it unique.",
+        return ToolOutput(
+            stderr=("old_string not found in file.",),
+            result=EditResult(exit_code=1),
         )
-    replaced = count if a.replace_all else 1
-    edited = text.replace(old, new, replaced)
+    if count > 1 and not a.replace_all:
+        return ToolOutput(
+            stderr=(
+                f"old_string found {count} times. Set replace_all, or give more context to make it unique.",
+            ),
+            result=EditResult(exit_code=1),
+        )
+    # Every occurrence: without ``replace_all`` there is exactly one.
+    edited = text.replace(old, new)
     write_file(path, (edited.replace("\n", "\r\n") if crlf else edited).encode())
     context.files.saw(path)
-    return FileEditResult(
-        call_id="",
-        path=str(path),
-        edits=tuple(
-            Splice(before=old, after=new, start=start, count=old.count("\n") + 1)
-            for start in _lines_at(text, old, count=replaced)
+    return ToolOutput(
+        stdout=(
+            f"Edited {path}.",
+            *(
+                Splice(before=old, after=new, start=start, count=old.count("\n") + 1)
+                for start in _lines_at(text, old)
+            ),
         ),
+        result=EditResult(path=str(path)),
     )
 
 
-def _lines_at(text: str, needle: str, *, count: int) -> list[int]:
-    """Return the one-based line of each of the first ``count`` ``needle``."""
+def _lines_at(text: str, needle: str) -> list[int]:
+    """Return the one-based line of each ``needle`` in ``text``."""
     lines: list[int] = []
     line, scanned, at = 1, 0, text.find(needle)
-    while at >= 0 and len(lines) < count:
+    while at >= 0:
         line += text.count("\n", scanned, at)
         lines.append(line)
         scanned = at
         at = text.find(needle, at + len(needle))
     return lines
-
-
-def _error(message: str) -> UncategorizedToolResult:
-    return UncategorizedToolResult(call_id="", content=message, is_error=True)

@@ -11,7 +11,7 @@ Typical usage example:
 
   memory = Memory(directory=project_dir(Path.cwd()) / "memory")
   index = memory.briefing(context)
-  result = await memory.call(context, {"action": "forget", "name": "testing"})
+  result = await settled(memory.call(context, {"action": "forget", "name": "testing"}))
 """
 
 from __future__ import annotations
@@ -28,13 +28,19 @@ from treekle import ReadError, from_plain, json_dumps
 
 import yaml
 
+from sagent.journal.types import MemoryResult
 from sagent.lib.yaml import (
     parse as yaml_parse,
     split_frontmatter,
 )
-from sagent.session.types import UncategorizedToolResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import parse, schema_of
+from sagent.tools.types import (
+    ToolOutput,
+    ToolStreamingResult,
+    json_schema,
+    parse,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -58,6 +64,12 @@ type Kind = Literal[
 ]
 
 
+type Source = Literal[
+    "user",
+    "inferred",
+]
+
+
 @dataclass(slots=True, kw_only=True)
 class Memory:
     """Save or forget one persistent memory of this project.
@@ -76,6 +88,11 @@ class Memory:
         action: Annotated[Literal["save", "forget"], "What to do."]
         name: Annotated[str, "Short name; saving it again replaces it."]
         type: Annotated[Kind | None, "Required to save."] = None
+        source: Annotated[
+            Source | None,
+            "Required to save: `user` when the user said it, `inferred` when you"
+            " concluded it.",
+        ] = None
         description: Annotated[
             str,
             "One line for relevance matching; required to save.",
@@ -86,7 +103,7 @@ class Memory:
     description = (files(__package__) / "assets" / "memory.md").read_text(
         encoding="utf-8",
     )
-    schema = schema_of(Arguments)
+    schema = json_schema(Arguments)
     kinds: ClassVar[tuple[Kind, ...]] = (
         "user",
         "feedback",
@@ -131,11 +148,11 @@ class Memory:
         del context, arguments
         return str(self.directory / "MEMORY.md")
 
-    async def call(
+    def call(
         self,
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
-    ) -> UncategorizedToolResult:
+    ) -> ToolStreamingResult[MemoryResult, str, str]:
         """Save or forget the memory ``name``, and its index line.
 
         Args:
@@ -143,16 +160,28 @@ class Memory:
           arguments: What the model passed, as ``Memory.Arguments``.
 
         Returns:
-          result: What was saved or forgotten, or why nothing was.
+          streaming_result: What was saved or forgotten, or why nothing was.
 
         """
         del context
+        return whole_output(self._run(arguments))
+
+    async def _run(
+        self,
+        arguments: Mapping[str, PlainTree],
+    ) -> ToolOutput[MemoryResult, str, str]:
         a = parse(arguments, Memory.Arguments)
         try:
             text = await asyncio.to_thread(self._apply, a)
         except ValueError as e:
-            return UncategorizedToolResult(call_id="", content=str(e), is_error=True)
-        return UncategorizedToolResult(call_id="", content=text)
+            return ToolOutput(
+                stderr=(str(e),),
+                result=MemoryResult(action=a.action, name=a.name, exit_code=1),
+            )
+        return ToolOutput(
+            stdout=(text,),
+            result=MemoryResult(action=a.action, name=a.name),
+        )
 
     def _apply(self, a: Memory.Arguments) -> str:
         """Apply the action to the directory; raise ``ValueError`` for a bad call."""
@@ -161,7 +190,7 @@ class Memory:
         name = " ".join(a.name.split())
         if "[" in name or "]" in name:
             raise ValueError("name must not contain [ or ].")
-        slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        slug = "_".join(re.findall(r"[a-z0-9]+", name.lower()))
         if not slug:
             raise ValueError("name must contain a letter or digit.")
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -176,8 +205,10 @@ class Memory:
             return f"Forgot {', '.join(p.name for p in found)}."
         description = " ".join(a.description.split())
         content = a.content.strip()
-        if a.type is None or not description or not content:
-            raise ValueError("A save needs a type, a description, and content.")
+        if a.type is None or a.source is None or not description or not content:
+            raise ValueError(
+                "A save needs a type, a source, a description, and content.",
+            )
         stale = self._files(slug)
         _check_owner(stale, name, then="save it under that name, or another.")
         for path in stale:
@@ -185,7 +216,7 @@ class Memory:
         file = f"{a.type}_{slug}.md"
         (self.directory / file).write_text(
             f"---\nname: {_scalar(name)}\ndescription: {_scalar(description)}\n"
-            f"type: {a.type}\n---\n\n"
+            f"type: {a.type}\nsource: {a.source}\n---\n\n"
             f"{content}\n",
             encoding="utf-8",
         )
@@ -240,7 +271,8 @@ class Memory:
         data = text.encode()
         if len(data) > self.max_index_bytes:
             data = data[: self.max_index_bytes]
-            text = data[: max(0, data.rfind(b"\n"))].decode(errors="replace") + "\n"
+            # Cut at a newline, which ends a character, so the bytes decode.
+            text = data[: max(0, data.rfind(b"\n"))].decode() + "\n"
             cut.append(f"over {self.max_index_bytes} bytes")
         return text + (f"\n[MEMORY.md truncated: {'; '.join(cut)}]\n" if cut else "")
 
@@ -262,7 +294,7 @@ def _stored_name(path: Path) -> str | None:
     except (OSError, UnicodeDecodeError):
         return None
     try:
-        split = split_frontmatter(raw, source=str(path))
+        split = split_frontmatter(raw)
     except yaml.YAMLError:
         # Older writers left ``name: Deploy: staging`` unquoted: no YAML, but
         # still the owner's name, and skipping it would let another overwrite it.
@@ -275,8 +307,8 @@ def _stored_name(path: Path) -> str | None:
             None,
         )
     try:
-        meta = from_plain(split[0] if split else None, dict[str, object], default={})
-    except ReadError:  # A list or a scalar names nothing.
+        meta = from_plain(split[0] if split else None, dict[str, object])
+    except ReadError:  # No frontmatter, a list or a scalar names nothing.
         return None
     name = meta.get("name")
     return name if isinstance(name, str) else None
@@ -300,5 +332,5 @@ def _scalar(value: str) -> str:
     try:
         plain = yaml_parse(f"k: {value}") == {"k": value}
     except yaml.YAMLError:
-        plain = False
+        plain = False  # pragma: no mutate[truthiness] -- Only truth is read.
     return value if plain else json_dumps(value, ensure_ascii=False)

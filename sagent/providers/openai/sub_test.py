@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Literal, override
 
 import base64
 import re
@@ -15,18 +15,24 @@ from treekle import from_plain, json_dumps, json_loads
 import httpx2
 import pytest
 
-from sagent.model.exceptions import AuthError
+from sagent.journal.types import AssistantMessage, UserMessage
+from sagent.lib.userdirs import config_dir
+from sagent.model.exceptions import AuthError, RateLimitedError
 from sagent.model.types import Request, Response
+from sagent.providers.login import Logins
 from sagent.providers.openai import responses, token_count, wire
+from sagent.providers.openai.api import OpenAI
 from sagent.providers.openai.lease import LeasedToken
 from sagent.providers.openai.sub import OpenAISub
 from sagent.providers.resources import SharedResources
-from sagent.session.types import AssistantMessage, UserMessage
+from sagent.providers.testing import paused_backoff
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+
+    from sagent.providers.openai.lease import TokenLease
 
 
 _REQUEST = Request(system=("Be terse.",), records=(UserMessage(content="hi"),))
@@ -83,7 +89,45 @@ def test_the_subscription_serves_its_sections_clamped_models() -> None:
     assert luna.capability.limits.max_request_tokens == 272_000
     assert luna.capability.limits.max_response_tokens == 32_000
     assert sorted(luna.capability.service_tier) == ["auto", "priority"]
-    assert sorted(sub["gpt-nano-5.4"].capability.service_tier) == ["auto"]
+
+
+def test_the_subscription_serves_every_catalogued_model() -> None:
+    """What a login is served is Codex's to say, per request: no list is kept."""
+    assert list(OpenAISub()) == list(OpenAI.models())
+
+
+@pytest.mark.parametrize(
+    ("model", "served"),
+    [
+        ("astra-6.2", 921_624),
+        ("sol-6.2", 921_624),
+        ("astra-6.0", 921_858),
+        ("sol-6.1", 921_858),
+    ],
+)
+def test_the_subscription_serves_the_1m_window_where_measured(
+    model: str,
+    served: int,
+) -> None:
+    """Bsearched 2026-11-18: the most input tokens served, by the server's count.
+
+    One more was refused (``ContextOverflowError``), as was 1,000,000.
+    """
+    limits = OpenAISub()[model].capability.limits
+    assert limits.max_request_tokens == served
+    assert limits.max_context_tokens == 1_050_000
+
+
+@pytest.mark.asyncio
+async def test_the_endpoint_is_openai_sub_base_url_else_codexs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The API's variable names another endpoint, which this one never follows.
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://api-gateway/v1")
+    monkeypatch.delenv("OPENAI_SUB_BASE_URL", raising=False)
+    assert await OpenAISub().endpoint() == "https://chatgpt.com/backend-api/codex"
+    monkeypatch.setenv("OPENAI_SUB_BASE_URL", "http://gateway/codex")
+    assert await OpenAISub().endpoint() == "http://gateway/codex"
 
 
 @pytest.mark.asyncio
@@ -223,12 +267,48 @@ async def test_a_turns_routing_token_is_sent_back_within_that_turn_only() -> Non
     assert sent == [None, "tok-1", None]
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"request_kind": "turn", "thread_id": "a"},
+        {"request_kind": "turn", "turn_id": "a:1"},
+    ],
+)
+def test_an_unidentified_reply_keeps_no_turn_routing_state(
+    metadata: dict[str, str],
+) -> None:
+    sub = OpenAISub()
+    sub.answered(
+        {"session-id": "s", "x-codex-turn-metadata": json_dumps(metadata)},
+        {"x-codex-turn-state": "unidentified"},
+    )
+    assert sub._turn_states == {}
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("auth")
 async def test_no_temperature_is_sent_even_to_a_model_that_cannot_reason() -> None:
+    """The endpoint answers 400 "Unsupported parameter: temperature" for any model.
+
+    Codex serves a ChatGPT login no model that cannot reason, so a user's catalog
+    names one.
+    """
+    catalog = config_dir() / "rekursiv-ai" / "sagent" / "providers" / "openai-sub.yaml"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(
+        "models:\n"
+        "- model_id: gpt-4.1\n"
+        "  wire_model_id: gpt-4.1\n"
+        "  limits: {max_request_tokens: 1000}\n"
+        "  prices: [{request: 2.0, response: 8.0}]\n"
+        "providers:\n"
+        "  openai-sub:\n"
+        "    sends: [thinking_effort, thinking_output, service_tier]\n",
+    )
     server = _Server(replies=[_ok()])
     async with _Served(server) as shared:
         model = OpenAISub(resources=shared)["gpt-4.1"]
+        assert model.capability.thinking_effort == {"none"}
         [event async for event in model.stream(_REQUEST)]
     assert "temperature" not in json_loads(
         server.requests[0].content,
@@ -304,6 +384,47 @@ async def test_login_signs_in_through_the_codex_login(
     await sub.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("auth")
+async def test_login_opens_the_browser_unless_told_not_to_and_keeps_the_account(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signed: list[bool] = []
+    added: list[str | None] = []
+
+    async def sign_in(self: object, *, headless: bool = False) -> None:
+        del self
+        signed.append(headless)
+
+    async def add(self: Logins, account: str | None) -> None:
+        del self
+        added.append(account)
+
+    sub = OpenAISub(name="work-sub", account="work")
+    monkeypatch.setattr(type(sub._login), "sign_in", sign_in)
+    monkeypatch.setattr(Logins, "added", add)
+    await sub.login()
+    assert (sub.name, signed, added) == ("work-sub", [False], ["work"])
+    await sub.aclose()
+
+
+@pytest.mark.parametrize(
+    ("purpose", "compaction"),
+    [("compaction", ""), ("main", "auto")],
+)
+@pytest.mark.usefixtures("auth")
+def test_only_a_compaction_with_a_trigger_names_it(
+    purpose: Literal["main", "compaction"],
+    compaction: Literal["", "auto", "manual"],
+) -> None:
+    asked = replace(_REQUEST, purpose=purpose, compaction=compaction)
+    sent = OpenAISub().headers(asked)
+    assert "compaction" not in json_loads(
+        sent["x-codex-turn-metadata"],
+        dict[str, object],
+    )
+
+
 @pytest.fixture
 def work_auth(auth: Path) -> Path:
     """Return the login of the account ``work``, beside ``codex``'s, and none of its own."""
@@ -323,7 +444,10 @@ async def test_an_account_signs_in_with_codex_s_file_for_that_account() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_borrowing_subscription_asks_its_lender_never_a_file() -> None:
+@pytest.mark.parametrize("headless", [True, False])
+async def test_a_borrowing_subscription_asks_its_lender_never_a_file(
+    headless: bool,
+) -> None:
     lent: list[str] = []
 
     async def lend(*, rejected: str) -> LeasedToken:
@@ -340,7 +464,7 @@ async def test_a_borrowing_subscription_asks_its_lender_never_a_file() -> None:
         sub = OpenAISub(resources=shared, lease=lend)
         events = [event async for event in sub["utility"].stream(_REQUEST)]
         with pytest.raises(AuthError, match="lent by another process"):
-            await sub.login()
+            await sub.login(headless=headless)
     assert isinstance(events[-1], Response)
     assert [sent.headers["authorization"] for sent in server.requests] == [
         "Bearer lent-1",
@@ -349,6 +473,43 @@ async def test_a_borrowing_subscription_asks_its_lender_never_a_file() -> None:
     assert server.requests[1].headers["chatgpt-account-id"] == "acct-lent"
     # The refused token is named, so the lender knows to renew it.
     assert lent == ["", "lent-1"]
+
+
+@pytest.mark.asyncio
+async def test_one_users_rate_limit_leaves_another_users_borrowed_login_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two users' logins, both lent and both named default here, are two accounts."""
+    paused_backoff(monkeypatch)
+
+    def lender(account: str) -> TokenLease:
+        async def lend(*, rejected: str) -> LeasedToken:
+            del rejected
+            return LeasedToken(
+                access_token=f"at-{account}",
+                account_id=account,
+                expires_at=time.time() + 3_600.0,
+            )
+
+        return lend
+
+    limited = httpx2.Response(
+        429,
+        headers={"retry-after": "600"},
+        content=b'{"error": {"message": "slow down", "type": "rate_limit_error"}}',
+    )
+    server = _Server(replies=[limited, _ok()])
+    async with _Served(server) as shared:
+        alice = OpenAISub(resources=shared, lease=lender("acct-alice"))
+        bob = OpenAISub(resources=shared, lease=lender("acct-bob"))
+        with pytest.raises(RateLimitedError):
+            [event async for event in alice["utility"].stream(_REQUEST)]
+        events = [event async for event in bob["utility"].stream(_REQUEST)]
+    assert isinstance(events[-1], Response)
+    assert [sent.headers["chatgpt-account-id"] for sent in server.requests] == [
+        "acct-alice",
+        "acct-bob",
+    ]
 
 
 def _access(auth: Path) -> str:

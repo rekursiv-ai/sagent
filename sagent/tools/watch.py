@@ -3,11 +3,12 @@
 The feed carries what the user typed, what the agent said, and each tool call,
 by the tool's own summary. Everything else is a one-line stub: a compaction, a
 clear, a settings change, a system note, each with the record number that
-``Session read agent=<label> records=[n]`` opens in full. Tool results and
-reasoning are left out; their record numbers follow their call's.
+AgentSession opens with ``agent=label``, ``action="read"``, and ``records=[n]``.
+Tool results and reasoning are left out; their record numbers follow their call's.
 
 It goes when the watched agent idles, and at once when it compacts, clears,
-fails, or is halted. An idle after work ends it ``[idle: <label> does nothing
+fails, or is halted; a halt names who asked, ``[halted by user]`` or
+``[halted by <label>]``. An idle after work ends it ``[idle: <label> does nothing
 until messaged]``; an idle the agent is woken from at once, as by a nudge,
 sends what is new without that line.
 
@@ -23,24 +24,29 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from sagent.agent.team import Team
-from sagent.runtime import types
-from sagent.runtime.exceptions import describe, local_time
-from sagent.session.types import (
-    AgentToAgentMessage,
+from sagent.journal.types import (
+    AgentIdle,
+    AgentMessage,
     AssistantMessage,
+    Cancelled,
     ContextClear,
     ContextCompaction,
+    Failed,
+    ModelIdle,
+    SessionContext,
+    Succeeded,
     SystemMessage,
     ToolCall,
-    TurnContext,
     UserMessage,
 )
+from sagent.runtime import types
+from sagent.runtime.exceptions import describe, local_time
 
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from sagent.session.types import SessionRecord
+    from sagent.journal.types import SessionRecord
     from sagent.tools.types import Tool
 
 
@@ -72,12 +78,18 @@ def lines(
     out: list[str] = []
     for n, record in enumerate(records, start):
         match record:
-            case UserMessage(content=said):
-                out.append(f"> user: {said or ''}")
-            case AgentToAgentMessage(sender=sender, content=said):
-                out.append(f"> {sender}: {said or ''}")
-            case AssistantMessage(content=str() as said) if said:
-                out.append(f"{label}: {said}")
+            case UserMessage(sender=None, content=content):
+                out.append(f"> user: {content or ''}")
+            case (
+                UserMessage(sender=sender, content=content)
+                | AgentMessage(
+                    sender=sender,
+                    content=content,
+                )
+            ):
+                out.append(f"> {sender}: {content or ''}")
+            case AssistantMessage(content=str() as content) if content:
+                out.append(f"{label}: {content}")
             case ToolCall(name=name, arguments=arguments):
                 tool = tools.get(name)
                 out.append(
@@ -88,12 +100,12 @@ def lines(
             # Record 0 opens every session; it changes nothing.
             case ContextClear(summary=summary) if n > 0:
                 out.append(f"r{n} [{'clear' if summary is None else 'summary'}]")
-            case TurnContext():
+            case SessionContext():
                 out.append(f"r{n} [settings: {_settings(record)}]")
-            case SystemMessage(subtype=subtype, content=said):
-                out.append(f"r{n} [{subtype or 'system'}] {_short(said)}")
+            case SystemMessage(subtype=subtype, content=content):
+                out.append(f"r{n} [{subtype or 'system'}] {_short(content)}")
             case _:
-                pass
+                continue
     return out
 
 
@@ -113,38 +125,63 @@ class Feed:
     worked: bool = False
     """Whether the model answered since the last idle the agent stayed in."""
 
+    halter: str | None = None
+    """Who asked for the halt being heard; ``None`` for the user, or no halt."""
+
+    cut_short: bool = False
+    """Whether the turn ended cancelled, its cause, a halt or a clear, still untold."""
+
     # Observers run in order, the team's first: one that wakes the agent as it
     # idles has queued the wake by now.
     def __call__(self, event: types.RuntimeEvent) -> None:
         """Send what is new when ``event`` calls for it."""
-        if isinstance(event, types.ModelResponseComplete):
+        ended = (
+            event.outcome if isinstance(event, types.ModelResponseCompleted) else None
+        )
+        if isinstance(ended, Succeeded):
             self.worked = True
             return
-        if isinstance(event, types.ModelResponseError):
-            self.pending.append(f"[failed] {describe(event.exception)}")
-        elif isinstance(event, types.ModelResponseCancelled):
-            self.pending.append("[halted]")
-        elif isinstance(event, types.ModelCallSuspended):
+        if isinstance(event, types.ModelHalt):
+            self.halter = event.sender
+            return
+        stopped = event.outcome if isinstance(event, ModelIdle) else None
+        # A turn ends cancelled before the runtime says what cancelled it: a halt's
+        # end, or a clear's, which its ``[clear]`` record tells.
+        if isinstance(stopped, Cancelled):
+            self.cut_short = True
+            return
+        if isinstance(event, types.ModelHaltCompleted):
+            halter, self.halter = self.halter, None
+            if not self.cut_short:
+                return
+            self.cut_short = False  # pragma: no mutate[truthiness] -- Only the halt check reads it, as truth.
+            self.pending.append(f"[halted by {halter or 'user'}]")
+        elif isinstance(stopped, Failed):
+            self.pending.append(f"[failed] {describe(stopped.exception)}")
+        elif isinstance(event, types.ModelResponseSuspended):
             if not event.opens_a_quota_wait:
                 return
             self.pending.append(
-                f"[waiting until {local_time(event.until)}]"
+                f"[waiting until {local_time(event.retry_at)}]"
                 f" {describe(event.exception)}",
             )
-        elif isinstance(event, types.AgentIdle):
+        elif isinstance(event, AgentIdle):
             agent = self.team.get(self.watched)
             # Woken again at once, as by a nudge: what it did goes, not the idle.
             if agent is not None and not agent.runtime.inbox.empty():
                 self.send()
                 return
             if self.worked:
-                # pragma: no mutate start -- only its truth is read; None is as false.
-                self.worked = False
-                # pragma: no mutate end
+                self.worked = False  # pragma: no mutate[truthiness] -- Only the idle check reads it, as truth.
                 self.pending.append(
                     f"[idle: {self.watched} does nothing until messaged]",
                 )
-        elif not isinstance(event, (types.CompactComplete, types.ClearComplete)):
+        elif isinstance(event, types.SessionClearCompleted):
+            self.cut_short = False  # pragma: no mutate[truthiness] -- Only the halt check reads it, as truth.
+        elif not (
+            isinstance(event, types.SessionCompactCompleted)
+            and isinstance(event.outcome, Succeeded)
+        ):
             return
         self.send()
 
@@ -163,23 +200,23 @@ class Feed:
         ):
             return
         agent = team[self.watched]
-        records = list(agent.session.history())
+        records = list(agent.session.history(self.sent))
         new = [
             *lines(
-                records[self.sent :],
+                records,
                 start=self.sent,
                 label=self.watched,
                 tools=agent.tools,
             ),
             *self.pending,
         ]
-        self.sent = len(records)
+        self.sent += len(records)
         self.pending.clear()
         if not new and not before:
             return
         watched = f"[watch]\n{chr(10).join(new)}" if new else ""
         team[self.watcher].runtime.push(
-            AgentToAgentMessage(
+            AgentMessage(
                 sender=self.watched,
                 recipient=self.watcher,
                 content="\n\n".join(p for p in (before, watched) if p),
@@ -187,9 +224,10 @@ class Feed:
         )
 
 
-def _settings(record: TurnContext) -> str:
+def _settings(record: SessionContext) -> str:
     """Return what ``record`` set, such as ``model=opus, effort=high``."""
     named = {
+        "user": record.user,
         "model": record.model,
         "effort": record.effort,
         "cwd": record.cwd,
