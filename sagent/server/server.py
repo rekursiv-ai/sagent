@@ -31,22 +31,22 @@ from sagent.server.protocol import (
     NATIVE_NOTIFICATION_METHOD,
     NATIVE_PROTOCOL,
 )
+from sagent.server.session import AgentSession
 from sagent.server.sessions import ManagedSession, SessionManager
 from sagent.server.wire import (
     runtime_event_message,
     session_notification_message,
     session_record_message,
 )
-from sagent.session.controller import SubmissionMode
-from sagent.session.host import AgentSession
-from sagent.session.projects import list_sessions, new_session_path, project_dir
+from sagent.journal.projects import list_sessions, new_session_path, project_dir
+from sagent.server.controller import SubmissionMode
 from sagent.tools.skill import Skill
 
 
 if TYPE_CHECKING:
     from sagent.agent.agent import Agent
     from sagent.agent.team import Team
-    from sagent.session.types import ToolCall
+    from sagent.journal.types import ToolCall
     from sagent.tui.types import CommandOutput
 
 
@@ -300,11 +300,17 @@ class SagentServer:
 
         assert session is not None
         entry = ManagedSession(session_id=session_id, session=session)
+        session.team.to_user = lambda sender, content: self._agent_to_user(
+            session_id,
+            sender,
+            content,
+        )
         entry.event_observer = lambda agent_label, event: self._forward_runtime_event(
             session_id,
             agent_label,
             event,
         )
+        entry.team_change_observer = lambda: self._team_changed(session_id)
         entry.command_service = SagentCommandService(
             agent=session.agent,
             team=session.team,
@@ -316,8 +322,8 @@ class SagentServer:
         )
         try:
             self._sessions.add(entry)
+            session.team.changes.add(entry.team_change_observer)
             self._subscribe_team_events(entry)
-            entry.team_watch_task = asyncio.create_task(self._watch_team(entry))
         except BaseException:
             self._sessions.pop(session_id)
             await entry.close()
@@ -331,16 +337,31 @@ class SagentServer:
             # and moves the observer when a label is reused by a new agent.
             entry.session.subscribe(entry.event_observer)
 
-    async def _watch_team(self, entry: ManagedSession) -> None:
-        """Follow live Team membership like the TUI's periodic view watch."""
-        while self._sessions.get(entry.session_id) is entry:
-            self._subscribe_team_events(entry)
-            await asyncio.sleep(0.2)
+    def _team_changed(self, session_id: str) -> None:
+        """Refresh native observers when Team membership changes."""
+        entry = self._sessions.get(session_id)
+        if entry is None:
+            return
+        entry.session.controller.refresh()
+        self._subscribe_team_events(entry)
+        self._notify(
+            "team.changed",
+            self._team_state({"sessionId": session_id}),
+            session_id=session_id,
+        )
 
     def _forward_runtime_event(
         self, session_id: str, agent_label: str, event: types.RuntimeEvent
     ) -> None:
         self._observe(event, agent_label, session_id=session_id)
+
+    def _agent_to_user(self, session_id: str, sender: str, content: str) -> None:
+        """Forward native ``Team.to_user`` delivery to the frontend."""
+        self._notify(
+            "agent.to_user",
+            {"sender": sender, "content": content},
+            session_id=session_id,
+        )
 
     def _notify_usage_soon(self, session_id: str, agent_label: str) -> None:
         async def _notify() -> None:

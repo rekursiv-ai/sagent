@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import asyncio
 
 from sagent.server.commands import SagentCommandService
-from sagent.session.host import AgentSession
+from sagent.server.session import AgentSession
 
 
 if TYPE_CHECKING:
@@ -26,7 +26,7 @@ class ManagedSession:
     notification_agent_label: str | None = None
     event_sequence: int = 0
     event_observer: Callable[[str, types.RuntimeEvent], None] | None = None
-    team_watch_task: asyncio.Task[None] | None = None
+    team_change_observer: Callable[[], None] | None = None
     background_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     _close_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock,
@@ -46,11 +46,6 @@ class ManagedSession:
             if self._closed:
                 return
 
-            watcher, self.team_watch_task = self.team_watch_task, None
-            if watcher is not None:
-                watcher.cancel()
-                await asyncio.gather(watcher, return_exceptions=True)
-
             tasks = tuple(self.background_tasks)
             for task in tasks:
                 task.cancel()
@@ -61,6 +56,10 @@ class ManagedSession:
             # The controller already tracks every observer registered through
             # AgentSession.subscribe(). AgentSession.close() removes those
             # observers and closes the native resource stack in dependency order.
+            if self.team_change_observer is not None:
+                self.session.team.changes.discard(self.team_change_observer)
+                self.team_change_observer = None
+            self.session.team.to_user = None
             await self.session.close()
             self.event_observer = None
             self._closed = True

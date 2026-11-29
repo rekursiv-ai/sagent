@@ -113,11 +113,11 @@ The canonical runtime notification is `session.event`:
     "protocol": "sagent/v2",
     "sessionId": "project-session",
     "sequence": 42,
-    "eventType": "ModelResponsePartial",
+    "eventType": "ModelResponseTextStreamed",
     "category": "assistant-stream",
     "agentLabel": "Agent",
     "value": {
-      "py/object": "sagent.runtime.types.ModelResponsePartial",
+      "py/object": "sagent.runtime.types.ModelResponseTextStreamed",
       "text": "hello"
     }
   }
@@ -138,13 +138,13 @@ may contain:
 - `callId`, the native call identity with any detached-arrival marker removed;
 - `arrival`, when a call or result is a detached-result delivery.
 
-`ModelResponseComplete` additionally contains `records`, with each completed
+`ModelResponseCompleted` additionally contains `records`, with each completed
 response record using the same envelope as persisted session records. `value`
 always remains the complete, untouched native event.
 
-`ModelCallStarted.value` names the exact `provider` and provider-independent
-`model` selected after Sagent's pre-call hook. This is the live source of truth
-for model-call provenance; a frontend must not infer it from cached team state.
+`ModelResponseStarted` marks the beginning of a native model call. The current
+runtime exposes provider/model identity through the agent state and journal
+context rather than adding a second provenance payload to this event.
 
 The daemon does not translate events into frontend concepts such as turns,
 cards, message kinds, rendered tool rows, or visual completion state.

@@ -11,22 +11,23 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from sagent.runtime import types
-from sagent.server.protocol import NATIVE_PROTOCOL
-from sagent.session.types import (
-    AgentToAgentMessage,
+from sagent.journal.types import (
+    AgentMessage,
     AssistantMessage,
+    Succeeded,
     Thinking,
     ToolCall,
-    ToolResult,
+    ToolMessage,
     UserMessage,
     record_classes,
 )
+from sagent.runtime import types
+from sagent.server.protocol import NATIVE_PROTOCOL
 
 
 if TYPE_CHECKING:
     from sagent.runtime.types import RuntimeEvent
-    from sagent.session.types import SessionRecord
+    from sagent.journal.types import SessionRecord
 
 
 type ToolSummary = Callable[[ToolCall], str | None]
@@ -52,10 +53,13 @@ def runtime_event_message(
     message["category"] = native_category(event)
     if metadata := native_metadata(event, tool_summary=tool_summary):
         message["native"] = metadata
-    if isinstance(event, types.ModelResponseComplete):
+    if isinstance(event, types.ModelResponseCompleted) and isinstance(
+        event.outcome,
+        Succeeded,
+    ):
         message["records"] = [
             session_record_message(record, tool_summary=tool_summary)
-            for record in event.response.records
+            for record in event.outcome.value.records
         ]
     return message
 
@@ -121,31 +125,39 @@ def native_category(value: object) -> str:
     """Classify a native value without assigning frontend presentation."""
     if isinstance(value, UserMessage):
         return "user-message"
-    if isinstance(value, AgentToAgentMessage):
+    if isinstance(value, AgentMessage):
         return "agent-message"
     if isinstance(value, AssistantMessage):
         return "assistant-message"
     if isinstance(value, Thinking):
         return "thinking"
-    if isinstance(value, ToolCall | types.ToolCallStarted):
+    if isinstance(value, ToolCall):
         return "tool-call"
-    if isinstance(value, ToolResult | types.ToolResultStreamed):
+    if isinstance(value, ToolMessage):
         return "tool-result"
-    if isinstance(value, types.ModelResponsePartial):
+    if isinstance(value, types.ModelResponseTextStreamed):
         return "assistant-stream"
-    if isinstance(value, types.ModelResponseThinking):
+    if isinstance(value, types.ModelResponseThinkingStreamed):
         return "thinking-stream"
-    if isinstance(value, types.ModelResponseComplete):
+    if isinstance(value, types.ModelResponseCompleted):
         return "model-response"
     if isinstance(
         value,
         (
-            types.ModelCallStarted,
-            types.ModelResponseCancelled,
-            types.ModelResponseError,
-            types.ModelCallSuspended,
+            types.ModelResponseStarted,
+            types.ModelResponseSuspended,
+            types.ModelHalt,
+            types.ModelHaltCompleted,
             types.ModelIdle,
             types.AgentIdle,
+            types.ToolCallCompleted,
+            types.ToolMessageCompleted,
+            types.ToolCohortStarted,
+            types.ToolCohortCompleted,
+            types.ToolDetachCompleted,
+            types.ToolHaltCompleted,
+            types.SessionCompactStarted,
+            types.SessionCompactCompleted,
         ),
     ):
         return "lifecycle"
@@ -162,16 +174,9 @@ def native_metadata(
     These fields keep clients from reproducing Python subclass behavior while
     leaving visual grouping and status decisions to the client.
     """
-    if isinstance(value, types.ToolCallStarted):
-        return _call_metadata(
-            value.call,
-            summary=value.title or _summary(value.call, tool_summary),
-        )
     if isinstance(value, ToolCall):
         return _call_metadata(value, summary=_summary(value, tool_summary))
-    if isinstance(value, types.ToolResultStreamed):
-        return _result_metadata(value.result)
-    if isinstance(value, ToolResult):
+    if isinstance(value, ToolMessage):
         return _result_metadata(value)
     return {}
 
@@ -203,7 +208,7 @@ def _call_metadata(
     }
 
 
-def _result_metadata(result: ToolResult) -> dict[str, object]:
+def _result_metadata(result: ToolMessage) -> dict[str, object]:
     markers = types.Markers()
     metadata: dict[str, object] = {
         "callId": result.call_id.removesuffix(markers.arrival),
