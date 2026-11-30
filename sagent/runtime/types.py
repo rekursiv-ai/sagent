@@ -12,9 +12,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from types import MappingProxyType
-from typing import Literal, Protocol, override
+from typing import Final, Literal, Protocol, override
 
 import math
+
+from treekle import PlainTree, immutable
 
 from sagent.journal.types import (
     AgentIdle,
@@ -34,6 +36,7 @@ from sagent.model.types import Response
 
 
 __all__ = [
+    "CALL_ARGUMENTS_SHOWN",
     "AgentMessageCompleted",
     "ChildEvent",
     "CompactionSplice",
@@ -44,6 +47,7 @@ __all__ = [
     "ModelHaltCompleted",
     "ModelMessage",
     "ModelMessageCompleted",
+    "ModelResponseCallStreamed",
     "ModelResponseCompleted",
     "ModelResponseStarted",
     "ModelResponseSuspended",
@@ -286,6 +290,35 @@ class ModelResponseThinkingStreamed:
     response_record_index: int = 0
 
 
+CALL_ARGUMENTS_SHOWN: Final = 4096
+"""The most bytes of JSON arguments a ``ModelResponseCallStreamed`` carries; a plan's
+twelve steps take a few hundred."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ModelResponseCallStreamed:
+    """A tool call the model finished writing, before its reply ends.
+
+    A preview, which a viewer shows the sooner, as when a Plan call goes before a long
+    one in the same reply: nothing runs from it, and the reply's
+    ``ModelResponseCompleted`` holds the call, its id as recorded.
+    """
+
+    call_id: str
+    name: str
+    label: str
+    """The call as its tool summarizes it (``Plan 2 of 5 done · <step>``); its name
+    when no tool of the agent's is called so, or its summary failed."""
+
+    arguments: Mapping[str, PlainTree] = field(default_factory=lambda: immutable({}))
+    """The call's arguments when their JSON is at most ``CALL_ARGUMENTS_SHOWN`` bytes,
+    else none: a file a Write carries would fill the stream a viewer opens on."""
+
+    response_record_index: int = 0
+    model_call: int = 0
+    """Which of the runtime's model calls wrote it, counted from 1."""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ModelRetryCompleted:
     """The model was called again, or no failure had stopped a turn."""
@@ -469,6 +502,7 @@ type RuntimeState = (
     | ModelHaltCompleted
     | ModelIdle
     | ModelMessageCompleted
+    | ModelResponseCallStreamed
     | ModelResponseCompleted
     | ModelResponseStarted
     | ModelResponseSuspended

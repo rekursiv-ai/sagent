@@ -36,7 +36,7 @@ from sagent.journal.types import (
 )
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import DisconnectedError
-from sagent.model.types import Response, TextChunk
+from sagent.model.types import CallChunk, Response, TextChunk
 from sagent.providers.openai import wire
 
 
@@ -137,14 +137,15 @@ class StreamReader:
         self._final: dict[str, object] | None = None
         self._summary: dict[str, object] = {}
 
-    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk, ...]:
-        """Take one event and return the text or reasoning it adds.
+    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk | CallChunk, ...]:
+        """Take one event and return the text or reasoning it adds, or the call it ends.
 
         Args:
           event: One server-sent event.
 
         Returns:
-          chunks: The event's text or reasoning; empty for structural events.
+          chunks: The event's text or reasoning; the function call a finished item
+            holds; empty for other structural events.
 
         Raises:
           Exception: The ``wire.to_exception`` of an error or failed reply.
@@ -170,10 +171,10 @@ class StreamReader:
             if str(event.get("item_id") or "") not in self._refusing:
                 return (TextChunk(text=str(event.get("refusal") or ""), record=record),)
         elif kind == "response.output_item.done":
-            self._done(
-                from_plain(event.get("output_index"), int, default=len(self._records)),
-                item=_object(event.get("item")),
-            )
+            self._done(at, item=_object(event.get("item")))
+            # A call is whole once its item is; the reply may go on long after.
+            if isinstance(call := self._records.get(at), ToolCall):
+                return (CallChunk(call=call, record=record),)
         elif kind in ("response.completed", "response.incomplete"):
             self._final = _object(event.get("response"))
         elif kind == "response.failed":

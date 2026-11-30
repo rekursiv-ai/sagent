@@ -47,6 +47,7 @@ from sagent.journal.types import (
 )
 from sagent.model import image
 from sagent.model.exceptions import ContextOverflowError, DisconnectedError
+from sagent.model.types import CallChunk
 from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
 from sagent.providers.cli_login import cli_sign_in
@@ -315,7 +316,10 @@ class AnthropicCLIModel(AsyncResource):
         """Return about how many tokens ``attachment`` adds, by Anthropic's formula."""
         return wire.attachment_tokens(attachment, limits=self.capability.limits)
 
-    async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+    async def stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``.
 
         Paced as the subscription's calls to the same login are: ``claude``
@@ -325,7 +329,8 @@ class AnthropicCLIModel(AsyncResource):
           request: What the model is asked.
 
         Yields:
-          event: Each ``TextChunk`` as the model writes it, then one ``Response``.
+          event: Each ``TextChunk`` as the model writes it, each ``CallChunk`` as it
+            finishes a call, then one ``Response``.
 
         """
         key = account_key(
@@ -342,7 +347,10 @@ class AnthropicCLIModel(AsyncResource):
         ):
             yield event
 
-    async def _stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+    async def _stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
         """Yield one turn of ``claude``'s, unpaced."""
         records = tuple(request.records)
         mount = await self._mounted()
@@ -395,19 +403,20 @@ class AnthropicCLIModel(AsyncResource):
                 settings=self.settings,
             )
             async for chunk in claude.read(reader):
-                yield chunk
+                yield (
+                    CallChunk(call=_ours(chunk.call), record=chunk.record)
+                    if isinstance(chunk, CallChunk)
+                    else chunk
+                )
             response = reader.response()
         except BaseException:
             # The process is mid-turn, so its conversation no longer matches.
             await self._stop()
             raise
-        # Our tools reach the model under the MCP server's name.
         response = replace(
             response,
             records=tuple(
-                replace(record, name=record.name.removeprefix("mcp__sagent__"))
-                if isinstance(record, ToolCall)
-                else record
+                _ours(record) if isinstance(record, ToolCall) else record
                 for record in response.records
             ),
         )
@@ -669,14 +678,18 @@ class _Claude:
         stdin.write(json_dumps(line).encode() + b"\n")
         await stdin.drain()
 
-    async def read(self, reader: wire.StreamReader) -> AsyncIterator[TextChunk]:
+    async def read(
+        self,
+        reader: wire.StreamReader,
+    ) -> AsyncIterator[TextChunk | CallChunk]:
         """Feed ``reader`` until the turn ends or the model calls our tools.
 
         Args:
           reader: Collects the reply.
 
         Yields:
-          chunk: Each piece of text or reasoning, as the model writes it.
+          chunk: Each piece of text or reasoning, as the model writes it, and each
+            call it finishes, under the MCP server's name.
 
         Raises:
           DisconnectedError: ``claude`` exited, or went quiet for ten minutes.
@@ -795,6 +808,11 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
             case _:
                 continue
     return lines
+
+
+def _ours(call: ToolCall) -> ToolCall:
+    """Return ``call`` named as our tool: it reaches the model under the MCP server's name."""
+    return replace(call, name=call.name.removeprefix("mcp__sagent__"))
 
 
 def _digest(tools: Sequence[Tool]) -> str:

@@ -32,7 +32,7 @@ from sagent.model.exceptions import (
     RateLimitedError,
     RefusedError,
 )
-from sagent.model.types import Request, TextChunk
+from sagent.model.types import CallChunk, Request, TextChunk
 from sagent.providers.openai import responses, wire
 from sagent.providers.openai.api import OpenAI
 from sagent.tools.read import Read
@@ -380,6 +380,21 @@ def test_a_refusal_is_shown_once_whether_streamed_or_sent_whole() -> None:
     )
     whole = {"type": "response.refusal.done", "item_id": "msg_2", "refusal": "Never."}
     assert reader.feed(whole) == (TextChunk(text="Never."),)
+
+
+def test_a_function_call_streams_whole_as_soon_as_its_item_is_done() -> None:
+    reader = _reader()
+    said = {"type": "message", "content": [{"type": "output_text", "text": "Next."}]}
+    assert reader.feed(_done(0, said)) == ()
+    plan = {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "Plan",
+        "arguments": '{"plan": []}',
+    }
+    call = ToolCall(call_id="call_1", name="Plan", arguments={"plan": []})
+    assert reader.feed(_done(1, plan)) == (CallChunk(call=call, record=1),)
+    assert reader.feed(_done(2, {"type": "web_search_call"})) == ()
 
 
 def test_the_response_holds_each_finished_item_in_output_order() -> None:

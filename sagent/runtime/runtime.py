@@ -66,6 +66,8 @@ import logging
 import math
 import time
 
+from treekle import immutable, json_dumps
+
 from sagent.journal.types import (
     AgentIdle,
     AgentMessage,
@@ -91,7 +93,7 @@ from sagent.model.exceptions import (
     RetryableError,
 )
 from sagent.model.token_accounting import TokenAccounting, bound, stamped
-from sagent.model.types import Request, Response, TextChunk
+from sagent.model.types import CallChunk, Request, Response, TextChunk
 
 # Engine consumes a subset of the runtime event vocabulary. No re-export shim.
 from sagent.runtime.context import (
@@ -117,6 +119,7 @@ from sagent.runtime.tape import (
     unreadable,
 )
 from sagent.runtime.types import (
+    CALL_ARGUMENTS_SHOWN,
     AgentMessageCompleted,
     Job,
     ModelContextEvent,
@@ -124,6 +127,7 @@ from sagent.runtime.types import (
     ModelHaltCompleted,
     ModelMessage,
     ModelMessageCompleted,
+    ModelResponseCallStreamed,
     ModelResponseCompleted,
     ModelResponseStarted,
     ModelResponseSuspended,
@@ -524,6 +528,9 @@ class Runtime:
         self.compactions = 0
         self._steps = 0
         self._compaction_trigger: Literal["", "auto", "manual"] = ""
+        # Model calls started, for ever: a call event is told while its call is the
+        # one under way (``_tell_call``). ``_steps`` restarts each turn.
+        self._model_calls = 0
 
         # What the runtime recorded, and what the model sees of it.
         self.tape = Tape(session_id)
@@ -1220,6 +1227,8 @@ class Runtime:
                 return await self._on_model_message(item, later=later)
             case ModelResponseTextStreamed() | ModelResponseThinkingStreamed():
                 self.publish(item)
+            case ModelResponseCallStreamed():
+                self._tell_call(item)
             case ModelRetry():
                 self._on_retry()
             case ToolHalt():
@@ -1970,6 +1979,7 @@ class Runtime:
         await self._before_call(turn_start=self._steps == 0)
         self._called_model = self.model
         self._streamed_chars = 0
+        self._model_calls += 1
         self.model_call = asyncio.create_task(self._stream_and_post())
         self.model_call.add_done_callback(
             log_task_exception(logger, "model-call task crashed"),
@@ -2573,6 +2583,40 @@ class Runtime:
         self._steps += 1
         return sent
 
+    def _streamed_call(
+        self,
+        chunk: CallChunk,
+        *,
+        model_call: int,
+    ) -> ModelResponseCallStreamed:
+        """Return the event that tells of ``chunk``'s call, labelled as its tool runs it."""
+        call = chunk.call
+        arguments = without_controls(call.arguments)
+        tool = self.tools.get(call.name)
+        label = call.name
+        if tool is not None:
+            try:
+                label = tool.summary(arguments)
+            # A label is only shown: a tool that cannot word this call is named.
+            except Exception as exc:  # noqa: BLE001 -- Any summary's failure names the tool instead.
+                log_exception_or_warning(logger, "a tool's summary raised", exc)
+        small = len(json_dumps(call.arguments).encode()) <= CALL_ARGUMENTS_SHOWN
+        return ModelResponseCallStreamed(
+            call_id=call.call_id,
+            name=call.name,
+            label=label,
+            arguments=call.arguments if small else immutable({}),
+            response_record_index=chunk.record,
+            model_call=model_call,
+        )
+
+    # Text streamed before a halt is shown as it is; a call is a promise of work, so
+    # one whose call was stopped, or that another call followed, is told never.
+    def _tell_call(self, item: ModelResponseCallStreamed) -> None:
+        """Publish ``item`` while the model call that wrote it is the one under way."""
+        if self.model_call is not None and item.model_call == self._model_calls:
+            self.publish(item)
+
     async def _reply(self) -> Response:
         """Ask the model about the context; post its words as they arrive."""
         response = None
@@ -2603,8 +2647,12 @@ class Runtime:
         snapshot = self.token_accounting.capture(request, model=self._called_model)
         # Only the first call after a compaction is told of it.
         self._compaction_trigger = ""
+        # This task is that call: a later one has counted itself by the time it runs.
+        model_call = self._model_calls
         async for event in self._called_model.stream(request):
-            if isinstance(event, TextChunk):
+            if isinstance(event, CallChunk):
+                self.inbox.push_back(self._streamed_call(event, model_call=model_call))
+            elif isinstance(event, TextChunk):
                 self._streamed_chars += len(event.text)
                 self.inbox.push_back(
                     ModelResponseThinkingStreamed(

@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from types import ModuleType
 
-    from sagent.model.types import Request, Response, TextChunk
+    from sagent.model.types import CallChunk, Request, Response, TextChunk
     from sagent.providers.openai.compat import OpenAIModel, Reader
 
 
@@ -74,7 +74,7 @@ class _Reader:
     def __init__(self, reader: Reader) -> None:
         self._reader = reader
 
-    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk, ...]:
+    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk | CallChunk, ...]:
         """Take one native event and return its visible text, if any.
 
         Args:

@@ -9,8 +9,9 @@ Typical usage example:
   async for event in model.stream(request):
       if isinstance(event, TextChunk):
           print(event.text, end="")
-      else:
+      elif isinstance(event, Response):
           session.append(*event.records)
+      # A ``CallChunk`` is a call the model finished writing: a preview only.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "CallChunk",
     "Request",
     "Response",
     "TextChunk",
@@ -140,6 +142,20 @@ class TextChunk:
 
     record: int = 0
     """The index in ``Response.records`` of the record the words join."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CallChunk:
+    """A tool call the model finished writing, sent before the reply ends.
+
+    A preview only: the ``Response`` holds the reply's records, and nothing runs, is
+    stored or is billed from this. A viewer shows it the sooner, as when the call goes
+    before a long one in the same reply.
+    """
+
+    call: ToolCall
+    record: int = 0
+    """The index in ``Response.records`` of the call."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

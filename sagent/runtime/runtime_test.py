@@ -109,12 +109,14 @@ from sagent.runtime.tape import (
     splice_safe_repair,
 )
 from sagent.runtime.types import (
+    CALL_ARGUMENTS_SHOWN,
     AgentMessageCompleted,
     ModelContextEvent,
     ModelHalt,
     ModelHaltCompleted,
     ModelMessage,
     ModelMessageCompleted,
+    ModelResponseCallStreamed,
     ModelResponseCompleted,
     ModelResponseStarted,
     ModelResponseSuspended,
@@ -154,6 +156,7 @@ from sagent.tools.background_task import BackgroundTask
 from sagent.tools.bash import Bash
 from sagent.tools.display import ToolDisplay
 from sagent.tools.edit import Edit
+from sagent.tools.plan import Plan
 from sagent.tools.read import Read
 from sagent.tools.types import (
     Stream,
@@ -895,6 +898,113 @@ async def test_each_streamed_text_names_the_record_it_joins() -> None:
         ("before", 0),
         ("after", 2),
     ]
+
+
+@dataclass(slots=True, kw_only=True)
+class _Unworded(Gated):
+    """A tool that cannot word a call."""
+
+    @override
+    def summary(self, arguments: Mapping[str, PlainTree]) -> str:
+        raise ValueError(f"no words for {dict(arguments)}")
+
+
+class _Keyed(Gated):
+    """A tool that words a call by the arguments it was given."""
+
+    @override
+    def summary(self, arguments: Mapping[str, PlainTree]) -> str:
+        return " ".join([self.name, *sorted(arguments)])
+
+
+def _steps(*statuses: str) -> list[PlainTree]:
+    return [{"step": f"Step {k}", "status": s} for k, s in enumerate(statuses, 1)]
+
+
+@pytest.mark.asyncio
+async def test_a_call_is_told_as_soon_as_the_model_writes_it() -> None:
+    """A Plan call before a long one in the reply is told while the reply goes on."""
+    plan = call("Plan", "p1", plan=_steps("completed", "in_progress"))
+    write = call("echo", "w1", out="x" * CALL_ARGUMENTS_SHOWN)
+    echo = Gated()
+    async with Harness(
+        reply(calls=[plan, write]),
+        reply("done"),
+        tools=[Plan(), echo],
+    ) as h:
+        h.provider.stream_calls = True
+        h.provider.hold = asyncio.Event()
+        h.push(_user("go"))
+        await h.seen(ModelResponseCallStreamed, 2)
+        told = [e for e in h.events if isinstance(e, ModelResponseCallStreamed)]
+        assert told[0] == ModelResponseCallStreamed(
+            call_id="p1",
+            name="Plan",
+            label="Plan 1 of 2 done · Step 2",
+            arguments=plan.arguments,
+            response_record_index=0,
+            model_call=1,
+        )
+        # A file's worth of arguments is left out; the reply holds them.
+        assert (told[1].label, dict(told[1].arguments)) == ("echo", {})
+        assert echo.started == []
+        assert h.count(ModelResponseCompleted) == 0
+        h.provider.hold.set()
+        await h.seen(_answered)
+    assert echo.started == ["echo"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_is_labelled_as_its_tool_words_it_or_by_its_name() -> None:
+    """The label is the tool's words for the call, the runtime's own keys left out."""
+    refused = call("Plan", "p1", plan=_steps("in_progress", "in_progress"))
+    unworded = call("mute", "m1")
+    unknown = call("nowhere", "n1")
+    keyed = call("keyed", "k1", tag="t", background=False)
+    async with Harness(
+        reply(calls=[refused, unworded, unknown, keyed]),
+        reply("done"),
+        tools=[Plan(), _Unworded(name="mute"), _Keyed(name="keyed")],
+    ) as h:
+        h.provider.stream_calls = True
+        h.push(_user("go"))
+        await h.seen(_answered)
+    told = [e.label for e in h.events if isinstance(e, ModelResponseCallStreamed)]
+    assert told == ["Plan", "mute", "nowhere", "keyed tag"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_event_of_a_call_no_longer_under_way_is_never_told() -> None:
+    def stale(call_id: str, model_call: int) -> ModelResponseCallStreamed:
+        return ModelResponseCallStreamed(
+            call_id=call_id,
+            name="echo",
+            label="echo",
+            model_call=model_call,
+        )
+
+    async with Harness(
+        reply(calls=[call("echo", "e1")]),
+        reply("done"),
+        reply("again"),
+        tools=[Gated()],
+    ) as h:
+        h.provider.stream_calls = True
+        h.provider.hold = asyncio.Event()
+        # None under way yet.
+        h.push(stale("before", 1))
+        h.push(_user("go"))
+        await h.seen(ModelResponseCallStreamed)
+        # Another call's, the one under way being the first.
+        h.push(stale("other", 2))
+        h.provider.hold.set()
+        await h.seen(_answered)
+        # Its call ended.
+        h.push(stale("after", 1))
+        h.push(_user("again"))
+        await h.seen(_answered, 2)
+    told = [e.call_id for e in h.events if isinstance(e, ModelResponseCallStreamed)]
+    assert told == ["e1"]
 
 
 @pytest.mark.asyncio

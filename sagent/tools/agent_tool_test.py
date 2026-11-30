@@ -35,7 +35,7 @@ if TYPE_CHECKING:
 
     from treekle import PlainTree
 
-    from sagent.model.types import Request, Response, TextChunk
+    from sagent.model.types import CallChunk, Request, Response, TextChunk
 
 
 def _setup(tmp_path: Path) -> tuple[Team, AgentSelf, AgentSession]:
@@ -393,7 +393,10 @@ class _HeldModel(ScriptedModel):
         self.closed = False
 
     @override
-    async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+    async def stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
         self.started.set()
         await self.release.wait()
         async for event in super().stream(request):

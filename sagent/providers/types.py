@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
     from sagent.journal.types import Attachment, ToolCall, ToolMessage
     from sagent.model.capability import ModelCapability, ModelSettings
-    from sagent.model.types import Request, Response, TextChunk
+    from sagent.model.types import CallChunk, Request, Response, TextChunk
     from sagent.providers.login import Logins
     from sagent.tools.types import Tool
 
@@ -241,8 +241,21 @@ class Model(Resource, Protocol):
         """Return about how many tokens ``attachment`` adds, by the vendor's formula."""
         ...
 
-    def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
-        """Yield the reply as it is written, then the finished ``Response``."""
+    def stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
+        """Yield the reply as it is written, then the finished ``Response``.
+
+        Args:
+          request: What the model is asked.
+
+        Returns:
+          events: Each ``TextChunk`` as the model writes it; from a provider that
+            can tell, each ``CallChunk`` as it finishes a call, a preview of a
+            record the ``Response`` holds; then the ``Response``.
+
+        """
         ...
 
 

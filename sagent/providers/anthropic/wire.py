@@ -7,7 +7,7 @@ Typical usage example:
 
   reader = StreamReader(capability=c, settings=s)   # The reply comes in fragments.
   async for event in events(response.aiter_lines()):
-      chunk = reader.feed(event)                     # New text, to show at once.
+      chunk = reader.feed(event)                     # New text, or a call written, to show at once.
   reader.response()                                  # The finished records and cost.
 
   raise to_exception(status, body=reply, headers=headers)
@@ -54,7 +54,7 @@ from sagent.model.exceptions import (
     RefusedError,
     RequestTooLargeError,
 )
-from sagent.model.types import Response, TextChunk
+from sagent.model.types import CallChunk, Response, TextChunk
 from sagent.providers.types import UsageWindow
 
 
@@ -293,14 +293,15 @@ class StreamReader:
         """Return why the model stopped; empty until it says."""
         return self._stop_reason
 
-    def feed(self, event: Mapping[str, object]) -> TextChunk | None:
-        """Take one event, and return the text it adds, if any.
+    def feed(self, event: Mapping[str, object]) -> TextChunk | CallChunk | None:
+        """Take one event, and return the text it adds, or the call it ends, if any.
 
         Args:
           event: One server-sent event.
 
         Returns:
-          chunk: The text or reasoning the event adds; ``None`` for the rest.
+          chunk: The text or reasoning the event adds; the tool call a block's stop
+            finishes; ``None`` for the rest.
 
         Raises:
           Exception: The ``to_exception`` of an in-stream ``error`` event.
@@ -325,16 +326,16 @@ class StreamReader:
             index = from_plain(event.get("index"), int, default=0)
             block = self._blocks.get(index)
             if block is not None:
-                # Earlier blocks are whole by now; one that makes no record
-                # takes no index.
                 return block.add(
                     _object(event.get("delta")),
-                    record=sum(
-                        1
-                        for i, b in self._blocks.items()
-                        if i < index and b.record() is not None
-                    ),
+                    record=self._record(index),
                 )
+        elif kind == "content_block_stop":
+            # A call is whole once its block stops; the reply may go on long after.
+            index = from_plain(event.get("index"), int, default=0)
+            block = self._blocks.get(index)
+            if block is not None and isinstance(call := block.record(), ToolCall):
+                return CallChunk(call=call, record=self._record(index))
         elif kind == "message_delta":
             delta = _object(event.get("delta"))
             self._stop_reason = str(delta.get("stop_reason") or "")
@@ -348,6 +349,13 @@ class StreamReader:
         elif kind == "error":
             raise to_exception(0, body=event)
         return None
+
+    def _record(self, index: int) -> int:
+        """Return the index of the record block ``index`` becomes."""
+        # Earlier blocks are whole by now; one that makes no record takes no index.
+        return sum(
+            1 for i, b in self._blocks.items() if i < index and b.record() is not None
+        )
 
     def response(self) -> Response:
         """Return the finished reply.
