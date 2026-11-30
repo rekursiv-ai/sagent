@@ -43,7 +43,7 @@ from sagent.model.exceptions import (
     DisconnectedError,
     RateLimitedError,
 )
-from sagent.model.types import Request, Response, TextChunk
+from sagent.model.types import CallChunk, Request, Response, TextChunk
 from sagent.providers import cli_login
 from sagent.providers.anthropic import cli, wire
 from sagent.providers.anthropic.cli import AnthropicCLI, AnthropicCLIModel
@@ -128,11 +128,11 @@ def _model(shared: _Resources, *, name: str = "opus") -> AnthropicCLIModel:
 async def _stream(
     model: AnthropicCLIModel,
     request: Request,
-) -> list[TextChunk | Response]:
+) -> list[TextChunk | CallChunk | Response]:
     return [event async for event in model.stream(request)]
 
 
-def _response(events: Sequence[TextChunk | Response]) -> Response:
+def _response(events: Sequence[TextChunk | CallChunk | Response]) -> Response:
     response = events[-1]
     assert isinstance(response, Response)
     return response
@@ -364,6 +364,19 @@ async def test_a_tool_call_is_held_until_its_result_is_answered(
     # The answer continues the turn; claude reads no new line for it.
     ((_, said),) = claude.processes()
     assert _text(*said) == ["User: echo x"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_streams_under_our_tool_s_name_before_the_reply_ends(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    claude.script(_calls("toolu_1", "Echo", {"text": "x"}))
+    request = Request(records=(UserMessage(content="echo x"),), tools=(_Echo(),))
+    events = await _stream(_model(shared), request)
+    call = ToolCall(call_id="toolu_1", name="Echo", arguments={"text": "x"})
+    assert [e for e in events if isinstance(e, CallChunk)] == [CallChunk(call=call)]
+    assert isinstance(events[-1], Response)
 
 
 @pytest.mark.asyncio
@@ -1457,6 +1470,7 @@ def _calls(
                 "partial_json": json_dumps(arguments),
             },
         },
+        {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}},
         {"type": "message_stop"},
     )

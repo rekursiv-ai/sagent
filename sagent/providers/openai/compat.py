@@ -45,7 +45,7 @@ if TYPE_CHECKING:
         ModelCapability,
         ModelSettings,
     )
-    from sagent.model.types import Request, Response, TextChunk
+    from sagent.model.types import CallChunk, Request, Response, TextChunk
     from sagent.providers.types import ProviderResources, UsageWindow
 else:
     from wrapt import lazy_import
@@ -64,8 +64,8 @@ __all__ = [
 class Reader(Protocol):
     """Collects a streamed reply's events into a ``Response``."""
 
-    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk, ...]:
-        """Take one event and return its text and reasoning chunks."""
+    def feed(self, event: Mapping[str, object]) -> tuple[TextChunk | CallChunk, ...]:
+        """Take one event and return its text and reasoning chunks, and any call it ends."""
         ...
 
     def response(self) -> Response:
@@ -452,14 +452,18 @@ class OpenAIModel(AsyncResource):
         """Return about how many tokens ``attachment`` adds, by OpenAI's formula."""
         return token_count.attachment_tokens(attachment, capability=self.capability)
 
-    async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+    async def stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``.
 
         Args:
           request: What the model is asked.
 
         Yields:
-          event: Each ``TextChunk`` as the model writes it, then one ``Response``.
+          event: Each ``TextChunk`` as the model writes it, each ``CallChunk`` as its
+            reader finishes a call, then one ``Response``.
 
         """
         reader = self.provider.reader(model=self)

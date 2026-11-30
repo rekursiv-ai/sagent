@@ -51,7 +51,7 @@ from sagent.model.exceptions import (
     RequestTooLargeError,
 )
 from sagent.model.scripted import ScriptedProvider, call, reply
-from sagent.model.types import Request, TextChunk
+from sagent.model.types import CallChunk, Request, TextChunk
 from sagent.providers.anthropic import wire
 from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.types import UsageWindow
@@ -1045,7 +1045,7 @@ def _stop(reason: str, **usage: object) -> dict[str, object]:
 def _read(
     *events: Mapping[str, object],
     settings: ModelSettings | None = None,
-) -> tuple[list[TextChunk], wire.StreamReader]:
+) -> tuple[list[TextChunk | CallChunk], wire.StreamReader]:
     capability, narrowest = _model()
     chosen = narrowest if settings is None else settings
     reader = wire.StreamReader(capability=capability, settings=chosen)
@@ -1189,6 +1189,46 @@ def test_a_tool_call_gathers_its_argument_json() -> None:
         ToolCall(call_id="toolu_1", name="Echo", arguments={"text": "hi"}),
         ToolCall(call_id="toolu_2", name="my-tool", arguments={}),
     )
+
+
+def test_a_tool_call_streams_whole_as_soon_as_its_block_stops() -> None:
+    """The reply goes on after it, as a Plan call goes before the next step's file."""
+    chunks, reader = _read(
+        _start(),
+        _block(0, type="text"),
+        _delta(0, type="text_delta", text="Next."),
+        {"type": "content_block_stop", "index": 0},
+        _block(1, type="tool_use", id="toolu_1", name="Plan", input={}),
+        _delta(1, type="input_json_delta", partial_json='{"plan": '),
+        _delta(1, type="input_json_delta", partial_json="[]}"),
+        {"type": "content_block_stop", "index": 1},
+        _block(2, type="tool_use", id="toolu_2", name="Write", input={}),
+        _delta(2, type="input_json_delta", partial_json='{"pa'),
+        _delta(2, type="input_json_delta", partial_json='th": "a"}'),
+        {"type": "content_block_stop", "index": 2},
+        _stop("tool_use"),
+    )
+    plan = ToolCall(call_id="toolu_1", name="Plan", arguments={"plan": []})
+    write = ToolCall(call_id="toolu_2", name="Write", arguments={"path": "a"})
+    assert chunks == [
+        TextChunk(text="Next."),
+        CallChunk(call=plan, record=1),
+        CallChunk(call=write, record=2),
+    ]
+    assert reader.response().records[1:] == (plan, write)
+
+
+def test_a_stopped_block_that_makes_no_call_streams_none() -> None:
+    chunks, _ = _read(
+        _start(),
+        _block(0, type="tool_use", id="toolu_1", name="Echo"),
+        _delta(0, type="input_json_delta", partial_json='{"a":'),
+        {"type": "content_block_stop", "index": 0},
+        _block(1, type="tool_use", id="toolu_2", name="$FUNCTION_NAME"),
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_stop", "index": 7},
+    )
+    assert chunks == []
 
 
 def test_a_call_cut_off_by_max_tokens_is_dropped_and_the_text_kept() -> None:

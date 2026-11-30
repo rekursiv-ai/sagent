@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
 
+import asyncio
+
 import pytest
 
 from sagent.journal.types import (
@@ -21,7 +23,7 @@ from sagent.model.capability import (
 from sagent.model.cost import TokenCost, TokenCount
 from sagent.model.exceptions import UnknownModelError
 from sagent.model.scripted import ScriptedProvider, call, reply
-from sagent.model.types import Request, Response, TextChunk
+from sagent.model.types import CallChunk, Request, Response, TextChunk
 from sagent.providers.resources import SharedResources
 from sagent.providers.table import ModelTable
 
@@ -170,6 +172,24 @@ async def test_stream_yields_the_text_then_the_reply() -> None:
     assert provider.requests == [first, second]
     assert provider.requests[0] is first
     assert provider.requests[1] is second
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_streams_calls_yields_each_and_may_hold_the_reply() -> (
+    None
+):
+    read = call("Read")
+    turn = reply("hello", calls=[read])
+    provider = ScriptedProvider(replies=[turn], stream_calls=True)
+    provider.hold = asyncio.Event()
+    stream = provider["m"].stream(Request())
+    assert await anext(stream) == TextChunk(text="hello")
+    assert await anext(stream) == CallChunk(call=read, record=1)
+    rest = asyncio.ensure_future(anext(stream))
+    await asyncio.sleep(0)
+    assert not rest.done()
+    provider.hold.set()
+    assert await rest is turn
 
 
 def test_the_script_is_taken_in_order_and_every_request_kept() -> None:

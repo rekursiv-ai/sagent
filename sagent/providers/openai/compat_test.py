@@ -24,7 +24,7 @@ from sagent.model.exceptions import (
     RateLimitedError,
     UnknownModelError,
 )
-from sagent.model.types import Request, Response, TextChunk
+from sagent.model.types import CallChunk, Request, Response, TextChunk
 from sagent.providers import moonshot
 from sagent.providers.openai import chat, responses, token_count, wire
 from sagent.providers.openai.compat import (
@@ -145,7 +145,7 @@ def _failed(
 async def _stream(
     model: OpenAIModel,
     request: Request = _REQUEST,
-) -> list[TextChunk | Response]:
+) -> list[TextChunk | CallChunk | Response]:
     return [event async for event in model.stream(request)]
 
 
@@ -601,7 +601,7 @@ async def test_a_failure_after_text_has_streamed_is_not_retried(
     server = _Server(replies=[broken, _ok()])
     async with _Served(server) as shared:
         kimi = _Vendor(resources=shared)["default"]
-        seen: list[TextChunk | Response] = []
+        seen: list[TextChunk | CallChunk | Response] = []
         with pytest.raises(DisconnectedError, match="reset"):
             await _drain(kimi, into=seen)
     assert seen == [
@@ -716,7 +716,11 @@ class _Served(SharedResources):
         await self._client.aclose()
 
 
-async def _drain(model: OpenAIModel, *, into: list[TextChunk | Response]) -> None:
+async def _drain(
+    model: OpenAIModel,
+    *,
+    into: list[TextChunk | CallChunk | Response],
+) -> None:
     """Collect what ``model`` streams into ``into`` until the stream fails."""
     stream = model.stream(_REQUEST)
     while True:

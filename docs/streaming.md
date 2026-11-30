@@ -2,7 +2,7 @@
 
 Sagent has two streaming layers:
 
-1. Model streaming: `Model.stream(request)` yields `TextChunk`s as the reply is written, then the finished `Response`.
+1. Model streaming: `Model.stream(request)` yields `TextChunk`s as the reply is written, a `CallChunk` for each tool call as the model finishes writing it (Anthropic's and OpenAI's Responses streams), then the finished `Response`.
 2. Runtime events: `agent.runtime` publishes every event of a turn -- text, thinking, tool calls, tool results, compactions, idle.
 
 The CLI exposes runtime events through `--output-format stream-json`.
@@ -45,6 +45,7 @@ Common events in `sagent.runtime.types`:
 | `ModelResponseStarted` | A model call began. |
 | `ModelResponseTextStreamed` | Reply text chunk. |
 | `ModelResponseThinkingStreamed` | Thinking text chunk, when the provider returns it. |
+| `ModelResponseCallStreamed` | A tool call the model finished writing, before its reply ends: its id, name, its tool's label, and its arguments when their JSON is at most 4 KiB. A preview: nothing runs from it, and it is told only while its model call is the one under way. |
 | `ModelResponseCompleted` | A model call ended. Its `outcome` is `Succeeded` with the finished `Response` (records, tool calls, tokens, spend), `Cancelled`, or `Failed` with what was raised. It says nothing of the turn: after a call that failed the turn may go on. |
 | `ModelResponseSuspended` | A transient failure; the turn waits, then calls again. |
 | `ModelIdle` | The model's work on the turn stopped. Its `outcome` is `Succeeded` (it finished), `Cancelled` (a halt or a clear stopped it), or `Failed` with what was raised, past retrying. |

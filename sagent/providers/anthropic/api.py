@@ -5,7 +5,7 @@ Typical usage example:
   async with Anthropic() as anthropic:          # reads ANTHROPIC_API_KEY
       opus = anthropic["opus"]
       await opus.count(request)                  # exact, from the server
-      async for event in opus.stream(request):   # TextChunk..., then Response
+      async for event in opus.stream(request):   # TextChunk, CallChunk..., then Response
           ...
 """
 
@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
     from sagent.journal.types import Attachment
     from sagent.model.capability import ModelCapability, ModelSettings
-    from sagent.model.types import Request, Response, TextChunk
+    from sagent.model.types import CallChunk, Request, Response, TextChunk
     from sagent.providers.types import ProviderResources, UsageWindow
 else:
     from wrapt import lazy_import
@@ -388,14 +388,18 @@ class AnthropicModel(AsyncResource):
         """Return about how many tokens ``attachment`` adds, by Anthropic's formula."""
         return wire.attachment_tokens(attachment, limits=self.capability.limits)
 
-    async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+    async def stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``.
 
         Args:
           request: What the model is asked.
 
         Yields:
-          event: Each ``TextChunk`` as the model writes it, then one ``Response``.
+          event: Each ``TextChunk`` as the model writes it, each ``CallChunk`` as it
+            finishes a call, then one ``Response``.
 
         """
         reader = wire.StreamReader(capability=self.capability, settings=self.settings)

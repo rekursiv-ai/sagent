@@ -20,12 +20,13 @@ from typing import TYPE_CHECKING, ClassVar, override
 from sagent.journal.types import AssistantMessage, ToolCall
 from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
 from sagent.model.cost import PriceCatalog, TokenCost, TokenCount
-from sagent.model.types import Request, Response, TextChunk
+from sagent.model.types import CallChunk, Request, Response, TextChunk
 from sagent.providers.resources import SharedResources
 from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
+    from asyncio import Event
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 
     from treekle import PlainTree
@@ -58,6 +59,8 @@ class ScriptedProvider(AsyncResource):
       capability: What every model offers; a small window by default.
       models: The models served, looked up and windowed as a vendor's are;
         ``None`` serves ``capability`` under any name.
+      stream_calls: Whether a reply's calls stream, each a ``CallChunk``, before
+        it ends, as a provider that can tell streams them; off, as most do not.
 
     """
 
@@ -74,9 +77,13 @@ class ScriptedProvider(AsyncResource):
         replies: Sequence[Reply] = (),
         capability: ModelCapability | None = None,
         models: ModelTable | None = None,
+        stream_calls: bool = False,
     ) -> None:
         self._name = name or self.section
         self.models = models
+        self.stream_calls = stream_calls
+        self.hold: Event | None = None
+        """Set, a reply waits after its calls stream until it is set: a reply being written."""
         self._owns_resources = resources is None
         self._resources = SharedResources() if resources is None else resources
         self.replies: deque[Reply] = deque(replies)
@@ -206,20 +213,31 @@ class ScriptedModel(AsyncResource):
         """Return ``attachment``'s bytes, scaled as characters are."""
         return int(len(attachment.data) / self.capability.approx_chars_per_token)
 
-    async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+    async def stream(
+        self,
+        request: Request,
+    ) -> AsyncIterator[TextChunk | CallChunk | Response]:
         """Yield each text record of the reply as one chunk, then the reply.
+
+        With the provider's ``stream_calls``, each call too, then a wait on its
+        ``hold`` when it has one.
 
         Args:
           request: What the model is asked.
 
         Yields:
-          event: A ``TextChunk`` per record that says anything, then the ``Response``.
+          event: A ``TextChunk`` per record that says anything, a ``CallChunk`` per
+            call when the provider streams them, then the ``Response``.
 
         """
         response = self.provider.next_reply(request)
         for i, r in enumerate(response.records):
             if isinstance(r, AssistantMessage) and r.content not in (None, ""):
                 yield TextChunk(text=r.content, record=i)
+            elif isinstance(r, ToolCall) and self.provider.stream_calls:
+                yield CallChunk(call=r, record=i)
+        if self.provider.stream_calls and self.provider.hold is not None:
+            _ = await self.provider.hold.wait()
         yield response
 
 
