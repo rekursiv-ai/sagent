@@ -939,14 +939,19 @@ class TestLifecycle:
     def test_redraw_signals_the_child(self, tmp_path: Path) -> None:
         """A repaint request arrives as SIGWINCH even at an unchanged size."""
         out = tmp_path / "winch.txt"
+        # SIGWINCH is blocked before ``ready`` and taken by ``sigwait``, so a redraw
+        # landing before the wait stays pending. A Python handler around a sleep
+        # loses it: CPython runs the handler at its next bytecode check, so a signal
+        # caught after the last check but before the sleep's syscall waits out the
+        # whole sleep. The handler never runs; without one, macOS discards a SIGWINCH
+        # it would ignore even while it is blocked, and the wait never ends.
         child = (
-            "import pathlib,signal,sys,time\n"
-            "def winch(*_):\n"
-            f"    pathlib.Path({str(out)!r}).write_text('WINCH')\n"
-            "    sys.exit(0)\n"
-            "signal.signal(signal.SIGWINCH, winch)\n"
+            "import pathlib,signal\n"
+            "signal.signal(signal.SIGWINCH, lambda *_: None)\n"
+            "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGWINCH})\n"
             "print('ready', flush=True)\n"
-            "time.sleep(30)\n"
+            "signal.sigwait({signal.SIGWINCH})\n"
+            f"pathlib.Path({str(out)!r}).write_text('WINCH')\n"
         )
 
         async def run() -> int:
@@ -1258,9 +1263,17 @@ class TestTerminalBranchEdges:
         assert term.master_fd == -1
         assert closed == [8, 7]
 
+    # Linux's master reads EIO once the child is gone, macOS's an empty read; each
+    # host reaches only its own branch through a real child.
+    @pytest.mark.parametrize(
+        "end",
+        [b"", OSError(errno.EIO, "Input/output error")],
+        ids=["eof", "eio"],
+    )
     def test_output_skips_a_transient_would_block(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        end: bytes | OSError,
     ) -> None:
         term = Terminal(["true"])
         term._master_fd = 7
@@ -1272,7 +1285,9 @@ class TestTerminalBranchEdges:
             if blocked:
                 blocked = False
                 raise BlockingIOError
-            return b""
+            if isinstance(end, OSError):
+                raise end
+            return end
 
         monkeypatch.setattr(os, "read", read)
 

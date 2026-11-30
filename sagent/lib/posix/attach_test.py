@@ -46,13 +46,25 @@ if TYPE_CHECKING:
     )
 
 
+# SIGINT and SIGWINCH are blocked before ``early`` and taken by ``sigwait`` on a thread
+# of their own, so a signal sent the moment ``early`` shows stays pending. A Python
+# handler loses it: CPython runs the handler at its next bytecode check, so a signal
+# caught after the last check but before the stdin read blocks waits for the next
+# line. The SIGWINCH handler never runs; without one, macOS discards a SIGWINCH it
+# would ignore even while it is blocked.
 _ECHO = (
-    "import os, signal, sys\n"
-    "signal.signal(signal.SIGINT, lambda *_: print('INT', flush=True))\n"
-    "def _size(*_):\n"
-    "    size = os.get_terminal_size()\n"
-    "    print(f'SIZE {size.lines} {size.columns}', flush=True)\n"
-    "signal.signal(signal.SIGWINCH, _size)\n"
+    "import os, signal, sys, threading\n"
+    "taken = {signal.SIGINT, signal.SIGWINCH}\n"
+    "def report():\n"
+    "    while True:\n"
+    "        if signal.sigwait(taken) == signal.SIGINT:\n"
+    "            print('INT', flush=True)\n"
+    "        else:\n"
+    "            size = os.get_terminal_size()\n"
+    "            print(f'SIZE {size.lines} {size.columns}', flush=True)\n"
+    "signal.signal(signal.SIGWINCH, lambda *_: None)\n"
+    "signal.pthread_sigmask(signal.SIG_BLOCK, taken)\n"
+    "threading.Thread(target=report, daemon=True).start()\n"
     "print('early', flush=True)\n"
     "for line in sys.stdin:\n"
     "    print('ECHO:' + line.strip(), flush=True)\n"
@@ -399,7 +411,7 @@ class TestAttach:
                 remote = RemoteTerminal(spec.address)
                 await remote.start()
                 try:
-                    # Its SIGWINCH handler is up once it says ``early``.
+                    # It takes SIGWINCH once it says ``early``.
                     await _wait_for_bytes(spec.scrollback, b"early")
                     before = spec.scrollback.read_bytes().count(b"SIZE")
                     remote.redraw()
