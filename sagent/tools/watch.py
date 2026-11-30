@@ -21,9 +21,12 @@ Typical usage example:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
+
+import asyncio
 
 from sagent.agent.team import Team
+from sagent.agent.types import Agent
 from sagent.journal.types import (
     AgentIdle,
     AgentMessage,
@@ -47,13 +50,49 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from sagent.journal.types import SessionRecord
+    from sagent.runtime.runtime import Runtime
     from sagent.tools.types import Tool
 
 
 __all__ = [
     "Feed",
     "lines",
+    "watched_reply",
 ]
+
+
+_WATCH_IDLE: Final = "watch_idle"
+
+
+async def watched_reply(
+    agent: Agent,
+    *,
+    prompt: str,
+    watcher: Agent | None,
+    quiet_sec: float = 120.0,
+) -> str:
+    """Return the reply after the watcher has finished reviewing, if one is attached.
+
+    Args:
+      agent: The running agent that answers the prompt.
+      prompt: The user's prompt.
+      watcher: The running watcher, or None to stop at the first reply.
+      quiet_sec: How long to wait for feedback while the agent is idle.
+
+    Returns:
+      reply: The last reply the agent gave.
+
+    """
+    if watcher is None:
+        return await agent.send(prompt)
+    review = _Review(agent=agent, quiet_sec=quiet_sec)
+    agent.runtime.observers.append(review.agent_event)
+    watcher.runtime.observers.append(review.watcher_event)
+    try:
+        return await agent.send_until(prompt, settled=review.settled)
+    finally:
+        agent.runtime.observers.remove(review.agent_event)
+        watcher.runtime.observers.remove(review.watcher_event)
 
 
 def lines(
@@ -167,8 +206,10 @@ class Feed:
             )
         elif isinstance(event, AgentIdle):
             agent = self.team.get(self.watched)
+            if agent is None:
+                return
             # Woken again at once, as by a nudge: what it did goes, not the idle.
-            if agent is not None and not agent.runtime.inbox.empty():
+            if not _stays_idle(agent.runtime):
                 self.send()
                 return
             if self.worked:
@@ -176,6 +217,8 @@ class Feed:
                 self.pending.append(
                     f"[idle: {self.watched} does nothing until messaged]",
                 )
+                self.send(idle=True)
+                return
         elif isinstance(event, types.SessionClearCompleted):
             self.cut_short = False  # pragma: no mutate[truthiness] -- Only the halt check reads it, as truth.
         elif not (
@@ -185,11 +228,12 @@ class Feed:
             return
         self.send()
 
-    def send(self, before: str = "") -> None:
+    def send(self, before: str = "", *, idle: bool = False) -> None:
         """Send ``before``, then what the watcher has not yet seen, if anything.
 
         Args:
           before: Text that leads the message, such as the instructions.
+          idle: Whether the update closes an idle interval after work.
 
         """
         team = self.team
@@ -220,8 +264,67 @@ class Feed:
                 sender=self.watched,
                 recipient=self.watcher,
                 content="\n\n".join(p for p in (before, watched) if p),
+                extra={_WATCH_IDLE: True} if idle else {},
             ),
         )
+
+
+def _stays_idle(runtime: Runtime) -> bool:
+    """Return whether an idle event left no work queued by an earlier observer."""
+    return runtime.inbox.empty()
+
+
+@dataclass(slots=True, kw_only=True)
+class _Review:
+    """Wait for the watcher to finish reviewing an idle agent."""
+
+    agent: Agent
+    quiet_sec: float
+    _changed: asyncio.Event = field(default_factory=asyncio.Event)
+    _idle: bool = False
+    _seen_idle: bool = False
+    _finished: bool = False
+
+    async def settled(self) -> bool:
+        """Wait for review or more work.
+
+        Returns:
+          settled: Whether the agent can return its reply.
+
+        """
+        try:
+            async with asyncio.timeout(self.quiet_sec):
+                while self._idle and not self._finished:
+                    await self._changed.wait()
+                    self._changed.clear()
+        except TimeoutError:
+            pass
+        return self._idle and _stays_idle(self.agent.runtime)
+
+    def agent_event(self, event: types.RuntimeEvent) -> None:
+        if isinstance(event, AgentIdle):
+            self._idle = _stays_idle(self.agent.runtime)
+        elif isinstance(event, (AgentMessage, UserMessage, types.ModelResponseStarted)):
+            self._idle = False  # pragma: no mutate[truthiness] -- Only truth is read.
+            self._seen_idle = self._finished = (
+                False  # pragma: no mutate[truthiness] -- Only truth is read.
+            )
+        else:
+            return
+        self._changed.set()
+
+    def watcher_event(self, event: types.RuntimeEvent) -> None:
+        if not self._idle:
+            return
+        if (
+            isinstance(event, AgentMessage)
+            and event.sender == self.agent.runtime.tool_context.label
+            and event.extra.get(_WATCH_IDLE) is True
+        ):
+            self._seen_idle = True
+        elif self._seen_idle and isinstance(event, AgentIdle):
+            self._finished = True
+            self._changed.set()
 
 
 def _settings(record: SessionContext) -> str:

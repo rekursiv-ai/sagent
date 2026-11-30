@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
+import asyncio
 import time
 
 from treekle import PlainTree
@@ -39,9 +40,10 @@ from sagent.model.exceptions import OverloadedError, RateLimitedError
 from sagent.model.scripted import ScriptedProvider, reply
 from sagent.providers.catalog import ModelCatalog
 from sagent.runtime import types
+from sagent.tools import watch
 from sagent.tools.display import ToolDisplay
 from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
-from sagent.tools.watch import Feed, lines
+from sagent.tools.watch import Feed, lines, watched_reply
 
 
 if TYPE_CHECKING:
@@ -298,6 +300,8 @@ def test_a_halted_turn_is_told_at_once_with_who_halted_it(
     feed(types.ModelHaltCompleted(outcome=Succeeded(value=None)))
 
     assert _told(watcher) == [f"[watch]\n{said}"]
+    feed(types.ModelHaltCompleted(outcome=Succeeded(value=None)))
+    assert _told(watcher) == []
 
 
 def test_a_turn_a_clear_stopped_is_told_as_the_clear_not_a_halt() -> None:
@@ -314,6 +318,8 @@ def test_a_turn_a_clear_stopped_is_told_as_the_clear_not_a_halt() -> None:
     feed(types.SessionClearCompleted(outcome=Succeeded(value=None)))
 
     assert _told(watcher) == ["[watch]\n> user: go"]
+    feed(types.ModelHaltCompleted(outcome=Succeeded(value=None)))
+    assert _told(watcher) == []
 
 
 # Only the runtime knows whether a turn stopped: a compaction cancels a call, a
@@ -413,6 +419,7 @@ def test_a_watcher_never_turned_on_or_a_watched_agent_gone_sends_nothing() -> No
     del team.watching["watcher"]
     feed(AgentIdle())
     team.watching["watcher"] = True
+    feed(types.ModelResponseCompleted(outcome=Succeeded(value=reply("ok"))))
     _ = team.leave("Agent")
     feed(AgentIdle())
 
@@ -466,7 +473,14 @@ def test_an_idle_after_work_ends_by_saying_the_agent_waits() -> None:
     feed(AgentIdle())
     feed(AgentIdle())
 
-    assert _told(watcher) == [f"[watch]\n> user: go\n{_WAITS}"]
+    assert watcher.runtime.inbox.drain_nowait() == [
+        AgentMessage(
+            sender="Agent",
+            recipient="watcher",
+            content=f"[watch]\n> user: go\n{_WAITS}",
+            extra={"watch_idle": True},
+        ),
+    ]
 
 
 def test_an_idle_it_is_woken_from_at_once_still_tails_without_the_idle_line() -> None:
@@ -483,6 +497,55 @@ def test_an_idle_it_is_woken_from_at_once_still_tails_without_the_idle_line() ->
     feed(AgentIdle())
 
     assert _told(watcher) == [f"[watch]\n{_WAITS}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_watcher", [False, True])
+async def test_watched_reply_returns_when_the_watcher_is_silent(
+    has_watcher: bool,
+) -> None:
+    model = ScriptedProvider(replies=[reply("done")])["scripted"]
+    agent = Agent(model=model)
+    watcher = Agent(model=ScriptedProvider()["scripted"])
+    async with agent, asyncio.timeout(1):
+        before = list(agent.runtime.observers)
+        reply_text = await watched_reply(
+            agent,
+            prompt="go",
+            watcher=watcher if has_watcher else None,
+            quiet_sec=0.01,
+        )
+        assert reply_text == "done"
+        assert agent.runtime.observers == before
+        assert watcher.runtime.observers == []
+
+
+@pytest.mark.asyncio
+async def test_a_queued_nudge_is_not_a_real_idle() -> None:
+    _, agent, _ = _watched()
+    review = watch._Review(agent=agent, quiet_sec=0.01)
+    agent.runtime.push(SystemMessage(content="Reply.", subtype="nudge"))
+    review.agent_event(AgentIdle())
+    review.watcher_event(AgentMessage(sender="Agent"))
+    review.watcher_event(AgentIdle())
+    _ = agent.runtime.inbox.drain_nowait()
+    assert await review.settled() is False
+
+    review.agent_event(AgentIdle())
+    notice = AgentMessage(sender="Agent", extra={"watch_idle": True})
+    review.watcher_event(notice)
+    review.watcher_event(AgentIdle())
+    review.agent_event(types.ModelResponseStarted())
+    assert await review.settled() is False
+    review.agent_event(AgentIdle())
+    review.quiet_sec = 1.0
+    async with asyncio.timeout(0.1), asyncio.TaskGroup() as tasks:
+        settled = tasks.create_task(review.settled())
+        await asyncio.sleep(0)
+        assert not settled.done()
+        review.watcher_event(notice)
+        review.watcher_event(AgentIdle())
+        assert await settled is True
 
 
 if __name__ == "__main__":

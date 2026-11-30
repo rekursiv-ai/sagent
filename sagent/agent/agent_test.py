@@ -334,6 +334,24 @@ async def test_send_returns_what_the_model_said_last(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_send_includes_work_completed_while_waiting_at_idle(
+    tmp_path: Path,
+) -> None:
+    provider, agent = _agent(tmp_path, reply("first"), reply("revised"))
+    observed = _Seen()
+    agent.runtime.observers.append(observed)
+
+    async def settle() -> bool:
+        if len(provider.requests) == 1:
+            agent.runtime.push(AgentMessage(sender="reviewer", content="revise"))
+            await observed.idle()
+        return True
+
+    async with agent, asyncio.timeout(1):
+        assert await agent.send_until("go", settled=settle) == "revised"
+
+
+@pytest.mark.asyncio
 async def test_a_wordless_last_turn_keeps_what_was_said_before(tmp_path: Path) -> None:
     _, agent = _agent(tmp_path, reply("looking", calls=[call("Nope")]), reply(""))
     async with agent:

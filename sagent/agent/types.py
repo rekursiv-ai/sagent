@@ -20,7 +20,14 @@ from sagent.types import Resource
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+    from collections.abc import (
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterator,
+        Mapping,
+        Sequence,
+    )
     from pathlib import Path
 
     from sagent.journal.types import (
@@ -168,11 +175,22 @@ class Agent(Resource, Protocol):
         *,
         attachments: Sequence[Attachment] = (),
     ) -> str:
-        """Send ``text``; return the reply once the agent is idle.
+        """Send ``text``; return the reply once the agent is idle."""
+        ...
+
+    async def send_until(
+        self,
+        text: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+        settled: Callable[[], Awaitable[bool]] | None = None,
+    ) -> str:
+        """Send ``text``; return once the agent is idle and review has settled.
 
         Args:
           text: What the model reads.
           attachments: Images and documents sent with it.
+          settled: At idle, wait for a reviewer; return False if more work began.
 
         Returns:
           reply: What the model said last in the turn.

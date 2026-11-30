@@ -107,12 +107,14 @@ from sagent.settings.exceptions import SettingError
 from sagent.settings.flags import flags
 from sagent.settings.harvest import harvest
 from sagent.settings.match import match
+from sagent.tools.agent_session import AgentSession
 from sagent.tools.agent_spawn import AgentSpawn
 from sagent.tools.builtin import TOOLS, builders
 from sagent.tools.mcp import McpServer, McpSession, servers
 from sagent.tools.mcp_settings import add_config_arguments
 from sagent.tools.remote import Link, RemoteSession, local_link, saved, tls_link
 from sagent.tools.types import ToolContext
+from sagent.tools.watch import watched_reply
 from sagent.tui.prompt import (
     OPEN_TREE,
     Input,
@@ -257,6 +259,7 @@ class Flags(Protocol):
     output_format: str
     input_format: str
     log_level: str | None
+    watch: str
 
 
 def parse_flags(argv: Sequence[str]) -> tuple[Flags, Sequence[tuple[str, str]]]:
@@ -786,6 +789,14 @@ def _session_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
             choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
             help="Log level; interactive logs go to the session's .log file.",
         ),
+        parser.add_argument(
+            "--watch",
+            default="",
+            metavar="TEXT",
+            help="Piped mode: start the agent's watcher, which may only read the"
+            " session and message, and send it TEXT, as /send parent does; each"
+            " message it sends the idle agent runs another turn.",
+        ),
     ]
 
 
@@ -1029,6 +1040,9 @@ async def _main(flags: Flags, *, given: Sequence[tuple[str, str]]) -> int:
                         theme=o.theme,
                     )
                     return 0
+                if flags.watch:
+                    watcher = await _watcher(o.team, o.agent, flags.watch)
+                    return await _headless(o.agent, flags, watcher=watcher)
                 return await _headless(o.agent, flags)
     except (StartError, JournalInUseError) as e:
         sys.stderr.write(f"Error: {e}\n")
@@ -1531,7 +1545,32 @@ def _logging(level: str | None, *, path: Path | None, interactive: bool) -> None
     logging.getLogger("sagent").setLevel(level or "DEBUG")
 
 
-async def _headless(agent: AgentProtocol, flags: Flags) -> int:
+async def _watcher(team: Team, agent: Agent, text: str) -> Agent:
+    """Start ``agent``'s watcher, reading its session and messaging; send ``text``."""
+    # When the watcher messages the user, the line lands on stderr.
+    team.to_user = _tell_user
+    own = agent.runtime.tool_context.label
+    existing = team.above(own)
+    label = (
+        existing
+        if existing is not None
+        else await AgentSpawn(team=team).start_watcher(own, tools=(AgentSession.name,))
+    )
+    team.send("user", label, text)
+    return team[label]
+
+
+def _tell_user(sender: str, text: str) -> None:
+    """Write what an agent tells the user to stderr: headless shows no screen."""
+    sys.stderr.write(f"[{sender} → user] {text}\n")
+
+
+async def _headless(
+    agent: AgentProtocol,
+    flags: Flags,
+    *,
+    watcher: Agent | None = None,
+) -> int:
     """Answer stdin as one prompt; print the reply as ``--output-format`` says."""
     raw = await asyncio.to_thread(sys.stdin.read)
     if flags.input_format == "stream-json":
@@ -1570,7 +1609,7 @@ async def _headless(agent: AgentProtocol, flags: Flags) -> int:
     if stream:
         agent.runtime.observers.append(observe)
     try:
-        reply = await agent.send(prompt)
+        reply = await watched_reply(agent, prompt=prompt, watcher=watcher)
     except Exception as e:  # noqa: BLE001 -- Any failure of the turn is the run's result.
         message = error_text(e)
         if flags.output_format == "text":

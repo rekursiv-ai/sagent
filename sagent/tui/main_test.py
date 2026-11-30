@@ -72,7 +72,7 @@ from sagent.lib.posix.host import serve_command
 from sagent.lib.posix.sockets import accepts, socket_address
 from sagent.lib.userdirs import config_dir, data_dir, state_dir
 from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
-from sagent.model.cost import PriceCatalog
+from sagent.model.cost import PriceCatalog, TokenCost
 from sagent.model.exceptions import (
     AuthError,
     RateLimitedError,
@@ -95,7 +95,7 @@ from sagent.settings.exceptions import SettingError
 from sagent.settings.flags import ActionParser, flags
 from sagent.settings.harvest import harvest
 from sagent.settings.types import Setting
-from sagent.tools import mcp_settings
+from sagent.tools import mcp_settings, watch
 from sagent.tools.agent_self import AgentSelf
 from sagent.tools.agent_send import AgentSend
 from sagent.tools.agent_session import AgentSession
@@ -2499,6 +2499,60 @@ def test_the_agent_has_its_servers_tools_where_sagent_started(
     del script
 
 
+@pytest.mark.parametrize(
+    ("watch", "seen"),
+    [
+        ((), [None, True]),
+        (
+            ("--watch", "keep it on target"),
+            [
+                "watcher",
+                False,
+                frozenset({"AgentSend", "AgentSession"}),
+                "keep it on target",
+            ],
+        ),
+    ],
+)
+def test_watch_starts_a_messaging_only_watcher_sent_its_text_before_the_prompt(
+    script: _Script,
+    monkeypatch: pytest.MonkeyPatch,
+    watch: tuple[str, ...],
+    seen: list[object],
+) -> None:
+    found: list[object] = []
+
+    async def headless(
+        agent: Agent,
+        flags: main.Flags,
+        watcher: Agent | None = None,
+    ) -> int:
+        del flags
+        spawn = agent.tools["AgentSpawn"]
+        assert isinstance(spawn, AgentSpawn)
+        team = spawn.team
+        above = team.above(agent.runtime.tool_context.label)
+        # Only a watcher's replies to the user go to stderr; else no one is told.
+        found.extend([above, team.to_user is None])
+        if above is not None:
+            assert watcher is not None
+            assert watcher is team[above]
+            inbox = [
+                m.content
+                for m in watcher.runtime.inbox.drain_nowait()
+                if isinstance(m, AgentMessage) and m.sender == "user"
+            ]
+            found.extend([watcher.allowed, *inbox])
+        return 0
+
+    monkeypatch.setattr(main, "_headless", headless)
+    _argv(monkeypatch, "--provider", "scripted", "--ephemeral", *watch)
+    _stdin(monkeypatch, "hi")
+    assert main.main() == 0
+    assert found == seen
+    del script
+
+
 def test_an_interactive_session_runs_on_its_team_signed_in_and_waits_out_limits(
     script: _Script,
     monkeypatch: pytest.MonkeyPatch,
@@ -3621,6 +3675,244 @@ async def test_a_failure_while_streaming_is_its_own_record(
         "content": "AuthError: expired",
     } in records
     assert records[-1] == {"error": "AuthError: expired"}
+
+
+async def _watched(
+    *,
+    replies: Sequence[Reply],
+    watcher_says: Callable[[Request], Response],
+    monkeypatch: pytest.MonkeyPatch,
+    watching: bool = True,
+    max_spend_usd: float | None = None,
+) -> int:
+    """Answer ``question`` headless under a watcher whose every turn ``watcher_says``."""
+    _stdin(monkeypatch, "question")
+    team = Team(
+        catalog=ModelCatalog(
+            factories={
+                "scripted": partial(ScriptedProvider, replies=[watcher_says] * 8),
+            },
+        ),
+    )
+    agent = Agent(
+        model=ScriptedProvider(replies=replies)["scripted"],
+        max_spend_usd=max_spend_usd,
+    )
+    _ = team.join(agent)
+    async with team, agent:
+        watcher = await main._watcher(team, agent, "keep it on target")
+        team.watching[watcher.runtime.tool_context.label] = watching
+        async with asyncio.timeout(2):
+            return await main._headless(agent, _flags(), watcher=watcher)
+
+
+@pytest.mark.asyncio
+async def test_a_headless_watcher_replies_to_the_user_on_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Messages a headless watcher sends the user land on stderr."""
+    told = asyncio.Event()
+    tell = main._tell_user
+
+    def telling(sender: str, text: str) -> None:
+        tell(sender, text)
+        told.set()
+
+    monkeypatch.setattr(main, "_tell_user", telling)
+    calls = [
+        reply(calls=[call("AgentSend", to="user", content="on it")]),
+        *[reply("noted")] * 4,
+    ]
+    team = Team(
+        catalog=ModelCatalog(
+            factories={"scripted": partial(ScriptedProvider, replies=calls)},
+        ),
+    )
+    agent = Agent(model=ScriptedProvider()["scripted"])
+    _ = team.join(agent)
+    async with team, agent:
+        watcher = await main._watcher(team, agent, "keep it on target")
+        label = watcher.runtime.tool_context.label
+        assert team.owes(label) == {}
+        await asyncio.wait_for(told.wait(), timeout=5)
+        assert team.owes(label) == {}
+    assert "[watcher → user] on it\n" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_headless_watch_reuses_a_restored_watcher() -> None:
+    team = Team(catalog=ModelCatalog(factories={}))
+    model = ScriptedProvider()["scripted"]
+    agent, watcher = Agent(model=model), Agent(model=model)
+    own = team.join(agent)
+    label = team.join(watcher, label="watcher")
+    team.watch(label, own)
+
+    assert await main._watcher(team, agent, "check this run") is watcher
+    assert list(team) == [own, label]
+    assert watcher.runtime.inbox.drain_nowait() == [
+        AgentMessage(sender="user", recipient=label, content="check this run"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_watcher_message_at_idle_runs_another_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sent: list[str] = []
+
+    def watcher_says(request: Request) -> Response:
+        seen = " ".join(
+            r.content or "" for r in request.records if isinstance(r, AgentMessage)
+        )
+        if "first" in seen and not sent:
+            sent.append(seen)
+            return reply(calls=[call("AgentSend", to="Agent", content="check again")])
+        return reply("ok")
+
+    code = await _watched(
+        replies=[reply("first"), reply("second")],
+        watcher_says=watcher_says,
+        monkeypatch=monkeypatch,
+    )
+    assert (code, *capsys.readouterr()) == (0, "second\n", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("follow_up", "error"),
+    [
+        (AuthError("expired"), "AuthError: expired"),
+        (
+            reply("over budget", spend=TokenCost(response=2.0)),
+            "Budget exhausted: $2.00 >= $1.00",
+        ),
+    ],
+    ids=["provider", "budget"],
+)
+async def test_a_failed_turn_a_watcher_ran_fails_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    follow_up: Reply,
+    error: str,
+) -> None:
+    sent: list[bool] = []
+
+    def watcher_says(request: Request) -> Response:
+        if sent or not any(
+            isinstance(r, AgentMessage) and "first" in (r.content or "")
+            for r in request.records
+        ):
+            return reply("ok")
+        sent.append(True)
+        return reply(calls=[call("AgentSend", to="Agent", content="check again")])
+
+    code = await _watched(
+        replies=[reply("first"), follow_up],
+        watcher_says=watcher_says,
+        monkeypatch=monkeypatch,
+        max_spend_usd=1.0,
+    )
+    assert (code, *capsys.readouterr()) == (1, "", f"Error: {error}\n")
+
+
+@pytest.mark.asyncio
+async def test_a_watcher_that_answers_without_messaging_ends_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = await _watched(
+        replies=[reply("first")],
+        watcher_says=lambda _: reply("ok"),
+        monkeypatch=monkeypatch,
+    )
+    assert (code, *capsys.readouterr()) == (0, "first\n", "")
+
+
+@pytest.mark.asyncio
+async def test_a_headless_watcher_reads_records_from_a_tool_restricted_agent(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ready = asyncio.Event()
+    inspected = asyncio.Event()
+    seen: list[str] = []
+
+    def watcher_says(request: Request) -> Response:
+        results = [
+            r.text()
+            for r in request.records
+            if isinstance(r, ToolMessage) and r.call_id == "s1"
+        ]
+        if results:
+            seen.extend(results)
+            inspected.set()
+            return reply("verified")
+        if any(
+            isinstance(r, AgentMessage) and "first" in (r.content or "")
+            for r in request.records
+        ):
+            return reply(
+                calls=[
+                    call(
+                        "AgentSession",
+                        "s1",
+                        agent="Agent",
+                        action="search",
+                        text="question",
+                    ),
+                ],
+            )
+        if any(
+            isinstance(r, ToolMessage) and r.call_id == "u1" for r in request.records
+        ):
+            ready.set()
+            return reply("watching")
+        return reply(calls=[call("AgentSend", "u1", to="user", content="on it")])
+
+    team = Team(
+        catalog=ModelCatalog(
+            factories={
+                "scripted": partial(ScriptedProvider, replies=[watcher_says] * 6),
+            },
+        ),
+    )
+    agent = Agent(
+        model=ScriptedProvider(replies=[reply("first")])["scripted"],
+        tools=[Read()],
+    )
+    _ = team.join(agent)
+    async with team, agent:
+        watcher = await main._watcher(team, agent, "keep it on target")
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        assert await agent.send("question") == "first"
+        await asyncio.wait_for(inspected.wait(), timeout=5)
+        assert watcher.allowed == frozenset({"AgentSend", "AgentSession"})
+    assert "[watcher → user] on it\n" in capsys.readouterr().err
+    assert len(seen) == 1
+    assert "question" in seen[0]
+
+
+@pytest.mark.asyncio
+async def test_a_silent_watcher_ends_the_run_after_the_quiet_bound(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        main,
+        "watched_reply",
+        partial(watch.watched_reply, quiet_sec=0.05),
+    )
+    began = time.monotonic()
+    code = await _watched(
+        replies=[reply("first")],
+        watcher_says=lambda _: reply("ok"),
+        monkeypatch=monkeypatch,
+        watching=False,
+    )
+    assert (code, *capsys.readouterr()) == (0, "first\n", "")
+    assert time.monotonic() - began >= 0.05
 
 
 def test_records_streams_each_kind_of_event_and_drops_the_rest() -> None:
