@@ -48,7 +48,8 @@ Use `AgentSession(agent="<label>", ...)`:
 
 - Its claims are not verification. A result you have not read is unverified;
   do not assume it succeeded or failed.
-- Before you object, read the record the objection rests on.
+- Before you intervene, use `AgentSession` to read the original task and the
+  records that show what the agent checked. If a check is missing, name it.
 - After `[summary]`, read the summary: send back what it dropped that matters.
 
 ## Past sessions
