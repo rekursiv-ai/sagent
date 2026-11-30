@@ -57,12 +57,14 @@ a very tiny surface: four base directories on Linux, macOS, and Windows.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Final
 
 import os
 import sys
 
 
 __all__ = [
+    "RUNTIME_DIR_VARIABLE",
     "base_dir_variables",
     "cache_dir",
     "config_dir",
@@ -71,6 +73,9 @@ __all__ = [
     "runtime_dir_variables",
     "state_dir",
 ]
+
+RUNTIME_DIR_VARIABLE: Final = "XDG_RUNTIME_DIR"
+"""The variable naming a login session's runtime folder, which ends with it."""
 
 
 def data_dir(*, platform: str | None = None) -> Path:
@@ -276,12 +281,12 @@ def runtime_dir_variables(*, logind: Path = Path("/run/user")) -> dict[str, str]
         found, as on macOS and Windows.
 
     """
-    if value := _env("XDG_RUNTIME_DIR"):
-        return {"XDG_RUNTIME_DIR": value}
+    if value := _env(RUNTIME_DIR_VARIABLE):
+        return {RUNTIME_DIR_VARIABLE: value}
     if sys.platform in {"darwin", "win32"}:
         return {}
     found = logind / str(os.getuid())
-    return {"XDG_RUNTIME_DIR": str(found)} if found.is_dir() else {}
+    return {RUNTIME_DIR_VARIABLE: str(found)} if found.is_dir() else {}
 
 
 def _env(name: str) -> str:
