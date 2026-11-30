@@ -1334,17 +1334,25 @@ def test_debts_stand_and_are_restored(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("restricted", [False, True])
 async def test_a_watcher_stands_in_the_journal_it_watches_until_stopped(
     tmp_path: Path,
+    restricted: bool,
 ) -> None:
     team = _team()
     stand = Mock()
     _ = team.join(_member(tmp_path, stand=stand))
-    _ = team.join(_member(tmp_path), label="watcher", closing=AsyncExitStack())
+    watcher = _agent(tmp_path)
+    watcher.allowed = frozenset() if restricted else None
+    _ = team.join(watcher, label="watcher", closing=AsyncExitStack())
     team.watch("watcher", "Agent", journal="/j/watcher.jsonl")
     stood = UncategorizedRecord(
         kind="watcher",
-        payload={"label": "watcher", "journal": "/j/watcher.jsonl"},
+        payload={
+            "label": "watcher",
+            "journal": "/j/watcher.jsonl",
+            **({"tools": []} if restricted else {}),
+        },
     )
     stand.assert_called_once_with("watcher:watcher", stood)
 

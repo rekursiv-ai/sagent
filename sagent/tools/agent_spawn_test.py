@@ -2603,6 +2603,97 @@ async def test_a_restricted_watcher_can_send_without_gaining_work_tools(
         assert watcher.allowed == frozenset({"AgentSend"})
 
 
+@pytest.mark.asyncio
+async def test_a_watcher_started_with_no_tools_may_only_send(tmp_path: Path) -> None:
+    team = Team(catalog=ModelCatalog(factories={"scripted": ScriptedProvider}))
+    spawn = AgentSpawn(team=team)
+    for label in ("Agent", "other"):
+        _ = team.join(
+            Agent(
+                model=ScriptedProvider()["scripted"],
+                tools=[spawn],
+                tool_context=ToolContext(cwd=tmp_path),
+            ),
+            label=label,
+        )
+    async with team:
+        assert await spawn.start_watcher("Agent", tools=()) == "watcher"
+        assert await spawn.start_watcher("other") == "watcher_0"
+        assert (
+            list(team["watcher"].tools)
+            == list(team["watcher_0"].tools)
+            == ["AgentSpawn", "AgentSend"]
+        )
+        assert team["watcher"].allowed == frozenset({"AgentSend"})
+        assert team["watcher_0"].allowed is None
+
+
+@pytest.mark.asyncio
+async def test_a_watcher_can_read_the_watched_session_without_gaining_its_work_tools(
+    tmp_path: Path,
+) -> None:
+    team = Team(catalog=ModelCatalog(factories={"scripted": ScriptedProvider}))
+    spawn = AgentSpawn(team=team)
+    root = Agent(
+        model=ScriptedProvider()["scripted"],
+        tools=[_Tool(name="Bash")],
+        tool_context=ToolContext(cwd=tmp_path),
+    )
+    _ = team.join(root)
+    root.session.append(
+        UserMessage(content="measure x"),
+        call("Bash", "c1", command="probe"),
+        ToolMessage(
+            call_id="c1",
+            state="done",
+            stdout=("measured 42",),
+            result=UncategorizedToolResult(),
+        ),
+    )
+    async with team:
+        assert await spawn.start_watcher("Agent", tools=("AgentSession",)) == "watcher"
+        watcher = team["watcher"]
+        assert watcher.allowed == frozenset({"AgentSend", "AgentSession"})
+        assert "Bash" not in (watcher.allowed or frozenset())
+        session_tool = watcher.tools["AgentSession"]
+        read = await settled(
+            session_tool.call(
+                watcher.runtime.tool_context,
+                {"agent": "Agent", "action": "read", "records": [1]},
+            ),
+        )
+        refused = await settled(
+            session_tool.call(
+                watcher.runtime.tool_context,
+                {"agent": "Agent", "action": "clear"},
+            ),
+        )
+        assert (read.is_error, "measured 42" in read.text()) == (False, True)
+        assert (
+            refused.is_error,
+            "Mutations require self or a descendant." in refused.text(),
+        ) == (
+            True,
+            True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_read_only_watcher_resumes_with_the_same_tools(tmp_path: Path) -> None:
+    root = tmp_path / "parent" / "journal.jsonl"
+    async with JsonlJournal(root) as journal:
+        setup = _setup(tmp_path, journal=journal)
+        async with setup.parent, setup.team:
+            _ = await setup.spawn.start_watcher("Agent", tools=("AgentSession",))
+    async with JsonlJournal(root) as journal:
+        setup = _setup(tmp_path, journal=journal)
+        async with setup.parent, setup.team:
+            assert await setup.spawn.resume("Agent") == ["watcher"]
+            assert setup.team["watcher"].allowed == frozenset(
+                {"AgentSend", "AgentSession"},
+            )
+
+
 if __name__ == "__main__":
     from sagent.lib.testing.runner import test_main
 

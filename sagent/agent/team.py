@@ -523,11 +523,16 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         self._watchers[watched] = watcher
         self.watching[watcher] = True
         if journal is not None:
+            tools = self[watcher].allowed
             self._members[watched].agent.session.stand(
                 _watch_key(watcher),
                 UncategorizedRecord(
                     kind="watcher",
-                    payload={"label": watcher, "journal": journal},
+                    payload={
+                        "label": watcher,
+                        "journal": journal,
+                        **({"tools": sorted(tools)} if tools is not None else {}),
+                    },
                 ),
             )
 

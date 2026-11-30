@@ -72,6 +72,8 @@ from sagent.types import AsyncResource
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterator,
+        Awaitable,
+        Callable,
         Collection,
         Iterable,
         Iterator,
@@ -410,11 +412,22 @@ class Agent(AsyncResource):
         *,
         attachments: Sequence[Attachment] = (),
     ) -> str:
-        """Send ``text``; return the reply once the agent is idle.
+        """Send ``text``; return the reply once the agent is idle."""
+        return await self.send_until(text, attachments=attachments)
+
+    async def send_until(
+        self,
+        text: str,
+        *,
+        attachments: Sequence[Attachment] = (),
+        settled: Callable[[], Awaitable[bool]] | None = None,
+    ) -> str:
+        """Send ``text``; return once the agent is idle and review has settled.
 
         Args:
           text: What the model reads.
           attachments: Images and documents sent with it.
+          settled: At idle, wait for a reviewer; return False if more work began.
 
         Returns:
           reply: What the model said last in the turn.
@@ -428,7 +441,7 @@ class Agent(AsyncResource):
 
         """
         reply = ""
-        async for event in self._turn(text, attachments=attachments):
+        async for event in self._turn(text, attachments=attachments, settled=settled):
             if isinstance(event, types.ModelResponseCompleted) and isinstance(
                 event.outcome,
                 Succeeded,
@@ -474,6 +487,7 @@ class Agent(AsyncResource):
         text: str,
         *,
         attachments: Sequence[Attachment],
+        settled: Callable[[], Awaitable[bool]] | None = None,
     ) -> AsyncIterator[types.RuntimeEvent]:
         """Send ``text``; yield every event of the turn, until the agent is idle."""
         # A spent cap refuses the turn before a model call could spend more.
@@ -498,7 +512,9 @@ class Agent(AsyncResource):
                 event, ended_by_then = await self._next(queue)
                 yield event
                 if isinstance(event, AgentIdle):
-                    return
+                    if settled is None or (await settled() and queue.empty()):
+                        return
+                    continue
                 # The message's own end, whatever became of it: a turn that stopped
                 # before it was taken in is the one that ran before it. Once it is
                 # answered, a stop before the agent rests is the turn's too, as when

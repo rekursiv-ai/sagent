@@ -39,6 +39,8 @@ import logging
 import re
 import time
 
+from treekle import from_plain
+
 from sagent.agent.agent import Agent
 from sagent.agent.team import RESERVED, ChildSpec, Team
 from sagent.journal.jsonl import JsonlJournal
@@ -65,6 +67,7 @@ from sagent.providers.catalog import counterpart, successor
 from sagent.runtime import types
 from sagent.runtime.exceptions import describe
 from sagent.tools.agent_send import AgentSend
+from sagent.tools.agent_session import AgentSession
 from sagent.tools.display import ToolDisplay
 from sagent.tools.skill import Skill
 from sagent.tools.types import (
@@ -83,7 +86,7 @@ from sagent.tools.watch import Feed
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection
+    from collections.abc import Callable, Collection, Sequence
 
     from treekle import PlainTree
 
@@ -341,6 +344,7 @@ class AgentSpawn:
         label: str = "",
         journal: Path | None = None,
         before: str = "",
+        tools: tuple[str, ...] | None = None,
     ) -> str:
         """Start a watcher of the root ``watched``: its ``parent`` by name.
 
@@ -354,12 +358,15 @@ class AgentSpawn:
           journal: The watcher's journal to resume; ``None`` starts one beside
             ``watched``'s, if it keeps one.
           before: What the first message leads with, such as how to watch.
+          tools: Which of ``watched``'s tools it may call, as a spawn's ``tools``:
+            ``None`` for those ``watched`` may, ``()`` for none but AgentSend.
 
         Returns:
           label: The watcher's.
 
         Raises:
-          ValueError: ``watched`` is no root, or is watched already.
+          ValueError: ``watched`` is no root, or is watched already, or ``tools``
+            names one it lacks.
 
         """
         target = self.team[watched]
@@ -385,14 +392,24 @@ class AgentSpawn:
         )
         stack = AsyncExitStack()
         opened = JsonlJournal(journal) if journal is not None else None
+        extra = (
+            (AgentSession(team=self.team),)
+            if AgentSession.name in (tools or ())
+            else ()
+        )
         agent = _agent_from_parent(
             target,
             team=self.team,
             model=model,
             journal=opened,
-            allowed=target.allowed,
+            allowed=_allowed(
+                target,
+                tools,
+                extra=frozenset(tool.name for tool in extra),
+            ),
             system_prompt=target.system_prompt,
             account=target.account,
+            extra=extra,
         )
         self.team.join(agent, label=label, closing=stack)
         try:
@@ -427,20 +444,28 @@ class AgentSpawn:
         feed.send(before)
         return label
 
-    async def start_watcher(self, watched: str) -> str:
+    async def start_watcher(
+        self,
+        watched: str,
+        *,
+        tools: tuple[str, ...] | None = None,
+    ) -> str:
         """Start the watcher of the root ``watched``, first sent the ``watch`` skill.
 
         The TUI's ``/send parent`` and ``AgentSend(to="parent")`` from a root
-        both start one so.
+        both start one so; headless ``--watch`` starts one with
+        ``tools=("AgentSession",)``.
 
         Args:
           watched: A root of the team.
+          tools: Which of its tools the watcher may call, as :meth:`watch` takes.
 
         Returns:
           label: The watcher's.
 
         Raises:
-          ValueError: ``watched`` is no root, or is watched already.
+          ValueError: ``watched`` is no root, or is watched already, or ``tools``
+            names one it lacks.
 
         """
         target = self.team[watched]
@@ -455,7 +480,7 @@ class AgentSpawn:
                 {"skill": "watch", "args": watched},
             ),
         )
-        return await self.watch(watched, before=how.text())
+        return await self.watch(watched, before=how.text(), tools=tools)
 
     async def resume(self, parent_label: str) -> list[str]:
         """Start again each persistent descendant the journals hold as running.
@@ -523,11 +548,15 @@ class AgentSpawn:
             if record.kind != "watcher" or not isinstance(label, str):
                 continue
             try:
+                tools = record.payload.get("tools")
                 started.append(
                     await self.watch(
                         parent_label,
                         label=label if label not in self.team else "",
                         journal=Path(journal) if isinstance(journal, str) else None,
+                        tools=None
+                        if tools is None
+                        else from_plain(tools, tuple[str, ...]),
                     ),
                 )
             except (OSError, RuntimeError, ValueError) as e:
@@ -732,17 +761,22 @@ class AgentSpawn:
         return model
 
 
-def _allowed(parent: Agent, names: tuple[str, ...] | None) -> frozenset[str] | None:
+def _allowed(
+    parent: Agent,
+    names: tuple[str, ...] | None,
+    *,
+    extra: frozenset[str] = frozenset(),
+) -> frozenset[str] | None:
     """Return what a child of ``parent`` may call: ``names``, or the parent's own."""
     if names is None:
         return parent.allowed
     mine = parent.allowed if parent.allowed is not None else frozenset(parent.tools)
-    unknown = sorted(set(names) - mine - {AgentSend.name})
+    unknown = sorted(set(names) - mine - {AgentSend.name} - extra)
     if unknown:
         raise ValueError(
             f"Unknown tools {', '.join(unknown)}; yours: {', '.join(sorted(mine))}",
         )
-    return frozenset(names) if set(names) != set(parent.tools) else None
+    return frozenset(names) if extra or set(names) != set(parent.tools) else None
 
 
 # The one list of what an agent derived from another inherits; a child and a
@@ -758,10 +792,13 @@ def _agent_from_parent(
     account: str | None,
     max_rounds: int | None = None,
     max_spend_usd: float | None = None,
+    extra: Sequence[Tool] = (),
 ) -> Agent:
     """Return a derived agent with communication always available."""
     tools = dict(parent.tools)
-    tools[AgentSend.name] = tools.get(AgentSend.name) or AgentSend(team=team)
+    for tool in (AgentSend(team=team), *extra):
+        if tool.name not in tools:
+            tools[tool.name] = tool
     agent = Agent(
         model=model,
         tools=list(tools.values()),
