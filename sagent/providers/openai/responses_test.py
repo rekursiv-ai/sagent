@@ -18,6 +18,7 @@ from sagent.journal.types import (
     Attachment,
     ContextClear,
     ContextCompaction,
+    SystemMessage,
     Thinking,
     TokenUsage,
     ToolCall,
@@ -115,6 +116,7 @@ def test_encode_renders_each_record_as_its_input_item() -> None:
         AssistantMessage(content=""),
         ToolCall(call_id="toolu_a", name="Read", arguments={"file_path": "a.py"}),
         ToolCall(call_id="toolu_b", name="Read", arguments={"file_path": "b.py"}),
+        SystemMessage(content="later", subtype="nudge"),
         ToolMessage(
             call_id="toolu_b",
             state="done",
@@ -183,17 +185,17 @@ def test_encode_renders_each_record_as_its_input_item() -> None:
         },
         {
             "type": "function_call_output",
-            "call_id": "fc_1",
-            "output": "[Error] missing",
-            "status": "completed",
-        },
-        {
-            "type": "function_call_output",
             "call_id": "fc_0",
             "output": [
                 {"type": "input_text", "text": "x = 1"},
                 {"type": "input_image", "detail": "auto", "image_url": url},
             ],
+            "status": "completed",
+        },
+        {
+            "type": "function_call_output",
+            "call_id": "fc_1",
+            "output": "[Error] missing",
             "status": "completed",
         },
         {
@@ -208,6 +210,7 @@ def test_encode_renders_each_record_as_its_input_item() -> None:
             "output": "",
             "status": "completed",
         },
+        {"role": "user", "content": "<system-reminder>\nlater\n</system-reminder>"},
     ]
 
 

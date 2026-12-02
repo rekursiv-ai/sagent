@@ -188,9 +188,48 @@ def test_a_turn_waits_for_each_of_its_calls_and_no_answered_one() -> None:
     ]
     assert list(wire.results_first(records)) == [
         *records[:3],
-        *records[4::2],
+        records[6],
+        records[4],
         held,
         later,
+    ]
+    partial = [
+        ToolCall(call_id="a", name="Read"),
+        ToolCall(call_id="b", name="Read"),
+        ToolCall(call_id="c", name="Read"),
+        held,
+        ToolMessage(call_id="c", state="done"),
+        ToolMessage(call_id="a", state="done"),
+        AssistantMessage(content="next"),
+    ]
+    assert list(wire.results_first(partial)) == [
+        *partial[:3],
+        partial[5],
+        partial[4],
+        held,
+        partial[6],
+    ]
+    repeated = [
+        ToolCall(call_id="a", name="Read"),
+        ToolCall(call_id="b", name="Read"),
+        ToolMessage(call_id="b", state="done", stdout=("B",)),
+        ToolMessage(call_id="b", state="done", stdout=("B2",)),
+        ToolMessage(call_id="a", state="done", stdout=("A",)),
+    ]
+    assert list(wire.results_first(repeated)) == [
+        *repeated[:2],
+        repeated[4],
+        repeated[3],
+        repeated[2],
+    ]
+    same = ToolMessage(call_id="b", state="done", stdout=("B",))
+    aliased = [repeated[0], repeated[1], same, same, repeated[4]]
+    assert list(wire.results_first(aliased)) == [
+        repeated[0],
+        repeated[1],
+        repeated[4],
+        same,
+        same,
     ]
 
 

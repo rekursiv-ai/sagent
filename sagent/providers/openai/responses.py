@@ -275,7 +275,7 @@ def _input(
     # consistently within one request.
     ids: dict[str, str] = {}
     items: list[dict[str, object]] = []
-    for record in wire.flatten(records):
+    for record in wire.results_first(records):
         # OpenAI's own summary goes back sealed, as it came.
         if (
             isinstance(record, ContextCompaction)
