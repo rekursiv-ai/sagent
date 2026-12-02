@@ -54,11 +54,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "Feed",
-    "lines",
-    "watched_reply",
-]
+__all__ = ["Feed", "lines", "watched_reply"]
 
 
 _WATCH_IDLE: Final = "watch_idle"
@@ -121,10 +117,7 @@ def lines(
                 out.append(f"> user: {content or ''}")
             case (
                 UserMessage(sender=sender, content=content)
-                | AgentMessage(
-                    sender=sender,
-                    content=content,
-                )
+                | AgentMessage(sender=sender, content=content)
             ):
                 out.append(f"> {sender}: {content or ''}")
             case AssistantMessage(content=str() as content) if content:
@@ -246,12 +239,7 @@ class Feed:
         agent = team[self.watched]
         records = list(agent.session.history(self.sent))
         new = [
-            *lines(
-                records,
-                start=self.sent,
-                label=self.watched,
-                tools=agent.tools,
-            ),
+            *lines(records, start=self.sent, label=self.watched, tools=agent.tools),
             *self.pending,
         ]
         self.sent += len(records)

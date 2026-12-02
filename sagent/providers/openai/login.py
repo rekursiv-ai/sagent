@@ -269,10 +269,7 @@ class CodexLogin:
     async def sign_out(self) -> None:
         """Revoke the stored refresh token, as ``codex logout`` does."""
         tokens = await self._tokens()
-        await revoke_refresh_token(
-            self._resources.http,
-            _text(tokens, "refresh_token"),
-        )
+        await revoke_refresh_token(self._resources.http, _text(tokens, "refresh_token"))
 
     async def account(self) -> CodexAccount:
         """Return the plan and the email the stored tokens carry.
@@ -561,9 +558,7 @@ async def _exchange(
 def _granted(response: httpx2.Response) -> dict[str, object]:
     """Return what a token request was granted."""
     if response.status_code in (400, 401):
-        raise AuthError(
-            "The ChatGPT login has expired or been revoked; sign in again.",
-        )
+        raise AuthError("The ChatGPT login has expired or been revoked; sign in again.")
     response.raise_for_status()
     return json_loads(response.text, dict[str, object])
 

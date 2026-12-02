@@ -418,10 +418,7 @@ def pytest_collection_modifyitems(
     marker = "golden: tests that assert against a golden"
     if marker not in config.getini("markers"):
         config.addinivalue_line("markers", marker)
-    apply_resource_markers(
-        items,
-        resource_markers=registered_resource_markers(config),
-    )
+    apply_resource_markers(items, resource_markers=registered_resource_markers(config))
     # The mark exists only for ``-m`` selection, and the call-graph walk costs
     # tens of seconds over the whole tree, so a run that cannot select on it
     # skips it.
@@ -772,10 +769,7 @@ class _ModuleSource:
                     )
             elif isinstance(node, ast.ImportFrom) and node.module is not None:
                 for alias in node.names:
-                    self.imports[alias.asname or alias.name] = (
-                        node.module,
-                        alias.name,
-                    )
+                    self.imports[alias.asname or alias.name] = (node.module, alias.name)
 
 
 def _apply_skip_policy(

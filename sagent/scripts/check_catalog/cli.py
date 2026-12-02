@@ -181,9 +181,7 @@ def _checks() -> dict[str, tuple[ModuleType, _Check]]:
 # Run only when named: a check that needs a login fails wherever there is none.
 def _every_check() -> dict[str, tuple[ModuleType, _Check]]:
     """Return every section that can be checked, the signed-in ones too."""
-    return {
-        **_checks(),
-    }
+    return {**_checks()}
 
 
 def _document(package: ModuleType) -> Traversable:

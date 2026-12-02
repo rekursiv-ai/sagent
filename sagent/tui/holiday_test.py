@@ -764,10 +764,7 @@ def test_each_season_follows_every_term_of_meeus_table(
     )
 
 
-@pytest.mark.parametrize(
-    "pixels",
-    [("RR", "RR", "RR"), ("RR", "R")],
-)
+@pytest.mark.parametrize("pixels", [("RR", "RR", "RR"), ("RR", "R")])
 def test_an_icon_with_an_odd_row_or_a_short_one_is_refused(
     pixels: tuple[str, ...],
 ) -> None:

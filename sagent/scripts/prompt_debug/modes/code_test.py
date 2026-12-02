@@ -77,10 +77,7 @@ def _editing(new: str) -> Callable[[Request], Response]:
 
 @pytest.mark.parametrize(
     ("new", "flagged"),
-    [
-        ("    return _helper()", True),
-        ("    return Widget(size=2)", False),
-    ],
+    [("    return _helper()", True), ("    return Widget(size=2)", False)],
 )
 def test_a_trial_matches_the_edited_file(new: str, flagged: bool) -> None:
     provider = ScriptedProvider(replies=[_editing(new), reply("done")])

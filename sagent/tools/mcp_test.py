@@ -220,10 +220,7 @@ def test_no_file_is_no_servers(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("scope", "where"),
-    [("user", "user"), ("local", "local")],
-)
+@pytest.mark.parametrize(("scope", "where"), [("user", "user"), ("local", "local")])
 async def test_an_added_server_is_written_to_its_scopes_file_and_read_back(
     tmp_path: Path,
     scope: McpScope,
@@ -796,9 +793,7 @@ async def test_a_sign_in_forgotten_by_another_first_is_no_error(
 
 
 @pytest.mark.asyncio
-async def test_logging_out_of_another_tool_s_file_takes_no_lock(
-    tmp_path: Path,
-) -> None:
+async def test_logging_out_of_another_tool_s_file_takes_no_lock(tmp_path: Path) -> None:
     other = tmp_path / "other.json"
     _write(other, {"s": {"url": "https://s"}})
     (server,) = servers(tmp_path, flags=[str(other)], strict=True)
@@ -1161,11 +1156,7 @@ async def test_what_the_server_tool_says_of_itself_is_no_error(tmp_path: Path) -
             match=r"it offers: echo, picture, fail, mixed, data\.$",
         ):
             await tool.call(context, {"tool": "nope"}).result
-    assert (listed.is_error, described.is_error, read.is_error) == (
-        False,
-        False,
-        False,
-    )
+    assert (listed.is_error, described.is_error, read.is_error) == (False, False, False)
     assert isinstance(tool, McpServerTool)
     assert tool.display == ToolDisplay()
     assert tool.summary({"resource": "note://a"}) == "mcp__srv note://a"

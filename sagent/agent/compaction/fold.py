@@ -40,10 +40,7 @@ from sagent.model.types import Request, Response
 from sagent.providers.types import Model
 
 
-__all__ = [
-    "FoldError",
-    "fold",
-]
+__all__ = ["FoldError", "fold"]
 
 
 logger = logging.getLogger(__name__)

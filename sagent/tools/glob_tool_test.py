@@ -251,10 +251,7 @@ async def test_a_streamed_result_cut_to_fit_reads_its_first_paths_in_order(
     note = "\n... (2 more; pass offset=1 to continue)"
     cap = len(str(found[0])) + len(note)
     result = await settled(
-        Glob().call(
-            ToolContext(cwd=tmp_path, max_result_chars=cap),
-            {"pattern": "f*"},
-        ),
+        Glob().call(ToolContext(cwd=tmp_path, max_result_chars=cap), {"pattern": "f*"}),
     )
     assert result.stdout == (str(found[0]),)
     assert result.shown == f"{tmp_path / 'f0'}{note}"
@@ -262,10 +259,7 @@ async def test_a_streamed_result_cut_to_fit_reads_its_first_paths_in_order(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("sort", "order"),
-    [("name", "ab"), ("size", "ba")],
-)
+@pytest.mark.parametrize(("sort", "order"), [("name", "ab"), ("size", "ba")])
 async def test_each_match_is_its_own_item_once_a_sort_has_them_all(
     tmp_path: Path,
     sort: str,

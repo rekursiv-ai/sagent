@@ -41,9 +41,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "PlayAudio",
-]
+__all__ = ["PlayAudio"]
 
 
 logger = logging.getLogger(__name__)

@@ -303,10 +303,7 @@ async def test_a_root_has_no_parent_to_send_to(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="You have no parent"):
         _ = (
             await AgentSend(team=_team(tmp_path))
-            .call(
-                _context(tmp_path),
-                {"to": "parent", "content": "hi"},
-            )
+            .call(_context(tmp_path), {"to": "parent", "content": "hi"})
             .result
         )
 
@@ -391,10 +388,7 @@ async def test_user_is_told_on_the_screen_once_one_watches(tmp_path: Path) -> No
     team.ask("Agent", "what broke?")
 
     result = await settled(
-        send.call(
-            _context(tmp_path),
-            {"to": "user", "content": "the parser"},
-        ),
+        send.call(_context(tmp_path), {"to": "user", "content": "the parser"}),
     )
 
     assert result.text() == "Delivered to user."
@@ -519,9 +513,7 @@ async def test_a_delayed_message_reaches_whoever_holds_the_label_then(
     assert delay == 5
     assert new.runtime.inbox.drain_nowait() == [
         AgentMessage(
-            sender="Agent",
-            recipient="bob",
-            content="[delayed 5s] check back",
+            sender="Agent", recipient="bob", content="[delayed 5s] check back"
         ),
     ]
     assert old.runtime.inbox.drain_nowait() == []
@@ -555,11 +547,7 @@ async def test_a_delayed_reply_settles_the_debt_when_sent_not_when_it_lands(
     deliver(*args)
 
     assert _inbox(team, "bob") == [
-        AgentMessage(
-            sender="Agent",
-            recipient="bob",
-            content="[delayed 5s] done",
-        ),
+        AgentMessage(sender="Agent", recipient="bob", content="[delayed 5s] done"),
     ]
     assert team.owes("bob") == {}
 
@@ -592,10 +580,7 @@ async def test_each_refusal_says_exactly_why(
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         _ = (
             await AgentSend(team=_team(tmp_path))
-            .call(
-                _context(tmp_path, label),
-                arguments,
-            )
+            .call(_context(tmp_path, label), arguments)
             .result
         )
 
@@ -637,9 +622,7 @@ def test_what_is_owed_to_two_is_listed_in_turn(tmp_path: Path) -> None:
     assert (
         AgentSend(team=team)
         .reminder(_context(tmp_path, "a"))
-        .endswith(
-            "You owe a reply, by AgentSend, to: Agent ('one'), b ('two').",
-        )
+        .endswith("You owe a reply, by AgentSend, to: Agent ('one'), b ('two').")
     )
 
 

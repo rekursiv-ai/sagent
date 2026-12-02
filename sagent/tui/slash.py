@@ -56,10 +56,7 @@ import re
 
 from sagent.host.settings import HostSettings
 from sagent.host.strings import ServeDirs
-from sagent.journal.types import (
-    AgentIdle,
-    UserMessage,
-)
+from sagent.journal.types import AgentIdle, UserMessage
 from sagent.lib.userdirs import config_dir, state_dir
 from sagent.providers.login import SIGN_IN_ERRORS, headless_wanted
 from sagent.providers.types import HasLogin, HasLogins
@@ -484,10 +481,7 @@ class Commands:
           args: What was typed above.
 
         """
-        setting = next(
-            (s for s in self.reachable() if ".".join(s.name) == key),
-            None,
-        )
+        setting = next((s for s in self.reachable() if ".".join(s.name) == key), None)
         if setting is None:
             return
         take = setting.inherit if setting.inherit is not None else setting.apply
@@ -925,10 +919,7 @@ def _login_parser() -> ActionParser:
     return parser
 
 
-def _valued(
-    value: Callable[[], str],
-    options: Callable[[], Sequence[str]],
-) -> str:
+def _valued(value: Callable[[], str], options: Callable[[], Sequence[str]]) -> str:
     """Return a setting's value, then what it may take: ``high   (none, high)``."""
     offered = ", ".join(options())
     return value() + (f"   ({offered})" if offered else "")

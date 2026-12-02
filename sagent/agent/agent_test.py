@@ -60,13 +60,7 @@ from sagent.journal.types import (
 from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
 from sagent.model.cost import PriceCatalog, TokenCost, TokenCount
 from sagent.model.exceptions import ContextOverflowError, OverloadedError
-from sagent.model.scripted import (
-    Reply,
-    ScriptedModel,
-    ScriptedProvider,
-    call,
-    reply,
-)
+from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.model.types import Request, Response
 from sagent.providers.catalog import ModelCatalog
 from sagent.providers.table import ModelTable
@@ -676,9 +670,7 @@ async def test_closing_twice_or_unopened_is_harmless(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_at_the_round_cap_the_model_answers_with_no_tools(
-    tmp_path: Path,
-) -> None:
+async def test_at_the_round_cap_the_model_answers_with_no_tools(tmp_path: Path) -> None:
     provider, agent = _agent(
         tmp_path,
         reply(calls=[call("Nope")]),
@@ -796,9 +788,7 @@ async def test_a_message_from_another_agent_mid_turn_keeps_the_round_cap(
 
     def pinged(request: Request) -> Response:
         del request
-        agents[0].runtime.push(
-            AgentMessage(sender="kid", content="[kid is idle]"),
-        )
+        agents[0].runtime.push(AgentMessage(sender="kid", content="[kid is idle]"))
         return reply("what I found")
 
     provider = ScriptedProvider(
@@ -863,9 +853,7 @@ async def test_agentsend_is_outside_the_round_cap(tmp_path: Path) -> None:
     async with agent:
         assert await agent.send("go") == "replied"
 
-    assert [r.allowed for r in provider.requests[1:]] == [
-        frozenset({"AgentSend"}),
-    ] * 3
+    assert [r.allowed for r in provider.requests[1:]] == [frozenset({"AgentSend"})] * 3
 
 
 @pytest.mark.asyncio
@@ -1508,11 +1496,7 @@ def test_a_note_without_text_leaves_its_reply_whole(
     assert [
         entry.records if isinstance(entry, Response) else entry
         for entry in agent.runtime.tape.context().messages
-    ] == [
-        UserMessage(content="go"),
-        (_SIGNED, AssistantMessage(content="done")),
-        note,
-    ]
+    ] == [UserMessage(content="go"), (_SIGNED, AssistantMessage(content="done")), note]
 
 
 def test_a_reply_after_a_cli_s_own_error_line_resumes_with_its_thinking(
@@ -1852,10 +1836,7 @@ def test_appended_records_are_turns_and_what_no_turn_holds_is_dropped(
     entries = agent.runtime.tape.context().messages
     assert len(entries) == 5
     # A stored turn says nothing of how it ended or what it cost.
-    assert entries[2] == Response(
-        records=turn,
-        stop_reason="",
-    )
+    assert entries[2] == Response(records=turn, stop_reason="")
 
 
 @pytest.mark.parametrize("kind", ["event_msg/item_completed", "restated"])
@@ -2102,11 +2083,7 @@ def test_each_setting_is_stated_again_only_when_it_changes(tmp_path: Path) -> No
     (switched,) = _updated(session)
 
     assert isinstance(moved, SessionContext)
-    assert (moved.cwd, moved.environment, moved.model) == (
-        tmp_path / "sub",
-        None,
-        None,
-    )
+    assert (moved.cwd, moved.environment, moved.model) == (tmp_path / "sub", None, None)
     assert isinstance(switched, SessionContext)
     assert (switched.cwd, switched.model) == (None, "other+fullcontext")
 
@@ -2531,10 +2508,7 @@ def test_the_model_is_named_with_its_window(tmp_path: Path) -> None:
     session = _session(agent)
     (first,) = _updated(session)
     session.append(first)
-    agent.model.settings = replace(
-        agent.model.settings,
-        context_size=prices[258_000],
-    )
+    agent.model.settings = replace(agent.model.settings, context_size=prices[258_000])
     (smaller,) = _updated(session)
 
     assert isinstance(first, SessionContext)
@@ -2713,8 +2687,7 @@ async def test_a_standing_record_outlives_a_new_window_until_withdrawn(
     assert isinstance(window[0], ContextClear)
     assert window[1:] == [
         UncategorizedRecord(
-            kind="note",
-            payload={"what": "child", "standing": "child"},
+            kind="note", payload={"what": "child", "standing": "child"}
         ),
     ]
     assert [r for r in agent.session.standing() if r.kind == "note"] == [record]
@@ -3336,9 +3309,7 @@ def test_a_call_s_news_pruned_alone_resumes_with_its_late_result_whole(
     assert list(_session(resumed)) == list(session)
 
 
-def test_a_result_pruned_in_the_pass_it_came_is_journaled_whole(
-    tmp_path: Path,
-) -> None:
+def test_a_result_pruned_in_the_pass_it_came_is_journaled_whole(tmp_path: Path) -> None:
     journal = RecordingJournal()
     _, agent = _agent(tmp_path, journal=journal)
     session = _session(agent)
@@ -3460,10 +3431,7 @@ async def test_a_turn_says_what_its_messages_said_together(tmp_path: Path) -> No
         records=(AssistantMessage(content="one "), AssistantMessage(content="two")),
         stop_reason="",
     )
-    wordless = Response(
-        records=(AssistantMessage(content=None),),
-        stop_reason="",
-    )
+    wordless = Response(records=(AssistantMessage(content=None),), stop_reason="")
     _, agent = _agent(tmp_path, both, wordless)
     async with agent:
         assert await agent.send("go") == "one two"
@@ -3582,11 +3550,7 @@ async def test_the_session_s_user_is_stated_once_and_again_only_when_it_changes(
         for r in provider.requests[-1].records
         if isinstance(r, SessionContext) and (r.user is not None or r.cwd is not None)
     ]
-    assert stated == [
-        ("ann", tmp_path),
-        (None, tmp_path / "sub"),
-        ("bob", None),
-    ]
+    assert stated == [("ann", tmp_path), (None, tmp_path / "sub"), ("bob", None)]
 
 
 @pytest.mark.asyncio
@@ -3948,12 +3912,7 @@ async def test_every_record_the_agent_writes_is_timed(tmp_path: Path) -> None:
         agent.runtime.tool_context.cwd = tmp_path / "elsewhere"
         await agent.session.clear()
 
-    timed = (
-        ContextClear,
-        SystemMessage,
-        TokenUsage,
-        SessionContext,
-    )
+    timed = (ContextClear, SystemMessage, TokenUsage, SessionContext)
     kinds = {type(r) for r in journal.history() if isinstance(r, timed)}
     assert kinds == set(timed)
     assert [

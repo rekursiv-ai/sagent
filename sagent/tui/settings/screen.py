@@ -23,9 +23,7 @@ from sagent.tui.theme import ThemeState, load_theme, theme_choices
 from sagent.tui.types import ThinkingView
 
 
-__all__ = [
-    "ScreenSettings",
-]
+__all__ = ["ScreenSettings"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

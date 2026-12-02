@@ -13,12 +13,7 @@ from treekle import ReadError, json_dumps, json_loads
 import httpx2
 import pytest
 
-from sagent.journal.types import (
-    AssistantMessage,
-    Attachment,
-    Succeeded,
-    UserMessage,
-)
+from sagent.journal.types import AssistantMessage, Attachment, Succeeded, UserMessage
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
     AuthError,
@@ -192,10 +187,7 @@ async def test_a_looping_stream_closes_before_the_runtime_sends_queued_input() -
     ]
     assert [
         r for r in runtime.request().records if isinstance(r, AssistantMessage)
-    ] == [
-        AssistantMessage(content="Valid prefix."),
-        AssistantMessage(content="Next."),
-    ]
+    ] == [AssistantMessage(content="Valid prefix."), AssistantMessage(content="Next.")]
     _, follow_up = server.requests
     assert _body(follow_up)["contents"] == [
         {"role": "user", "parts": [{"text": "First"}]},
@@ -284,9 +276,7 @@ async def test_a_wait_of_thirty_seconds_is_still_retried(slept: list[float]) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_drop_after_text_is_not_retried(
-    slept: list[float],
-) -> None:
+async def test_a_drop_after_text_is_not_retried(slept: list[float]) -> None:
     started = _sse(_event("He"))
     server = _Server(replies=[httpx2.Response(200, content=_broken(started)), _ok("x")])
     async with _Served(server) as shared:

@@ -232,10 +232,7 @@ async def test_runtime_persists_measurements_and_resumes_across_windows(
         await agent.send("question")
         request = provider.requests[0]
         assert (
-            agent.runtime.token_accounting.estimate_request(
-                request,
-                model=agent.model,
-            )
+            agent.runtime.token_accounting.estimate_request(request, model=agent.model)
             == 654
         )
         await agent.session.clear()

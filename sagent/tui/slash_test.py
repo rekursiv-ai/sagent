@@ -66,11 +66,7 @@ from sagent.tui.types import CommandOutput
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from sagent.providers.types import (
-        Provider,
-        ProviderFactory,
-        ProviderResources,
-    )
+    from sagent.providers.types import Provider, ProviderFactory, ProviderResources
     from sagent.settings.types import HasSettings
 
 
@@ -579,11 +575,7 @@ def test_each_action_says_how_it_is_typed_and_what_it_does() -> None:
         (("focus",), "LABEL", "show another agent; what you type goes to it"),
         (("defer",), "TEXT", "send once the agent idles (Tab)"),
         (("tasks",), "", "list running tool calls"),
-        (
-            ("login",),
-            "[--headless|--no-headless]",
-            "sign in to the model's provider",
-        ),
+        (("login",), "[--headless|--no-headless]", "sign in to the model's provider"),
         (
             ("login", "precedence"),
             "[PROVIDER] ACCOUNT,...|off",
@@ -664,10 +656,7 @@ def test_a_help_list_shows_names_and_what_they_do_never_usage() -> None:
 def test_a_name_too_long_for_the_column_puts_its_words_below() -> None:
     """A name as wide as the column would run into its words."""
     long = "n" * 39
-    settings = [
-        replace(_setting(), name=(long,)),
-        replace(_setting(), name=("x",)),
-    ]
+    settings = [replace(_setting(), name=(long,)), replace(_setting(), name=("x",))]
     assert slash.help_text(settings, "").splitlines() == [
         "sagent commands",
         f"  /{long}",
@@ -1492,9 +1481,7 @@ async def test_focus_on_a_lone_agent_lists_no_agents(
     assert runtime.mock_calls == []
     assert said == [
         CommandOutput(
-            tone="error",
-            command="/focus",
-            text="no agent 'a'; agents: none",
+            tone="error", command="/focus", text="no agent 'a'; agents: none"
         ),
     ]
 
@@ -1631,9 +1618,7 @@ async def test_send_parent_from_a_child_reaches_its_spawner() -> None:
         team=desk.team,
     )
     await commands("/send parent done")
-    assert [m.content for m in desk.pushed() if isinstance(m, AgentMessage)] == [
-        "done",
-    ]
+    assert [m.content for m in desk.pushed() if isinstance(m, AgentMessage)] == ["done"]
 
 
 def _efforts(account: str | None) -> dict[str, ProviderFactory]:
@@ -1791,11 +1776,7 @@ async def test_a_choice_can_be_taken_without_a_team_to_roll_it_to(
         settings=Mock(
             return_value=[
                 _setting(),
-                Setting(
-                    name=("choice",),
-                    help_short="A choice.",
-                    apply=applied,
-                ),
+                Setting(name=("choice",), help_short="A choice.", apply=applied),
             ],
         ),
     )
@@ -1831,10 +1812,7 @@ async def test_a_choice_a_child_cannot_take_says_why_and_stops_there() -> None:
 
     assert _shown(screens) == {"Agent": True, "a": True}
     assert desk.printer.printed == [
-        (
-            "error",
-            "[a /screen.thinking] 'maybe' is not one of: default, show, hide",
-        ),
+        ("error", "[a /screen.thinking] 'maybe' is not one of: default, show, hide"),
     ]
 
 
@@ -1846,11 +1824,7 @@ async def test_effort_rolls_to_the_closest_each_child_offers_and_on_down() -> No
     desk.agent.model = catalog["scripted"]["all"]
     team.join(desk.agent)
     for label, parent, model in (("a", "Agent", "some"), ("a1", "a", "all")):
-        team.join(
-            Agent(model=catalog["scripted"][model]),
-            label=label,
-            parent=parent,
-        )
+        team.join(Agent(model=catalog["scripted"][model]), label=label, parent=parent)
 
     await desk.commands("/effort max")
 
@@ -2392,9 +2366,7 @@ async def test_login_retries_the_turn_a_failure_stopped() -> None:
         EOFError("no input"),
     ],
 )
-async def test_a_failed_login_says_why_and_keeps_what_waits(
-    error: Exception,
-) -> None:
+async def test_a_failed_login_says_why_and_keeps_what_waits(error: Exception) -> None:
 
     desk = _Desk(provider="signing")
     provider = desk.agent.model.provider
@@ -2524,10 +2496,7 @@ async def test_an_account_the_model_cannot_move_onto_leaves_both_as_they_were() 
     assert desk.catalog.account is None
     assert desk.catalog["signing"] is before.provider
     assert desk.printer.printed == [
-        (
-            "error",
-            "[/model.provider.account] UnknownModelError: No model 'scripted'.",
-        ),
+        ("error", "[/model.provider.account] UnknownModelError: No model 'scripted'."),
     ]
 
 

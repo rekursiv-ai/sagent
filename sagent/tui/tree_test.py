@@ -59,12 +59,7 @@ def _team() -> _Team:
     return _Team(
         parents=parents,
         agents={
-            label: _Agent(
-                spec=Agent,
-                spend_usd=0.0,
-                tools={},
-                runtime=_Runtime(),
-            )
+            label: _Agent(spec=Agent, spend_usd=0.0, tools={}, runtime=_Runtime())
             for label in parents
         },
     )

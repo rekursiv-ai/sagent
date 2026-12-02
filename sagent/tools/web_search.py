@@ -42,9 +42,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "WebSearch",
-]
+__all__ = ["WebSearch"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

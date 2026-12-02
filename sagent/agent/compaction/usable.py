@@ -21,11 +21,7 @@ from typing import TYPE_CHECKING
 import asyncio
 import logging
 
-from sagent.model.exceptions import (
-    ContextOverflowError,
-    RefusedError,
-    RetryableError,
-)
+from sagent.model.exceptions import ContextOverflowError, RefusedError, RetryableError
 
 
 if TYPE_CHECKING:
@@ -34,10 +30,7 @@ if TYPE_CHECKING:
     from sagent.model.types import Response
 
 
-__all__ = [
-    "UnusableReplyError",
-    "usable",
-]
+__all__ = ["UnusableReplyError", "usable"]
 
 
 logger = logging.getLogger(__name__)

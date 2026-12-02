@@ -32,10 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Collection, Mapping
 
 
-__all__ = [
-    "Child",
-    "finish",
-]
+__all__ = ["Child", "finish"]
 
 
 @dataclass(slots=True, kw_only=True)

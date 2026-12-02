@@ -98,13 +98,7 @@ if TYPE_CHECKING:
     from sagent.providers.types import ModelCatalog
 
 
-__all__ = [
-    "RESERVED",
-    "ChildSpec",
-    "MessageKind",
-    "Relay",
-    "Team",
-]
+__all__ = ["RESERVED", "ChildSpec", "MessageKind", "Relay", "Team"]
 
 
 RESERVED: Final = frozenset(
@@ -618,13 +612,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Return whom ``label`` owes a reply, each with the first words asked."""
         return dict(self._owed.get(label, {}))
 
-    def answer(
-        self,
-        label: str,
-        content: str,
-        *,
-        heard: Collection[str] = (),
-    ) -> None:
+    def answer(self, label: str, content: str, *, heard: Collection[str] = ()) -> None:
         """Send ``content`` to each one ``label`` owes, settling every debt.
 
         Args:

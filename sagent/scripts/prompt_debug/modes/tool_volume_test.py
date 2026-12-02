@@ -60,10 +60,7 @@ def test_a_trial_working_in_its_folder_flags_calls_past_the_bound(
         files={"widget.py": "PLACEHOLDER = 1\n"},
     )
     run = Run(model=model, judge_model=model, system="S", cli_context=False)
-    caplog.set_level(
-        "INFO",
-        logger="sagent.scripts.prompt_debug.modes.tool_volume",
-    )
+    caplog.set_level("INFO", logger="sagent.scripts.prompt_debug.modes.tool_volume")
 
     assert asyncio.run(mode.trial(case, run)) is flagged
 

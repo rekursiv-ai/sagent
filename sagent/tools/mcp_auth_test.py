@@ -128,11 +128,7 @@ async def test_saved_client_names_are_utf8_even_with_another_locale(
     )
     original = Path.read_text
 
-    def read(
-        path: Path,
-        encoding: str | None = None,
-        errors: str | None = None,
-    ) -> str:
+    def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
         return original(path, encoding=encoding or "latin-1", errors=errors)
 
     monkeypatch.setattr(Path, "read_text", read)
@@ -455,11 +451,7 @@ async def test_a_login_publishes_its_client_and_tokens_only_after_successful_cle
     assert await storage.read() == (new if succeeds else old)
 
 
-def _shared(
-    kept: mcp_auth._MemoryStorage,
-    *,
-    valid: bool = True,
-) -> mcp_auth._Shared:
+def _shared(kept: mcp_auth._MemoryStorage, *, valid: bool = True) -> mcp_auth._Shared:
     return mcp_auth._Shared(
         auth=Mock(
             spec=OAuthClientProvider,
@@ -488,9 +480,7 @@ async def test_a_session_refused_after_another_renewed_takes_the_renewal(
     context.current_tokens = old.tokens
     context.token_expiry_time = 90.0
     entering, leaving = AsyncMock(), AsyncMock(return_value=False)
-    locked = Mock(
-        return_value=MagicMock(__aenter__=entering, __aexit__=leaving),
-    )
+    locked = Mock(return_value=MagicMock(__aenter__=entering, __aexit__=leaving))
 
     def admitted() -> mcp_auth._MemoryStorage:
         assert entering.await_count == leaving.await_count + 1

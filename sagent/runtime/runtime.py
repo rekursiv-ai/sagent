@@ -50,14 +50,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    Literal,
-    Protocol,
-    overload,
-    runtime_checkable,
-)
+from typing import TYPE_CHECKING, Final, Literal, Protocol, overload, runtime_checkable
 
 import asyncio
 import dataclasses
@@ -96,11 +89,7 @@ from sagent.model.token_accounting import TokenAccounting, bound, stamped
 from sagent.model.types import CallChunk, Request, Response, TextChunk
 
 # Engine consumes a subset of the runtime event vocabulary. No re-export shim.
-from sagent.runtime.context import (
-    Tape,
-    stubbed,
-    widen_barrier_mask,
-)
+from sagent.runtime.context import Tape, stubbed, widen_barrier_mask
 from sagent.runtime.exceptions import (
     UserFacingError,
     describe,
@@ -1549,7 +1538,7 @@ class Runtime:
             self._kill_detached(self._calls[cid])
         self.publish(
             ToolHaltCompleted(
-                outcome=Succeeded(value=None) if stopped else Cancelled(),
+                outcome=Succeeded(value=None) if stopped else Cancelled()
             ),
         )
 
@@ -2204,11 +2193,7 @@ class Runtime:
                 record = dataclasses.replace(
                     given,
                     call_id=next(
-                        itertools.islice(
-                            _fresh_ids(given.call_id, used=used),
-                            1,
-                            None,
-                        ),
+                        itertools.islice(_fresh_ids(given.call_id, used=used), 1, None),
                     ),
                 )
                 logger.debug(

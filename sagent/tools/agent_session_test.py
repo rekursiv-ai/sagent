@@ -731,8 +731,7 @@ async def test_a_drop_at_once_that_is_not_done_says_why(
             {"action": "compact", "prompt": "keep it"},
             Succeeded(
                 value=types.SessionCompacted(
-                    masked_tokens=9_000,
-                    replacement_tokens=90,
+                    masked_tokens=9_000, replacement_tokens=90
                 ),
             ),
             "Compacted (summary): ~9,000 to ~90 tokens.",
@@ -794,11 +793,7 @@ async def test_compact_queues_a_compaction_in_the_style_asked(tmp_path: Path) ->
     plain = await _ask(tool, tmp_path, {"action": "compact", "prompt": "keep it"})
     await asyncio.sleep(0)
     first = agent.runtime.inbox.drain_nowait()
-    audit = await _ask(
-        tool,
-        tmp_path,
-        {"action": "compact", "style": "session-audit"},
-    )
+    audit = await _ask(tool, tmp_path, {"action": "compact", "style": "session-audit"})
     await asyncio.sleep(0)
     second = agent.runtime.inbox.drain_nowait()
 
@@ -985,10 +980,7 @@ async def test_list_and_search_reach_a_child_s_session(tmp_path: Path) -> None:
     kid.session.append(UserMessage(content="kid's own words"))
     caller = tool.team["Agent"]
     listed = await settled(
-        tool.call(
-            caller.runtime.tool_context,
-            {"agent": "kid", "action": "list"},
-        ),
+        tool.call(caller.runtime.tool_context, {"agent": "kid", "action": "list"}),
     )
     found = await settled(
         tool.call(

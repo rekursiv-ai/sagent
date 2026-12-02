@@ -77,11 +77,7 @@ else:
     transformers = lazy_import("transformers")
 
 
-__all__ = [
-    "SelfHosted",
-    "SelfHostedModel",
-    "template_options",
-]
+__all__ = ["SelfHosted", "SelfHostedModel", "template_options"]
 
 
 class SelfHosted(AsyncResource):
@@ -305,10 +301,7 @@ class SelfHostedModel(AsyncResource):
             temperature=self.temperature,
         )
         text = loaded.tokenizer.decode(new, skip_special_tokens=True)
-        calls, said = read_calls(
-            text,
-            offered=[tool.name for tool in request.tools],
-        )
+        calls, said = read_calls(text, offered=[tool.name for tool in request.tools])
         if said:
             yield TextChunk(text=said)
         records = (*((AssistantMessage(content=said),) if said else ()), *calls)

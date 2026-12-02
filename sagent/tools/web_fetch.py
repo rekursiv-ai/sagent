@@ -45,9 +45,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "WebFetch",
-]
+__all__ = ["WebFetch"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -59,10 +57,7 @@ class WebFetch:
         """What the model passes."""
 
         url: Annotated[str, FetchBodyParamsSchema.url.description]
-        method: Annotated[
-            FetchMethod,
-            FetchBodyParamsSchema.method.description,
-        ] = "GET"
+        method: Annotated[FetchMethod, FetchBodyParamsSchema.method.description] = "GET"
         transport: Annotated[
             Transport | None,
             FetchBodyParamsSchema.transport.description,

@@ -18,11 +18,7 @@ import pytest_asyncio
 
 from sagent.agent.agent import Agent
 from sagent.agent.team import Team
-from sagent.journal.types import (
-    AgentIdle,
-    AssistantMessage,
-    UserMessage,
-)
+from sagent.journal.types import AgentIdle, AssistantMessage, UserMessage
 from sagent.model.scripted import ScriptedProvider, reply
 from sagent.providers.catalog import ModelCatalog
 from sagent.runtime import types
@@ -206,12 +202,7 @@ async def test_an_unknown_label_is_refused(stack: AsyncExitStack) -> None:
 @pytest.mark.asyncio
 async def test_a_lone_agent_is_its_own_tree(stack: AsyncExitStack) -> None:
     root = await _open(stack)
-    views = Views(
-        root,
-        team=None,
-        printer=RecordingPrinter(),
-        catalog=_catalog(),
-    )
+    views = Views(root, team=None, printer=RecordingPrinter(), catalog=_catalog())
     lineage = views.lineage
 
     assert (list(lineage), lineage[""], lineage.parent("")) == ([""], root, None)
@@ -404,12 +395,7 @@ async def test_stop_refuses_the_root_and_a_child_its_spawner_closes(
 @pytest.mark.asyncio
 async def test_a_lone_agent_cannot_be_stopped(stack: AsyncExitStack) -> None:
     root = await _open(stack)
-    views = Views(
-        root,
-        team=None,
-        printer=RecordingPrinter(),
-        catalog=_catalog(),
-    )
+    views = Views(root, team=None, printer=RecordingPrinter(), catalog=_catalog())
 
     assert views.stop("") == " ends with /quit"
     await views.aclose()
@@ -441,12 +427,7 @@ async def test_cancel_ends_a_job_or_says_it_already_ended(
     stack: AsyncExitStack,
 ) -> None:
     root = await _open(stack)
-    views = Views(
-        root,
-        team=None,
-        printer=RecordingPrinter(),
-        catalog=_catalog(),
-    )
+    views = Views(root, team=None, printer=RecordingPrinter(), catalog=_catalog())
     cancelled = MagicMock()
     jobs = {"w1": MagicMock(spec=types.Job, cancel=cancelled)}
     with patch.object(
@@ -509,17 +490,10 @@ async def test_an_agent_that_joins_takes_up_what_its_ancestors_chose(
 
 
 @pytest.mark.asyncio
-async def test_a_view_is_built_on_its_own_agent_s_parts(
-    stack: AsyncExitStack,
-) -> None:
+async def test_a_view_is_built_on_its_own_agent_s_parts(stack: AsyncExitStack) -> None:
     team = await _team(stack)
     catalog = _catalog()
-    views = Views(
-        team["Agent"],
-        team=team,
-        printer=RecordingPrinter(),
-        catalog=catalog,
-    )
+    views = Views(team["Agent"], team=team, printer=RecordingPrinter(), catalog=catalog)
     team["kid"].spend_usd = 0.75
     views.focus("kid")
     view, kid = views.current, team["kid"]

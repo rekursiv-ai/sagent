@@ -17,11 +17,7 @@ from wesearch.types.errors import BotDetectionError, CooldownError
 
 import pytest
 
-from sagent.journal.types import (
-    ToolMessage,
-    WebSearchHit,
-    WebSearchResult,
-)
+from sagent.journal.types import ToolMessage, WebSearchHit, WebSearchResult
 from sagent.tools import web_search
 from sagent.tools.types import ToolContext, settled
 from sagent.tools.web_search import WebSearch
@@ -126,10 +122,7 @@ async def test_a_hits_snippet_carries_its_category_fields(searches: Searches) ->
         ),
     )
     result = await settled(
-        WebSearch().call(
-            _CONTEXT,
-            {"query": "q", "categories": "science"},
-        ),
+        WebSearch().call(_CONTEXT, {"query": "q", "categories": "science"}),
     )
     assert result.text().startswith("P\nhttps://p.example\nabstract\n")
     assert "doi:10.1/x" in result.text()
@@ -142,8 +135,7 @@ async def test_a_call_may_choose_backend_and_transport(searches: Searches) -> No
     _ = await settled(tool.call(_CONTEXT, {"query": "q"}))
     _ = await settled(
         tool.call(
-            _CONTEXT,
-            {"query": "q", "backend": "searxng", "transport": "stdlib"},
+            _CONTEXT, {"query": "q", "backend": "searxng", "transport": "stdlib"}
         ),
     )
     assert [(s["backend"], s["transport"]) for s in searches.seen] == [
@@ -180,10 +172,7 @@ async def test_a_domain_that_is_not_a_hostname_is_refused(
 ) -> None:
     for key in ("allowed_domains", "blocked_domains"):
         result = await settled(
-            WebSearch().call(
-                _CONTEXT,
-                {"query": "q", key: [domain]},
-            ),
+            WebSearch().call(_CONTEXT, {"query": "q", key: [domain]}),
         )
         assert result == ToolMessage(
             call_id="",

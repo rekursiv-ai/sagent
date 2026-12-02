@@ -73,18 +73,8 @@ from sagent.lib.posix.sockets import accepts, socket_address
 from sagent.lib.userdirs import config_dir, data_dir, state_dir
 from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
 from sagent.model.cost import PriceCatalog, TokenCost
-from sagent.model.exceptions import (
-    AuthError,
-    RateLimitedError,
-    UnknownModelError,
-)
-from sagent.model.scripted import (
-    Reply,
-    ScriptedModel,
-    ScriptedProvider,
-    call,
-    reply,
-)
+from sagent.model.exceptions import AuthError, RateLimitedError, UnknownModelError
+from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.providers.anthropic.cli import AnthropicCLI
 from sagent.providers.catalog import ModelCatalog, default_provider
 from sagent.providers.login import Logins
@@ -140,11 +130,7 @@ if TYPE_CHECKING:
     from rich.console import Console
 
     from sagent.model.types import Request, Response
-    from sagent.providers.types import (
-        Provider,
-        ProviderFactory,
-        ProviderResources,
-    )
+    from sagent.providers.types import Provider, ProviderFactory, ProviderResources
     from sagent.tools.remote import Link
     from sagent.tools.types import Tool
 
@@ -329,11 +315,7 @@ def _quick_prints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "run", functools.partial(main.run, print_batch_sec=0))
 
 
-def _journal(
-    directory: Path,
-    *records: SessionRecord,
-    mtime: float = 1_000.0,
-) -> Path:
+def _journal(directory: Path, *records: SessionRecord, mtime: float = 1_000.0) -> Path:
     """Write ``records`` as the journal of the session ``directory``."""
     path = directory / "session.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1027,10 +1009,7 @@ def test_a_resumed_session_comes_back_on_its_model_and_prompt_and_a_flag_wins(
         default=ModelSettings(context_size=PriceCatalog()["fullcontext"]),
     )
     monkeypatch.chdir(tmp_path)
-    runs = (
-        ("--effort", "high", "--system-prompt", "mine"),
-        ("--continue", *resumed),
-    )
+    runs = (("--effort", "high", "--system-prompt", "mine"), ("--continue", *resumed))
     stood: list[str] = []
     systems: list[str] = []
     for given in runs:
@@ -1172,10 +1151,7 @@ def test_an_old_session_with_nothing_said_resumes_fresh(
 @pytest.mark.parametrize(
     ("argv", "error"),
     [
-        (
-            ["--model", "nope"],
-            "Error: [--model] UnknownModelError: No model 'nope'.\n",
-        ),
+        (["--model", "nope"], "Error: [--model] UnknownModelError: No model 'nope'.\n"),
         (
             ["--model", "deep", "--provider", "deep", "--effort", "max"],
             "Error: [--model.thinking.effort] 'max' is not one of: none, high\n",
@@ -1569,11 +1545,7 @@ def test_a_group_lists_its_commands(
             ),
             1,
         ),
-        (
-            ("mcp", "login", "nope"),
-            "Error: No MCP server 'nope'; configured: git\n",
-            1,
-        ),
+        (("mcp", "login", "nope"), "Error: No MCP server 'nope'; configured: git\n", 1),
         (
             ("mcp", "login", "git"),
             "Error: ValueError: MCP server 'git' runs locally; it needs no sign-in.\n",
@@ -1829,11 +1801,7 @@ def test_the_name_labels_the_root_agent(
 
 @pytest.mark.parametrize(
     ("argv", "resumed"),
-    [
-        ((), ["lead"]),
-        (("--no-resume-persistent",), []),
-        (("--tools", "Read"), []),
-    ],
+    [((), ["lead"]), (("--no-resume-persistent",), []), (("--tools", "Read"), [])],
 )
 def test_resume_persistent_restarts_the_children_the_session_left_running(
     script: _Script,
@@ -3056,9 +3024,7 @@ def test_an_abbreviated_flag_is_a_setting_not_the_flag_it_abbreviates(
     assert capsys.readouterr().err == "Error: --resume-l names no setting; see /help\n"
 
 
-def test_a_hosted_session_runs_the_journal_its_terminal_picked(
-    tmp_path: Path,
-) -> None:
+def test_a_hosted_session_runs_the_journal_its_terminal_picked(tmp_path: Path) -> None:
     path = tmp_path / "picked.jsonl"
     flags = _flags("--resume", "ab", "--hosted-session", str(path))
     assert main._journal_path(flags, cwd=tmp_path, interactive=True) == path
@@ -3227,10 +3193,7 @@ def test_an_old_session_elsewhere_does_not_blur_a_prefix_unique_here(
 
 
 def test_resume_by_prefix_looks_in_every_project_next(tmp_path: Path) -> None:
-    there = _journal(
-        project_dir(tmp_path / "other") / "cd3400000000",
-        *_said("there"),
-    )
+    there = _journal(project_dir(tmp_path / "other") / "cd3400000000", *_said("there"))
     assert (
         main._journal_path(_flags("--resume", "cd"), cwd=tmp_path, interactive=False)
         == there
@@ -3920,9 +3883,7 @@ def test_records_streams_each_kind_of_event_and_drops_the_rest() -> None:
     assert main._records(
         types.ModelResponseThinkingStreamed(text="hm"),
         tools=tools,
-    ) == [
-        {"descriptor": "text/x-thinking", "content": "hm"},
-    ]
+    ) == [{"descriptor": "text/x-thinking", "content": "hm"}]
     suspended = types.ModelResponseSuspended(
         exception=RateLimitedError("spent", limit="weekly"),
         retry_at=datetime.fromtimestamp(time.time() + 30.0, UTC),
@@ -4031,9 +3992,7 @@ def test_a_detached_call_streams_its_stub_marked_then_its_result() -> None:
     ]
     assert (
         main._records(
-            types.ModelResponseCompleted(
-                outcome=Succeeded(value=reply("no calls")),
-            ),
+            types.ModelResponseCompleted(outcome=Succeeded(value=reply("no calls"))),
             tools=tools,
         )
         == []
@@ -5202,9 +5161,7 @@ def test_a_listing_exactly_at_the_cap_hides_nothing(
 def test_a_tool_label_record_is_the_tool_s_summary_in_field_order() -> None:
     read = call("Read", "c1", file_path="a.txt")
     (record,) = main._records(
-        types.ModelResponseCompleted(
-            outcome=Succeeded(value=reply(calls=[read])),
-        ),
+        types.ModelResponseCompleted(outcome=Succeeded(value=reply(calls=[read]))),
         tools={"Read": Read()},
     )
     assert record == {

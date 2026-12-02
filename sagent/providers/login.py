@@ -746,13 +746,7 @@ def _read[T, D](value: object, target: type[T], *, default: D) -> T | D:
         return default
 
 
-def _spent(
-    family: _Family,
-    account: str,
-    model: str,
-    *,
-    now: float,
-) -> Spent | None:
+def _spent(family: _Family, account: str, model: str, *, now: float) -> Spent | None:
     """Return the window keeping ``account`` from ``model`` longest; ``None`` if none."""
     marks = family.spent.get(account, ())
     live = [s for s in marks if s.until > now and s.covers(model)]

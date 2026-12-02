@@ -280,10 +280,7 @@ def test_terminal_code_inherits_terminal_background(language: str) -> None:
     console = Console(file=io.StringIO(), color_system="truecolor")
     segments = list(
         console.render(
-            TightMarkdown(
-                f"```{language}\nx = 1\n```",
-                theme=load_theme("terminal"),
-            ),
+            TightMarkdown(f"```{language}\nx = 1\n```", theme=load_theme("terminal")),
         ),
     )
     assert any("x" in segment.text for segment in segments)

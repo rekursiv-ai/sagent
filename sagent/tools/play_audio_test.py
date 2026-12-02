@@ -114,12 +114,7 @@ def test_unavailable_failing_and_unstartable_players_are_all_reported(
     )
     assert which.call_args_list == [call("aplay"), call("paplay"), call("play")]
     assert run.call_args_list == [
-        call(
-            argv,
-            capture_output=True,
-            timeout=10.0,
-            check=False,
-        )
+        call(argv, capture_output=True, timeout=10.0, check=False)
         for argv in (
             ["/players/aplay", "-q", "/sounds/ding.wav"],
             ["/players/paplay", "/sounds/ding.wav"],
@@ -127,9 +122,7 @@ def test_unavailable_failing_and_unstartable_players_are_all_reported(
     ]
 
 
-def test_a_player_that_times_out_is_reported(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_player_that_times_out_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(platform, "system", lambda: "Darwin")
     which = Mock(return_value="/players/afplay")
     run = Mock(side_effect=subprocess.TimeoutExpired("afplay", 0.05))

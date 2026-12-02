@@ -228,10 +228,7 @@ async def test_a_search_that_cannot_run_is_an_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     result = await settled(
-        Grep().call(
-            ToolContext(cwd=tmp_path),
-            {"pattern": "x", "path": "missing"},
-        ),
+        Grep().call(ToolContext(cwd=tmp_path), {"pattern": "x", "path": "missing"}),
     )
     assert result.is_error is True
     assert result.call_id == ""
@@ -447,10 +444,7 @@ async def test_grep_s_own_cap_holds_below_the_context_s(
 ) -> None:
     _capture(monkeypatch, rows=[Row(text=f"row{i:02d}") for i in range(40)])
     result = await settled(
-        Grep(max_result_chars=120).call(
-            ToolContext(cwd=tmp_path),
-            {"pattern": "r"},
-        ),
+        Grep(max_result_chars=120).call(ToolContext(cwd=tmp_path), {"pattern": "r"}),
     )
     assert result.text().endswith("to continue)")
     assert len(result.text()) <= 120

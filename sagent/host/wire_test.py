@@ -6,14 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from operator import attrgetter
-from typing import (
-    TYPE_CHECKING,
-    Final,
-    TypeAliasType,
-    cast,
-    get_args,
-    get_type_hints,
-)
+from typing import TYPE_CHECKING, Final, TypeAliasType, cast, get_args, get_type_hints
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import asyncio

@@ -355,11 +355,7 @@ def test_an_agent_solves_jobs_tasks_at_once(tmp_path: Path) -> None:
     lines = (tmp_path / "out" / "sagent" / "predictions.jsonl").read_text().splitlines()
     assert sorted(
         json_loads(s, dict[str, str | int])["instance_id"] for s in lines
-    ) == [
-        "a-0",
-        "a-1",
-        "b-0",
-    ]
+    ) == ["a-0", "a-1", "b-0"]
 
 
 def test_tasks_solved_one_at_a_time_never_meet(tmp_path: Path) -> None:
@@ -672,12 +668,7 @@ def test_grading_joins_the_docker_group_only_when_it_must(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path / "absent.sock")
-    assert cli._docker(["uvx", "a b"]) == [
-        "/usr/bin/sg",
-        "docker",
-        "-c",
-        "uvx 'a b'",
-    ]
+    assert cli._docker(["uvx", "a b"]) == ["/usr/bin/sg", "docker", "-c", "uvx 'a b'"]
     monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path)
     assert cli._docker(["uvx", "a b"]) == ["uvx", "a b"]
 
@@ -1127,13 +1118,7 @@ def test_the_bare_command_runs_the_default_agents_where_report_finds_them(
         "runner": cli._run,
     }
     assert describe.call_count == 3
-    assert (
-        describe.call_args_list
-        == [
-            ((out,), {"agents": list(cli.AGENTS)}),
-        ]
-        * 3
-    )
+    assert describe.call_args_list == [((out,), {"agents": list(cli.AGENTS)})] * 3
     assert capsys.readouterr().out == f"{out}\nthe report\n" * 3
 
 

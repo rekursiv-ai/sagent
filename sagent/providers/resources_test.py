@@ -336,9 +336,7 @@ async def test_shared_resources_open_lazily_close_in_order_and_reopen(
     assert shared.process_pool("b") is second
     assert pools.call_args_list == [call(), call()]
     servers.assert_called_once_with()
-    clients.assert_called_once_with(
-        timeout=httpx2.Timeout(600.0, connect=30.0),
-    )
+    clients.assert_called_once_with(timeout=httpx2.Timeout(600.0, connect=30.0))
     closed = Mock()
 
     def cleared() -> None:

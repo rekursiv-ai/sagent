@@ -49,9 +49,7 @@ class Cohere(OpenAICompatible):
         messages = from_plain(body["messages"], list[dict[str, object]])
         for message in messages:
             if message.get("role") == "tool":
-                message["content"] = [
-                    {"type": "text", "text": message["content"]},
-                ]
+                message["content"] = [{"type": "text", "text": message["content"]}]
             elif message.get("content") is None:
                 message.pop("content", None)
         body["messages"] = messages
@@ -97,10 +95,7 @@ class _Reader:
         elif kind in ("tool-call-start", "tool-call-delta"):
             call = from_plain(event, _CallEvent)
             translated["tool_calls"] = [
-                {
-                    **call["delta"]["message"]["tool_calls"],
-                    "index": call["index"],
-                },
+                {**call["delta"]["message"]["tool_calls"], "index": call["index"]},
             ]
         elif kind == "message-end":
             delta = from_plain(event["delta"], _EndDelta)

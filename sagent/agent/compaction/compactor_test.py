@@ -66,13 +66,7 @@ from sagent.model.exceptions import (
     RateLimitedError,
     RefusedError,
 )
-from sagent.model.scripted import (
-    Reply,
-    ScriptedModel,
-    ScriptedProvider,
-    call,
-    reply,
-)
+from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.model.token_accounting import bound, digest, stamped
 from sagent.model.types import Request, Response, TextChunk
 from sagent.runtime import types
@@ -314,12 +308,7 @@ def test_a_1m_window_compacts_at_95_percent_and_holds_5_percent_for_the_summary(
     assert 0.95 * 1_000_000 < trigger < 0.96 * 1_000_000
 
 
-def _trigger(
-    *,
-    window: int,
-    response: int = 0,
-    context: int = 0,
-) -> float:
+def _trigger(*, window: int, response: int = 0, context: int = 0) -> float:
     capability = _capability(window=window, response=response, context=context)
     agent = Mock(
         spec=Agent,
@@ -401,10 +390,7 @@ def test_the_models_chosen_size_is_a_smaller_window() -> None:
 def test_a_one_token_size_is_a_size() -> None:
     model = ScriptedProvider()["scripted"]
     agent = Mock(spec=Agent, model=model, runtime=Mock(system=()))
-    model.settings = replace(
-        model.settings,
-        context_size=model.capability.prices[1],
-    )
+    model.settings = replace(model.settings, context_size=model.capability.prices[1])
     assert SummaryCompactor(agent).trigger_tokens() == 0
 
 
@@ -443,10 +429,7 @@ def test_the_reply_may_hold_what_the_window_leaves(
         max_context_tokens=context,
         truncates_at_context=truncates,
     )
-    capability = ModelCapability(
-        model_id="scripted",
-        limits=limits,
-    )
+    capability = ModelCapability(model_id="scripted", limits=limits)
     agent = Mock(
         spec=Agent,
         model=ScriptedProvider(capability=capability)["scripted"],
@@ -487,10 +470,7 @@ def test_images_near_the_vendors_byte_ceiling_make_compaction_due(
     """Base64 sends 20 bytes as 26.7, past 80% of 32; 18 becomes 24, short."""
     capability = replace(
         _capability(),
-        limits=ModelLimits(
-            max_request_tokens=32,
-            max_request_bytes=32,
-        ),
+        limits=ModelLimits(max_request_tokens=32, max_request_bytes=32),
     )
     image = Attachment(mime_descriptor="image/png", data=b"\0" * image_bytes)
     agent = Agent(
@@ -506,9 +486,7 @@ def test_images_near_the_vendors_byte_ceiling_make_compaction_due(
     assert compactor.should_run() is due
 
 
-def test_a_window_of_unknown_size_is_never_due(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_window_of_unknown_size_is_never_due(monkeypatch: pytest.MonkeyPatch) -> None:
     agent = Mock(
         spec=Agent,
         model=ScriptedProvider(capability=_capability(window=0, response=0))[
@@ -630,9 +608,7 @@ def test_the_request_size_starts_from_the_newest_billed_reply(
 
 
 @pytest.mark.parametrize("carrier", ["user", "result"])
-def test_an_attachment_since_the_bill_counts_what_the_model_says(
-    carrier: str,
-) -> None:
+def test_an_attachment_since_the_bill_counts_what_the_model_says(carrier: str) -> None:
     model = ScriptedProvider()["scripted"]
     image = Attachment(mime_descriptor="image/png", data=b"x" * 400)
     billed = reply("ok", tokens=TokenCount(request=10))
@@ -986,10 +962,7 @@ async def test_a_refused_provider_summary_says_why_and_writes_our_own(
         capability=_capability(compaction="provider"),
     )
 
-    with caplog.at_level(
-        logging.WARNING,
-        logger="sagent.agent.compaction.compactor",
-    ):
+    with caplog.at_level(logging.WARNING, logger="sagent.agent.compaction.compactor"):
         splice = await _compact(SummaryCompactor(agent), agent, _HISTORY)
 
     assert splice.strategy == "summary"
@@ -1218,10 +1191,7 @@ async def test_a_provider_summary_that_fails_falls_back_to_bespoke(
         capability=_capability(compaction="provider"),
     )
 
-    with caplog.at_level(
-        logging.WARNING,
-        logger="sagent.agent.compaction.compactor",
-    ):
+    with caplog.at_level(logging.WARNING, logger="sagent.agent.compaction.compactor"):
         splice = await _compact(SummaryCompactor(agent), agent, _HISTORY)
 
     assert [r.summarize for r in provider.requests] == [True, False]
@@ -1253,10 +1223,7 @@ async def test_a_provider_that_returns_no_summary_falls_back_to_bespoke(
         capability=_capability(compaction="provider"),
     )
 
-    with caplog.at_level(
-        logging.WARNING,
-        logger="sagent.agent.compaction.compactor",
-    ):
+    with caplog.at_level(logging.WARNING, logger="sagent.agent.compaction.compactor"):
         splice = await _compact(SummaryCompactor(agent), agent, _HISTORY)
 
     assert [r.summarize for r in provider.requests] == [True, False]
@@ -2109,10 +2076,7 @@ async def test_a_verified_summary_is_replaced_only_by_a_better_one(
 ) -> None:
     provider, agent = _agent(tmp_path, _SUMMARY, second)
 
-    with caplog.at_level(
-        logging.WARNING,
-        logger="sagent.agent.compaction.compactor",
-    ):
+    with caplog.at_level(logging.WARNING, logger="sagent.agent.compaction.compactor"):
         splice = await _compact(
             SummaryCompactor(agent, verify_summary=True),
             agent,
@@ -2155,10 +2119,7 @@ def test_thinking_counts_toward_the_token_estimate() -> None:
     )
 
     assert (
-        _request_tokens(
-            ScriptedProvider()["scripted"],
-            (_user("go"), thought),
-        )
+        _request_tokens(ScriptedProvider()["scripted"], (_user("go"), thought))
         == (len("go") + 4 + len("ok")) // 4
     )
 
@@ -2909,11 +2870,7 @@ async def test_an_audit_that_cannot_be_had_says_why_and_preserves_history(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "first",
-    [
-        _REFUSED,
-        reply("no summary here"),
-        OverloadedError("busy", retry_after_sec=0.0),
-    ],
+    [_REFUSED, reply("no summary here"), OverloadedError("busy", retry_after_sec=0.0)],
     ids=["refused", "no-summary", "transient"],
 )
 async def test_an_audit_asked_again_may_be_answered(
@@ -3037,10 +2994,7 @@ def test_the_trigger_holds_room_for_the_prompt_a_kept_part_asks() -> None:
     full, tail, head = (
         trigger(),
         trigger(keep_recent=1),
-        trigger(
-            keep_recent=1,
-            direction="up_to",
-        ),
+        trigger(keep_recent=1, direction="up_to"),
     )
 
     assert full - tail == 4_000 // 4
@@ -3204,9 +3158,7 @@ async def test_a_turn_before_the_users_message_is_summarized(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_kept_head_also_preserves_the_unanswered_tail(
-    tmp_path: Path,
-) -> None:
+async def test_a_kept_head_also_preserves_the_unanswered_tail(tmp_path: Path) -> None:
     provider, agent = _agent(tmp_path, _SUMMARY)
     note = SystemMessage(content="a note")
     image = Attachment(mime_descriptor="image/png", data=b"png")
@@ -3310,10 +3262,7 @@ async def test_the_prompt_body_ends_where_its_additions_begin(tmp_path: Path) ->
             "<analysis>draft <summary>old</summary></analysis><summary>real</summary>",
             "Summary:\nreal",
         ),
-        (
-            "<summary>the <analysis>aside</analysis>gist</summary>",
-            "Summary:\nthe gist",
-        ),
+        ("<summary>the <analysis>aside</analysis>gist</summary>", "Summary:\nthe gist"),
         ("<summary>one\n\n\n\ntwo</summary>", "Summary:\none\n\ntwo"),
     ],
     ids=["draft-in-analysis", "analysis-in-summary", "blank-lines"],
@@ -3328,15 +3277,10 @@ def test_the_summary_is_read_past_its_analysis_and_blank_lines(
 def test_a_reply_with_no_summary_says_how_long_it_was(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    with caplog.at_level(
-        logging.WARNING,
-        logger="sagent.agent.compaction.compactor",
-    ):
+    with caplog.at_level(logging.WARNING, logger="sagent.agent.compaction.compactor"):
         assert _summary(reply("I summarized nothing.")) is None
 
-    assert caplog.messages == [
-        "compactor output has no usable <summary> (21 chars)",
-    ]
+    assert caplog.messages == ["compactor output has no usable <summary> (21 chars)"]
 
 
 def test_a_summary_said_in_parts_is_read_whole() -> None:
@@ -3354,10 +3298,7 @@ def test_a_summary_said_in_parts_is_read_whole() -> None:
 
 def test_a_calls_arguments_and_sealed_thinking_count_as_the_model_reads_them() -> None:
     turn = Response(
-        records=(
-            Thinking(encrypted="sealed"),
-            call("Read", "c1", file_path="pppp"),
-        ),
+        records=(Thinking(encrypted="sealed"), call("Read", "c1", file_path="pppp")),
         stop_reason="tool_use",
     )
 

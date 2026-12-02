@@ -57,9 +57,7 @@ async def test_cancelled_input_propagates_and_the_next_read_uses_a_new_session(
 
 
 @pytest.mark.asyncio
-async def test_closed_sign_in_input_raises_eof(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_closed_sign_in_input_raises_eof(monkeypatch: pytest.MonkeyPatch) -> None:
     eof = EOFError()
     reading = AsyncMock(side_effect=eof)
     make = Mock(return_value=Mock(prompt_async=reading))
@@ -73,9 +71,7 @@ async def test_closed_sign_in_input_raises_eof(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("headless", [True, False])
-async def test_login_flow_runs_only_the_selected_authorization(
-    headless: bool,
-) -> None:
+async def test_login_flow_runs_only_the_selected_authorization(headless: bool) -> None:
     called: list[str] = []
 
     async def browser() -> str:
@@ -273,10 +269,7 @@ def test_a_browser_command_opens_the_url_and_never_writes_to_the_terminal(
     url = "https://example.com/sign-in?x=';exit 1"
     with (
         patch.object(webbrowser, "get", return_value=command),
-        patch.object(
-            subprocess,
-            "run",
-        ) as run,
+        patch.object(subprocess, "run") as run,
     ):
         open_browser(url)
     run.assert_called_once_with(

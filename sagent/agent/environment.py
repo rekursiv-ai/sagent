@@ -18,9 +18,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-__all__ = [
-    "environment",
-]
+__all__ = ["environment"]
 
 
 def environment(cwd: Path, *, knowledge_cutoff: str | None = None) -> str:

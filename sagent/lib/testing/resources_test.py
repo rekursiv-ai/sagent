@@ -311,10 +311,7 @@ def test_call_through_a_from_imported_submodule_is_marked(
     )
     monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
     monkeypatch.delitem(sys.modules, "golden_records_pkg", raising=False)
-    monkeypatch.setattr(
-        "sagent.lib.testing.resources._CWD",
-        tmp_path / "a" / "b",
-    )
+    monkeypatch.setattr("sagent.lib.testing.resources._CWD", tmp_path / "a" / "b")
     item = _Item(test_name="test_submodule")
     item.module = type("Module", (), {"__file__": str(module)})
 
@@ -424,10 +421,7 @@ def test_unknown_resource_marker_is_rejected() -> None:
 
 def test_golden_call_graph_import_edges_are_resolved(tmp_path: Path) -> None:
     direct = tmp_path / "direct.py"
-    direct.write_text(
-        "import numerics.testing.bfb as bfb\n",
-        encoding="utf-8",
-    )
+    direct.write_text("import numerics.testing.bfb as bfb\n", encoding="utf-8")
     assert resources._function_facts(direct, "assert_anything") == (True, ())
 
     imported = tmp_path / "imported.py"
@@ -435,10 +429,10 @@ def test_golden_call_graph_import_edges_are_resolved(tmp_path: Path) -> None:
         "from numerics.testing.bfb import assert_bfb_against_golden\n",
         encoding="utf-8",
     )
-    assert resources._function_facts(
-        imported,
-        "assert_bfb_against_golden",
-    ) == (True, ())
+    assert resources._function_facts(imported, "assert_bfb_against_golden") == (
+        True,
+        (),
+    )
     aliased = tmp_path / "aliased.py"
     aliased.write_text(
         "from numerics.testing.bfb import assert_bfb_against_golden as check\n",
@@ -1143,9 +1137,7 @@ def test_expecting_a_golden_mismatch_is_a_golden(tmp_path: Path) -> None:
     assert resources._function_facts(module, "test_mismatch") == (True, ())
 
 
-def test_a_call_into_a_module_with_no_function_named_is_no_edge(
-    tmp_path: Path,
-) -> None:
+def test_a_call_into_a_module_with_no_function_named_is_no_edge(tmp_path: Path) -> None:
     module = tmp_path / "module_call_test.py"
     # ``resources`` is the one sibling every export ships beside this test.
     module.write_text(

@@ -239,10 +239,7 @@ def test_an_earlier_hook_s_event_wins_and_its_silence_lets_the_queue_through() -
 
 @pytest.mark.parametrize(
     "edge",
-    [
-        AgentIdle(),
-        types.SessionClearCompleted(outcome=Succeeded(value=None)),
-    ],
+    [AgentIdle(), types.SessionClearCompleted(outcome=Succeeded(value=None))],
 )
 def test_an_idle_or_a_finished_clear_sends_the_queue_first_then_the_deferred(
     edge: types.RuntimeEvent,
@@ -272,9 +269,7 @@ def test_other_events_send_nothing() -> None:
         Failed(exception=ValueError("x")),
     ):
         runtime.publish(ModelIdle(outcome=outcome))
-    runtime.publish(
-        types.ModelResponseCompleted(outcome=Succeeded(value=reply("x"))),
-    )
+    runtime.publish(types.ModelResponseCompleted(outcome=Succeeded(value=reply("x"))))
     assert runtime.inbox.drain_nowait() == []
 
 

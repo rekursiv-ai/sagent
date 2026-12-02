@@ -18,14 +18,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from treekle import (
-    ReadError,
-    from_plain,
-    immutable,
-    json_dumps,
-    json_loads,
-    mutable,
-)
+from treekle import ReadError, from_plain, immutable, json_dumps, json_loads, mutable
 
 from sagent.journal.types import (
     AssistantMessage,
@@ -50,10 +43,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "StreamReader",
-    "encode",
-]
+__all__ = ["StreamReader", "encode"]
 
 
 def encode(

@@ -60,11 +60,7 @@ from sagent.runtime import types
 from sagent.runtime.context import resolve_context
 from sagent.runtime.exceptions import BudgetExhaustedError, RoundLimitError
 from sagent.runtime.runtime import Compactor, Pruning, Runtime, Sizing
-from sagent.runtime.tape import (
-    ContextSplice,
-    ReferrableTapeEvent,
-    parts_model_turns,
-)
+from sagent.runtime.tape import ContextSplice, ReferrableTapeEvent, parts_model_turns
 from sagent.tools.types import Briefing, Reminding, Skipping, ToolContext
 from sagent.types import AsyncResource
 
@@ -406,12 +402,7 @@ class Agent(AsyncResource):
             await asyncio.gather(*self._closing)
             await self._close_retired()
 
-    async def send(
-        self,
-        text: str,
-        *,
-        attachments: Sequence[Attachment] = (),
-    ) -> str:
+    async def send(self, text: str, *, attachments: Sequence[Attachment] = ()) -> str:
         """Send ``text``; return the reply once the agent is idle."""
         return await self.send_until(text, attachments=attachments)
 
@@ -771,10 +762,7 @@ class RuntimeSession:
           asyncio.CancelledError: The runtime quit before it cleared.
 
         """
-        if isinstance(
-            await self._agent.runtime.ask(types.SessionClear()),
-            Cancelled,
-        ):
+        if isinstance(await self._agent.runtime.ask(types.SessionClear()), Cancelled):
             raise asyncio.CancelledError
 
     def stand(self, key: str, record: UncategorizedRecord | None) -> None:
@@ -1088,10 +1076,7 @@ class RuntimeSession:
                 self._stated_skipped is not None
                 and self._stated_skipped[0] is stated[-1]
             ):
-                last = replace(
-                    last,
-                    skipped_instruction_files=self._stated_skipped[1],
-                )
+                last = replace(last, skipped_instruction_files=self._stated_skipped[1])
             delta = _Stated(
                 user=current.user if current.user != last.user else None,
                 cwd=current.cwd if current.cwd != last.cwd else None,

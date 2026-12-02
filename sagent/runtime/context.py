@@ -167,10 +167,7 @@ def resolve_context(tape: Sequence[TapeRecord]) -> ResolvedContext:
             segments[record.ref] = (
                 []
                 if record.ref in masked
-                or isinstance(
-                    event,
-                    (SessionCompactStarted, SessionCompactCompleted),
-                )
+                or isinstance(event, (SessionCompactStarted, SessionCompactCompleted))
                 else [event]
             )
             order.append(record.ref)
@@ -197,11 +194,7 @@ def resolve_context(tape: Sequence[TapeRecord]) -> ResolvedContext:
         messages.extend(segment)
         origins.extend(ref for _ in segment)
 
-    return ResolvedContext(
-        messages=messages,
-        origins=origins,
-        version=len(tape),
-    )
+    return ResolvedContext(messages=messages, origins=origins, version=len(tape))
 
 
 def validate_context(messages: Sequence[ModelContextEvent]) -> None:

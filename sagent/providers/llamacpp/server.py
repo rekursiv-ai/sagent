@@ -49,9 +49,7 @@ else:
     httpx2 = lazy_import("httpx2")
 
 
-__all__ = [
-    "LlamaCpp",
-]
+__all__ = ["LlamaCpp"]
 
 
 class LlamaCpp(OpenAICompatible):

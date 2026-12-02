@@ -10,12 +10,7 @@ from treekle import ReadError, json_dumps, json_loads
 import httpx2
 import pytest
 
-from sagent.journal.types import (
-    AssistantMessage,
-    Attachment,
-    Thinking,
-    UserMessage,
-)
+from sagent.journal.types import AssistantMessage, Attachment, Thinking, UserMessage
 from sagent.model.exceptions import (
     AuthError,
     ContextOverflowError,
@@ -468,9 +463,7 @@ async def test_events_reuses_first_credentials_for_gate_and_request() -> None:
         ]
     assert len(events) == len(_said("Hello"))
     assert provider.issued_credentials == ["Bearer token-0"]
-    assert provider.gate_key_calls == [
-        ("default", {"authorization": "Bearer token-0"}),
-    ]
+    assert provider.gate_key_calls == [("default", {"authorization": "Bearer token-0"})]
     assert len(server.requests) == 1
     assert server.requests[0].headers["authorization"] == "Bearer token-0"
 

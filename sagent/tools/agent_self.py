@@ -47,18 +47,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sagent.agent.agent import Agent
-    from sagent.model.capability import (
-        ModelCapability,
-        ModelSettingName,
-        ModelSettings,
-    )
+    from sagent.model.capability import ModelCapability, ModelSettingName, ModelSettings
     from sagent.providers.types import Model
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "AgentSelf",
-]
+__all__ = ["AgentSelf"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -166,12 +160,7 @@ class AgentSelf:
         arguments: Mapping[str, PlainTree],
     ) -> ToolOutput[AgentSelfResult, str, str]:
         a = parse(arguments, AgentSelf.Arguments)
-        agent = target_agent(
-            self.team,
-            context=context,
-            name=self.name,
-            agent=a.agent,
-        )
+        agent = target_agent(self.team, context=context, name=self.name, agent=a.agent)
         label = agent.runtime.tool_context.label
         model = await self._model(agent, a)
         target = model if model is not None else agent.model

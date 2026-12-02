@@ -20,9 +20,7 @@ if TYPE_CHECKING:
     from sagent.settings.types import HasSettings, Setting
 
 
-__all__ = [
-    "harvest",
-]
+__all__ = ["harvest"]
 
 
 def harvest(owners: Sequence[tuple[tuple[str, ...], HasSettings]]) -> list[Setting]:

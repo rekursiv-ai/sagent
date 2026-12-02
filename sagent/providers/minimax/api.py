@@ -23,9 +23,7 @@ if TYPE_CHECKING:
     from sagent.providers.openai.compat import OpenAIModel
 
 
-__all__ = [
-    "MiniMax",
-]
+__all__ = ["MiniMax"]
 
 
 class MiniMax(OpenAICompatible):

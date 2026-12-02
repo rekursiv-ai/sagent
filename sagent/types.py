@@ -15,10 +15,7 @@ from __future__ import annotations
 from typing import Protocol, Self
 
 
-__all__ = [
-    "AsyncResource",
-    "Resource",
-]
+__all__ = ["AsyncResource", "Resource"]
 
 
 class Resource(Protocol):

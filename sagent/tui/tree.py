@@ -46,13 +46,7 @@ if TYPE_CHECKING:
     from sagent.tui.theme import Theme
 
 
-__all__ = [
-    "Lineage",
-    "Row",
-    "pick",
-    "render",
-    "rows",
-]
+__all__ = ["Lineage", "Row", "pick", "render", "rows"]
 
 
 class Lineage(Protocol):
@@ -167,9 +161,7 @@ async def pick(
         full_screen=True,
         style=(theme or load_theme()).prompt_style(),
     )
-    redraw = asyncio.create_task(
-        repaint_on_change(app.invalidate, screen.text),
-    )
+    redraw = asyncio.create_task(repaint_on_change(app.invalidate, screen.text))
     try:
         return await app.run_async()
     finally:
@@ -306,11 +298,4 @@ def _walk(
                     call_id=call_id,
                 ),
             )
-        _walk(
-            team,
-            under,
-            label,
-            lead=below,
-            focused=focused,
-            out=out,
-        )
+        _walk(team, under, label, lead=below, focused=focused, out=out)

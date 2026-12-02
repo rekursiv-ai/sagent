@@ -38,9 +38,7 @@ if TYPE_CHECKING:
     from sagent.providers.types import ProviderResources
 
 
-__all__ = [
-    "OpenAISub",
-]
+__all__ = ["OpenAISub"]
 
 
 class OpenAISub(OpenAI):
@@ -151,11 +149,7 @@ class OpenAISub(OpenAI):
         return headers
 
     @override
-    def answered(
-        self,
-        sent: Mapping[str, str],
-        received: Mapping[str, str],
-    ) -> None:
+    def answered(self, sent: Mapping[str, str], received: Mapping[str, str]) -> None:
         state = received.get("x-codex-turn-state", "")
         if state and "session-id" in sent:
             metadata = json_loads(sent["x-codex-turn-metadata"], _TurnMetadata)

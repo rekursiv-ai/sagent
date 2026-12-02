@@ -38,32 +38,13 @@ __all__ = [
 ]
 
 
-type ThinkingEffort = Literal[
-    "none",
-    "min",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-]
+type ThinkingEffort = Literal["none", "min", "low", "medium", "high", "xhigh", "max"]
 
-type ThinkingBudget = Literal[
-    "none",
-    "auto",
-    "fixed",
-]
+type ThinkingBudget = Literal["none", "auto", "fixed"]
 
-type ThinkingOutput = Literal[
-    "none",
-    "text",
-    "redacted",
-]
+type ThinkingOutput = Literal["none", "text", "redacted"]
 
-type Compaction = Literal[
-    "bespoke",
-    "provider",
-]
+type Compaction = Literal["bespoke", "provider"]
 """Who summarizes a full context: sagent's own prompt, or the vendor's API."""
 
 type ModelSettingName = Literal[
@@ -77,18 +58,9 @@ type ModelSettingName = Literal[
 ]
 """A ``ModelSettings`` field a model offers a choice of."""
 
-type SummaryKind = Literal[
-    "none",
-    "auto",
-    "concise",
-    "detailed",
-]
+type SummaryKind = Literal["none", "auto", "concise", "detailed"]
 
-type Permission = Literal[
-    "ask",
-    "accept_edits",
-    "bypass",
-]
+type Permission = Literal["ask", "accept_edits", "bypass"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -366,12 +338,7 @@ class ModelCapability:
             settings = settings.with_value(name, value)
         return self._settled(settings, chosen=choices.keys())
 
-    def fit(
-        self,
-        settings: ModelSettings,
-        *,
-        was: ModelCapability,
-    ) -> ModelSettings:
+    def fit(self, settings: ModelSettings, *, was: ModelCapability) -> ModelSettings:
         """Return ``settings`` as this model takes them.
 
         Each choice this model offers is kept, the rest are its defaults; what

@@ -123,12 +123,7 @@ async def test_forwarding_uses_the_callers_session(
     }
     await settled(tool.call(context, arguments))
     assert calls.seen == [
-        {
-            **arguments,
-            "mode": None,
-            "restart": False,
-            "session": context.fetch_session,
-        },
+        {**arguments, "mode": None, "restart": False, "session": context.fetch_session},
     ]
 
 
@@ -281,10 +276,7 @@ async def test_mode_control_forwards_without_owning_lifecycle(
     calls.result = BrowserResult(mode=mode, restarted=restart)
     context = ToolContext()
     result = await settled(
-        tool.call(
-            context,
-            {"action": "mode", "mode": mode, "restart": restart},
-        ),
+        tool.call(context, {"action": "mode", "mode": mode, "restart": restart}),
     )
     body = json_loads(result.text(), dict[str, object])
     assert body["mode"] == mode

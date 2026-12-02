@@ -11,11 +11,7 @@ from wesearch.fetch.gate import FileGate
 
 import pytest
 
-from sagent.model.exceptions import (
-    OverloadedError,
-    RateLimitedError,
-    RetryableError,
-)
+from sagent.model.exceptions import OverloadedError, RateLimitedError, RetryableError
 from sagent.providers import retry
 from sagent.providers.retry import account_key, observed, retried
 from sagent.providers.types import UsageWindow

@@ -713,9 +713,7 @@ _AUTOGROUPS: Final = pytest.mark.skipif(
 
 @_AUTOGROUPS
 @pytest.mark.asyncio
-async def test_a_niced_group_lowers_its_session_s_autogroup(
-    started: list[int],
-) -> None:
+async def test_a_niced_group_lowers_its_session_s_autogroup(started: list[int]) -> None:
     """The kernel takes one such change per 100ms system-wide: another may win."""
     seen: list[str] = []
     async with asyncio.timeout(3):

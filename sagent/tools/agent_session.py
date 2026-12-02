@@ -81,9 +81,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "AgentSession",
-]
+__all__ = ["AgentSession"]
 
 
 type Action = Literal[
@@ -263,10 +261,7 @@ class AgentSession:
             raise ValueError("This agent has no compactor.")
         if a.style is not None:
             compactor.style = a.style
-        compact = types.SessionCompact(
-            sender=context.label,
-            summary_must_keep=a.prompt,
-        )
+        compact = types.SessionCompact(sender=context.label, summary_must_keep=a.prompt)
         if own:
             agent.runtime.push_after(calling, compact)
             reply = f"Compaction queued ({compactor.style})."

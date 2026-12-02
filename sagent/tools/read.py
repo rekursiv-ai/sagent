@@ -57,9 +57,7 @@ else:
     pdfium = lazy_import("pypdfium2")
 
 
-__all__ = [
-    "Read",
-]
+__all__ = ["Read"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -18,10 +18,7 @@ from __future__ import annotations
 from sagent.runtime.exceptions import UserFacingError
 
 
-__all__ = [
-    "HelpRequestedError",
-    "SettingError",
-]
+__all__ = ["HelpRequestedError", "SettingError"]
 
 
 class SettingError(UserFacingError, ValueError):

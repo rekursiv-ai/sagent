@@ -31,9 +31,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import itertools
 
-from sagent.journal.types import (
-    ModelIdle,
-)
+from sagent.journal.types import ModelIdle
 from sagent.tools.display import ToolDisplay
 
 

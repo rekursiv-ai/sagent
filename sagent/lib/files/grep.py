@@ -442,12 +442,7 @@ def _rows(lines: Iterable[bytes], *, query: Query) -> Iterator[Row]:
 
 
 # ``--column`` implies ``-n`` and counts 1-based bytes of the printed UTF-8 line.
-def _content_row(
-    line: bytes,
-    *,
-    cut: int,
-    query: Query,
-) -> tuple[str, int, Row]:
+def _content_row(line: bytes, *, cut: int, query: Query) -> tuple[str, int, Row]:
     """Split a content row into its file, line number, and :class:`Row`."""
     marker = line[cut : cut + 1]
     number, _, rest = line[cut + 1 :].partition(marker)

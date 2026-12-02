@@ -24,19 +24,10 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-__all__ = [
-    "DisplaySpec",
-    "Elided",
-    "Overflow",
-    "ToolDisplay",
-    "override",
-]
+__all__ = ["DisplaySpec", "Elided", "Overflow", "ToolDisplay", "override"]
 
 
-type Overflow = Literal[
-    "fold",
-    "ellipsis",
-]
+type Overflow = Literal["fold", "ellipsis"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

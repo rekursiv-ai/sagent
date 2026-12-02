@@ -44,11 +44,7 @@ def target_agent(
     if (
         label != context.label
         and not reading
-        and label
-        not in team.resolve(
-            "descendants",
-            by=context.label,
-        )
+        and label not in team.resolve("descendants", by=context.label)
     ):
         raise ValueError("Mutations require self or a descendant.")
     if label not in team:

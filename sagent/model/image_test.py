@@ -223,10 +223,7 @@ def test_a_cmyk_image_is_resampled_in_rgb() -> None:
     assert shrink(out.getvalue(), max_edge_px=10, max_bytes=0)[0] == expected
 
 
-@pytest.mark.parametrize(
-    ("max_bytes", "edge"),
-    [(600, 26), (1_500, 42), (3_000, 58)],
-)
+@pytest.mark.parametrize(("max_bytes", "edge"), [(600, 26), (1_500, 42), (3_000, 58)])
 def test_the_byte_limit_is_met_from_the_square_root_of_its_ratio(
     max_bytes: int,
     edge: int,

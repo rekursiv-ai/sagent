@@ -94,9 +94,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "AgentSpawn",
-]
+__all__ = ["AgentSpawn"]
 
 
 # The owners of slash settings: ``/<label>.<setting>`` must not read as one of them.
@@ -293,9 +291,7 @@ class AgentSpawn:
         if a.label and a.label in self.team:
             raise ValueError(f"An agent is already labelled {a.label!r}.")
         if a.label in _TAKEN:
-            raise ValueError(
-                f"{a.label!r} is reserved: {', '.join(sorted(_TAKEN))}.",
-            )
+            raise ValueError(f"{a.label!r} is reserved: {', '.join(sorted(_TAKEN))}.")
         label = a.label or self.team.child_label(parent_label)
         allowed = _allowed(parent, a.tools)
         model = await self._model(

@@ -36,11 +36,7 @@ from typing import TYPE_CHECKING, Final, Literal
 import asyncio
 import functools
 
-from sagent.journal.types import (
-    AgentIdle,
-    Attachment,
-    UserMessage,
-)
+from sagent.journal.types import AgentIdle, Attachment, UserMessage
 from sagent.runtime import types
 
 
@@ -222,10 +218,7 @@ class Panes:
         return True
 
 
-type Pane = Literal[
-    "queue",
-    "deferred",
-]
+type Pane = Literal["queue", "deferred"]
 
 
 @dataclass(slots=True, kw_only=True)

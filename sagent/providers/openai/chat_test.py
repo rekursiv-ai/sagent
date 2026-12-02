@@ -139,19 +139,13 @@ def test_encode_merges_the_models_records_into_one_assistant_message() -> None:
         ToolMessage(
             call_id="toolu_a",
             state="done",
-            stdout=(
-                "x = 1",
-                image,
-            ),
+            stdout=("x = 1", image),
             result=UncategorizedToolResult(),
         ),
         ToolMessage(
             call_id="toolu_b",
             state="done",
-            stdout=(
-                "gone",
-                image,
-            ),
+            stdout=("gone", image),
             result=UncategorizedToolResult(exit_code=1),
         ),
         Thinking(content="hmm"),
@@ -573,10 +567,7 @@ def test_a_results_images_follow_its_run_of_results() -> None:
         ToolMessage(
             call_id="a",
             state="done",
-            stdout=(
-                "1",
-                image,
-            ),
+            stdout=("1", image),
             result=UncategorizedToolResult(),
         ),
         AssistantMessage(content="next"),
@@ -584,10 +575,7 @@ def test_a_results_images_follow_its_run_of_results() -> None:
         ToolMessage(
             call_id="b",
             state="done",
-            stdout=(
-                "2",
-                image,
-            ),
+            stdout=("2", image),
             result=UncategorizedToolResult(),
         ),
         UserMessage(content="and"),
@@ -595,10 +583,7 @@ def test_a_results_images_follow_its_run_of_results() -> None:
         ToolMessage(
             call_id="z",
             state="done",
-            stdout=(
-                "3",
-                image,
-            ),
+            stdout=("3", image),
             result=UncategorizedToolResult(),
         ),
     )

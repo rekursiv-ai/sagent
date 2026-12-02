@@ -26,14 +26,7 @@ import math
 import re
 import uuid
 
-from treekle import (
-    ReadError,
-    from_plain,
-    immutable,
-    json_dumps,
-    json_loads,
-    mutable,
-)
+from treekle import ReadError, from_plain, immutable, json_dumps, json_loads, mutable
 
 from sagent.journal.types import (
     AgentMessage,
@@ -67,11 +60,7 @@ if TYPE_CHECKING:
     from treekle import MutablePlainTree, PlainTree
 
     from sagent.journal.types import Attachment, SessionRecord
-    from sagent.model.capability import (
-        ModelCapability,
-        ModelLimits,
-        ModelSettings,
-    )
+    from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
     from sagent.model.types import Request
 
 
@@ -755,9 +744,7 @@ def _thinking(
     )
     if settings.thinking_budget == "none" and not leveled:
         return None
-    config: dict[str, object] = {
-        "includeThoughts": settings.thinking_output == "text",
-    }
+    config: dict[str, object] = {"includeThoughts": settings.thinking_output == "text"}
     effort = settings.thinking_effort
     # A row offering only ``none`` takes no effort, so nothing is said about it.
     if capability.thinking_effort == frozenset({"none"}):

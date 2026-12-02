@@ -96,19 +96,12 @@ async def test_a_tool_s_own_detach_wins_over_the_default_until_given_up() -> Non
     assert runtime.wake_schedules.per_tool.get(
         "Bash",
         runtime.wake_schedules.default,
-    ) == WakeSchedule(
-        first_gap_sec=1.0,
-        gap_growth=0.0,
-        max_gap_sec=5.0,
-    )
+    ) == WakeSchedule(first_gap_sec=1.0, gap_growth=0.0, max_gap_sec=5.0)
     assert await bash.apply("default") == "default"
     assert runtime.wake_schedules.per_tool.get(
         "Bash",
         runtime.wake_schedules.default,
-    ) == WakeSchedule(
-        first_gap_sec=30.0,
-        max_gap_sec=600.0,
-    )
+    ) == WakeSchedule(first_gap_sec=30.0, max_gap_sec=600.0)
 
 
 @pytest.mark.asyncio

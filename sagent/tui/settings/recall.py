@@ -18,9 +18,7 @@ from sagent.tools.recall import Recall
 from sagent.tools.types import Tool
 
 
-__all__ = [
-    "RecallSettings",
-]
+__all__ = ["RecallSettings"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

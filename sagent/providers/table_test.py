@@ -28,13 +28,7 @@ from sagent.providers import (
     anthropic,
     table as provider_table,
 )
-from sagent.providers.table import (
-    HasModels,
-    ModelTable,
-    ModelTags,
-    models,
-    tag_words,
-)
+from sagent.providers.table import HasModels, ModelTable, ModelTags, models, tag_words
 
 
 if TYPE_CHECKING:
@@ -574,10 +568,7 @@ def _write(
     extra: Mapping[str, object] = MappingProxyType({}),
 ) -> Path:
     """Write a catalog whose reference supplies one window and every axis."""
-    reference = {
-        "limits": {"max_request_tokens": 1000},
-        "thinking": _THINKING,
-    }
+    reference = {"limits": {"max_request_tokens": 1000}, "thinking": _THINKING}
     served = {"sends": list(model_setting_names()), **vendor}
     document = {
         "reference": reference,
@@ -840,10 +831,11 @@ providers:
             cache_read=0.1,
             tokens_per_unit=1000,
         ),
-        PriceCondition(
-            service_tier="priority",
-            token_size_range=(0, 101),
-        ): TokenPrice(request=2.0, response=4.0, cache_read=0.2),
+        PriceCondition(service_tier="priority", token_size_range=(0, 101)): TokenPrice(
+            request=2.0,
+            response=4.0,
+            cache_read=0.2,
+        ),
         PriceCondition(
             service_tier="priority",
             token_size_range=(101, math.inf),
@@ -1996,10 +1988,7 @@ def test_user_catalog_replaces_models_prices_and_settings(
         ),
         extra={
             "providers": {
-                section: {
-                    "sends": ["thinking_effort"],
-                    "roles": {"default": model_id},
-                },
+                section: {"sends": ["thinking_effort"], "roles": {"default": model_id}},
                 "unused": {"sends": []},
             },
         },
@@ -2024,10 +2013,7 @@ def test_user_catalog_replaces_models_prices_and_settings(
     [
         ("models: []\nmodels: []", "given twice"),
         ("models: []\nproviders: {other: {sends: []}}", "no section 'anthropic-cli'"),
-        (
-            "models: []\nproviders: {anthropic-cli: {}}",
-            "does not say what it sends",
-        ),
+        ("models: []\nproviders: {anthropic-cli: {}}", "does not say what it sends"),
     ],
 )
 def test_invalid_user_catalog_raises_instead_of_using_shipped_models(

@@ -56,9 +56,7 @@ if TYPE_CHECKING:
     from sagent.providers.types import Model
 
 
-__all__ = [
-    "AgentModel",
-]
+__all__ = ["AgentModel"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -247,10 +245,7 @@ class AgentModel:
 
     def _context_value(self) -> str:
         size = self.agent.model.settings.context_size
-        return _marked(
-            size.display_name,
-            default=size == self._fresh().context_size,
-        )
+        return _marked(size.display_name, default=size == self._fresh().context_size)
 
     def _accounts(self) -> tuple[str, ...]:
         """Return ``default``, then each login this provider keeps and the one in use."""
@@ -331,13 +326,7 @@ class AgentModel:
 
     # ``default`` is a fresh model's; an effort or a tier reads as its tag does
     # in a model line, ``highthink`` and ``fast`` too.
-    def _picked(
-        self,
-        field: ModelSettingName,
-        typed: str,
-        *,
-        closest: bool,
-    ) -> object:
+    def _picked(self, field: ModelSettingName, typed: str, *, closest: bool) -> object:
         """Return the value ``typed`` names on ``field``."""
         word = typed.strip().lower()
         if word == "default":

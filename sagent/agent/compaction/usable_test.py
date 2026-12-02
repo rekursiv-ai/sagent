@@ -11,11 +11,7 @@ import logging
 import pytest
 
 from sagent.agent.compaction.usable import UnusableReplyError, usable
-from sagent.model.exceptions import (
-    ContextOverflowError,
-    OverloadedError,
-    RefusedError,
-)
+from sagent.model.exceptions import ContextOverflowError, OverloadedError, RefusedError
 from sagent.model.scripted import reply
 from sagent.model.types import Response
 

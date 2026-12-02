@@ -486,11 +486,7 @@ def test_signed_thinking_returns_with_its_signature_and_sealed_stays_sealed() ->
         # OpenAI's Responses API seals its reasoning beside its reasoning id.
         Thinking(encrypted="gAAAA-openai", reasoning_id="rs_1"),
         Thinking(encrypted="gAAAA-codex", reasoning_id=""),
-        Thinking(
-            content="visible",
-            encrypted="gAAAA-openai",
-            reasoning_id="rs_2",
-        ),
+        Thinking(content="visible", encrypted="gAAAA-openai", reasoning_id="rs_2"),
     ],
 )
 def test_reasoning_anthropic_did_not_sign_is_left_out(thinking: Thinking) -> None:
@@ -715,11 +711,7 @@ def test_old_thinking_is_kept_while_the_cache_holds_it() -> None:
         "edits": [{"type": "clear_thinking_20251015", "keep": "all"}],
     }
     assert "context-management-2025-06-27" in betas
-    body, _ = _encode(
-        [UserMessage(content="q")],
-        settings=settings,
-        cache_expired=True,
-    )
+    body, _ = _encode([UserMessage(content="q")], settings=settings, cache_expired=True)
     assert body["context_management"] == {
         "edits": [
             {
@@ -1489,13 +1481,7 @@ def test_rejected_credentials_are_an_auth_error(status: int, kind: str) -> None:
 
 @pytest.mark.parametrize(
     ("retry_after", "wait_sec"),
-    [
-        ("7", 7.0),
-        ("30", 30.0),
-        ("-3", 0.0),
-        ("999999", 691_200.0),
-        ("soon", 0.0),
-    ],
+    [("7", 7.0), ("30", 30.0), ("-3", 0.0), ("999999", 691_200.0), ("soon", 0.0)],
 )
 def test_a_rate_limit_waits_as_advised(retry_after: str, wait_sec: float) -> None:
     error = wire.to_exception(
@@ -1636,11 +1622,7 @@ def test_the_unified_reset_is_a_wait_only_for_a_rate_limit(
     assert isinstance(busy, OverloadedError)
     assert busy.retry_after_sec == 0.0
     # A spent weekly window resets days away; the wait is the whole of it.
-    for reset, wait_sec in (
-        ("900", 0.0),
-        ("260200", 259_200.0),
-        ("999999", 691_200.0),
-    ):
+    for reset, wait_sec in (("900", 0.0), ("260200", 259_200.0), ("999999", 691_200.0)):
         clamped = wire.to_exception(
             429,
             body="limit",

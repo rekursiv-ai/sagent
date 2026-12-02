@@ -25,9 +25,7 @@ if TYPE_CHECKING:
     from sagent.tools.display import ToolDisplay
 
 
-__all__ = [
-    "ToolDisplaySettings",
-]
+__all__ = ["ToolDisplaySettings"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

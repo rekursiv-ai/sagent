@@ -129,10 +129,7 @@ def test_the_platform_and_os_lines_name_this_machine(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("shell", "line"),
-    [
-        ("/usr/bin/bash", "Shell: bash"),
-        ("/bin/zsh", "Shell: /bin/zsh"),
-    ],
+    [("/usr/bin/bash", "Shell: bash"), ("/bin/zsh", "Shell: /bin/zsh")],
 )
 def test_the_shell_is_bash_by_name_or_else_its_path(
     tmp_path: Path,

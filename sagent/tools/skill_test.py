@@ -80,10 +80,7 @@ def loads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
 # Executed under its own name, so ``sagent.tools.skill`` and the classes the
 # other tests imported from it stay the ones they compare against.
-def _fresh(
-    monkeypatch: pytest.MonkeyPatch,
-    module: ModuleType,
-) -> Mapping[str, object]:
+def _fresh(monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> Mapping[str, object]:
     """Return ``module``'s namespace, run again from its file as a separate module."""
     name = f"{module.__name__}_fresh"
     spec = util.spec_from_file_location(name, module.__file__ or "")
@@ -220,10 +217,7 @@ def test_a_skill_named_by_its_directory_when_frontmatter_omits_it(
     assert _names(Skill(user_dir=tmp_path / "u").discover(tmp_path)) == ["from-dir"]
 
 
-@pytest.mark.parametrize(
-    "name",
-    ["Bad!Name", "-leading-dash", "UPPER", "a" * 65],
-)
+@pytest.mark.parametrize("name", ["Bad!Name", "-leading-dash", "UPPER", "a" * 65])
 def test_an_invalid_name_is_skipped_with_a_warning(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -405,10 +399,7 @@ def test_a_link_back_up_the_tree_is_entered_once(tmp_path: Path) -> None:
     (root / "again").symlink_to(root / "trax")
     _write(tmp_path, "zeta", name="zeta")
     # ``again`` sorts before ``trax`` and ``zeta``: a link passed over ends nothing.
-    assert _names(Skill(user_dir=tmp_path / "u").discover(tmp_path)) == [
-        "trax",
-        "zeta",
-    ]
+    assert _names(Skill(user_dir=tmp_path / "u").discover(tmp_path)) == ["trax", "zeta"]
 
 
 def test_a_user_dir_linked_to_a_project_dir_lists_its_skills_once(
@@ -642,10 +633,7 @@ async def test_an_unknown_skill_raises_naming_those_available(
         # A prefix of a real name, so only an exact match may load.
         await (
             Skill(user_dir=tmp_path / "u")
-            .call(
-                ToolContext(cwd=tmp_path),
-                {"skill": "bet"},
-            )
+            .call(ToolContext(cwd=tmp_path), {"skill": "bet"})
             .result
         )
 

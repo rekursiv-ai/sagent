@@ -13,11 +13,7 @@ import pytest
 from sagent.agent.agent import Agent
 from sagent.agent.compaction.compactor import SummaryCompactor
 from sagent.agent.team import Team
-from sagent.journal.types import (
-    ToolMessage,
-    UncategorizedToolResult,
-    UserMessage,
-)
+from sagent.journal.types import ToolMessage, UncategorizedToolResult, UserMessage
 from sagent.model.capability import ModelCapability
 from sagent.model.scripted import ScriptedModel, ScriptedProvider, call, reply
 from sagent.providers.catalog import ModelCatalog
@@ -109,10 +105,7 @@ async def test_session_reads_reach_any_team_member(
         "text": "words",
     }
     result = await settled(
-        session.call(
-            ToolContext(cwd=tmp_path / "grand", label="grand"),
-            arguments,
-        ),
+        session.call(ToolContext(cwd=tmp_path / "grand", label="grand"), arguments),
     )
     # ``parent`` is resolved as ``grand`` sees it: its parent is ``child``.
     assert f"{'child' if target == 'parent' else target}'s words" in result.text()

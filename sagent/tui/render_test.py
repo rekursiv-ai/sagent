@@ -63,13 +63,7 @@ from sagent.tools.read import Read
 from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
 from sagent.tools.write import Write
 from sagent.tui.recording import RecordingPrinter
-from sagent.tui.render import (
-    Scrollback,
-    call_header,
-    error_text,
-    show_result,
-    stamped,
-)
+from sagent.tui.render import Scrollback, call_header, error_text, show_result, stamped
 from sagent.tui.types import CommandOutput, Header, Printer
 
 
@@ -179,9 +173,7 @@ def test_a_turn_that_stopped_is_noted_and_a_call_that_ended_or_a_halt_asked_is_n
     render(types.ModelResponseTextStreamed(text="partial"))
     render(types.ModelResponseCompleted(outcome=Cancelled()))
     render(types.ModelResponseTextStreamed(text="more"))
-    render(
-        types.ModelResponseCompleted(outcome=Failed(exception=ValueError("x"))),
-    )
+    render(types.ModelResponseCompleted(outcome=Failed(exception=ValueError("x"))))
     assert printer.printed == [("markdown", "partial"), ("markdown", "more")]
     render(ModelIdle(outcome=Cancelled()))
     assert printer.printed[2:] == [("note", "[interrupted]")]
@@ -464,9 +456,7 @@ def _context_put_in_force(
     skipped: tuple[Path, ...],
 ) -> types.SessionContextUpdateCompleted:
     return types.SessionContextUpdateCompleted(
-        outcome=Succeeded(
-            value=SessionContext(skipped_instruction_files=skipped),
-        ),
+        outcome=Succeeded(value=SessionContext(skipped_instruction_files=skipped)),
     )
 
 
@@ -486,8 +476,7 @@ def test_a_note_that_drives_the_model_is_shown_as_the_model_read_it() -> None:
     render(types.ModelResponseTextStreamed(text="held"))
     render(
         SystemMessage(
-            content="[talk t1 still running after 15s]\none",
-            subtype="nudge",
+            content="[talk t1 still running after 15s]\none", subtype="nudge"
         ),
     )
     assert printer.printed == [
@@ -702,18 +691,10 @@ def test_a_child_s_failures_messages_and_suspensions_are_labelled(
     failed = Failed(exception=ValueError("x"))
     # A call of its that failed is its own business: its turn may go on.
     render(
-        types.ChildEvent(
-            label="c",
-            event=types.ModelResponseCompleted(outcome=failed),
-        ),
+        types.ChildEvent(label="c", event=types.ModelResponseCompleted(outcome=failed)),
     )
     render(types.ChildEvent(label="c", event=ModelIdle(outcome=failed)))
-    render(
-        types.ChildEvent(
-            label="c",
-            event=AgentMessage(sender="me", content="hi"),
-        ),
-    )
+    render(types.ChildEvent(label="c", event=AgentMessage(sender="me", content="hi")))
     render(types.ChildEvent(label="c", event=AgentMessage()))
     suspended = types.ModelResponseSuspended(
         exception=RateLimitedError("spent", limit="weekly"),
@@ -764,9 +745,7 @@ def test_a_spawn_s_result_says_what_its_child_used(
 ) -> None:
     render, printer = _renderer()
     render(_turn(call("AgentSpawn", "1", prompt="go")))
-    render(
-        ToolMessage(call_id="1", state="done", stdout=("said",), result=spawned),
-    )
+    render(ToolMessage(call_id="1", state="done", stdout=("said",), result=spawned))
     assert printer.printed[-1] == ("note", note)
 
 
@@ -783,9 +762,7 @@ def test_a_spawn_with_no_finished_child_says_nothing_of_one(
 ) -> None:
     render, printer = _renderer()
     render(_turn(call("AgentSpawn", "1", prompt="go")))
-    render(
-        ToolMessage(call_id="1", state="done", stdout=("said",), result=spawned),
-    )
+    render(ToolMessage(call_id="1", state="done", stdout=("said",), result=spawned))
     assert [kind for kind, _ in printer.printed if kind == "note"] == []
 
 
@@ -835,9 +812,7 @@ def test_a_call_prints_when_it_starts_before_any_result() -> None:
         (
             types.ChildEvent(
                 label="kid",
-                event=ModelIdle(
-                    outcome=Failed(exception=ValueError("x")),
-                ),
+                event=ModelIdle(outcome=Failed(exception=ValueError("x"))),
             ),
             ("error", "kid: ValueError: x"),
         ),

@@ -17,12 +17,7 @@ import pytest
 
 from sagent.journal import legacy_journal, projects
 from sagent.journal.jsonl import JsonlJournal
-from sagent.journal.legacy_journal import (
-    convert,
-    find_old,
-    is_legacy,
-    upgrade,
-)
+from sagent.journal.legacy_journal import convert, find_old, is_legacy, upgrade
 from sagent.journal.types import (
     AgentMessage,
     AgentSpawnResult,
@@ -119,10 +114,7 @@ def _history(path: Path) -> tuple[SessionRecord, ...]:
 def _texts(path: Path) -> list[str]:
     return [
         r.content or ""
-        if isinstance(
-            r,
-            UserMessage | AssistantMessage | AgentMessage | SystemMessage,
-        )
+        if isinstance(r, UserMessage | AssistantMessage | AgentMessage | SystemMessage)
         else r.text()
         if isinstance(r, ToolMessage)
         else f"call {r.call_id}"
@@ -232,11 +224,7 @@ def test_a_summary_hides_what_it_replaced(tmp_path: Path) -> None:
     assert _texts(path) == ["summary", "after"]
 
 
-def _cut(
-    n: int,
-    hide: tuple[int, int] | None,
-    *said: str,
-) -> dict[str, PlainTree]:
+def _cut(n: int, hide: tuple[int, int] | None, *said: str) -> dict[str, PlainTree]:
     """Return a splice at ``n`` hiding ``hide`` inclusive and showing ``said``."""
     return {
         "kind": "context_splice",
@@ -258,11 +246,7 @@ def _cut(
             ("later-real",),
             (),
         ),
-        (
-            (_user(0, "a"), _user(0, "a-dup"), _cut(1, (0, 10))),
-            (),
-            ("a-dup",),
-        ),
+        ((_user(0, "a"), _user(0, "a-dup"), _cut(1, (0, 10))), (), ("a-dup",)),
         (
             (
                 _user(0, "real"),
@@ -289,20 +273,11 @@ def _cut(
             (),
         ),
         (
-            (
-                _user(0, "a"),
-                _user(0, "dup"),
-                _user(1, "b"),
-                _cut(1, (0, 0), "summary"),
-            ),
+            (_user(0, "a"), _user(0, "dup"), _user(1, "b"), _cut(1, (0, 0), "summary")),
             ("summary",),
             ("dup",),
         ),
-        (
-            (_user(0, "first"), _user(0, "second")),
-            ("first", "second"),
-            (),
-        ),
+        ((_user(0, "first"), _user(0, "second")), ("first", "second"), ()),
     ],
     ids=[
         "relocated-record-does-not-land-inside-an-existing-mask",
@@ -735,11 +710,7 @@ def test_a_mask_in_another_session_hides_nothing_here(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "bad",
-    [
-        [_ref(0), {"ordinal": 0}],
-        [{"ordinal": 0}, _ref(0)],
-        [_ref(0)],
-    ],
+    [[_ref(0), {"ordinal": 0}], [{"ordinal": 0}, _ref(0)], [_ref(0)]],
 )
 def test_a_malformed_range_is_skipped_and_those_after_it_kept(
     tmp_path: Path,
@@ -1487,10 +1458,7 @@ def test_a_role_session_reads_like_history() -> None:
     ]
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [(3, 3), (True, None), ("3", None)],
-)
+@pytest.mark.parametrize(("raw", "expected"), [(3, 3), (True, None), ("3", None)])
 def test_an_int_is_an_int_and_never_a_bool(
     raw: PlainTree,
     expected: int | None,

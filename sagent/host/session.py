@@ -80,10 +80,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "main",
-    "serve",
-]
+__all__ = ["main", "serve"]
 
 
 logger = logging.getLogger(__name__)

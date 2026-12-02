@@ -55,20 +55,13 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Skill",
-    "SkillInfo",
-]
+__all__ = ["Skill", "SkillInfo"]
 
 
 logger = logging.getLogger(__name__)
 
 
-type Source = Literal[
-    "project",
-    "user",
-    "builtin",
-]
+type Source = Literal["project", "user", "builtin"]
 
 
 type _Stamp = tuple[int, int, int, int] | None
@@ -328,11 +321,7 @@ def _subdirs(directory: Path) -> list[Path]:
         return []
 
 
-def _load(
-    directory: Path,
-    source: Source,
-    skipped: list[Path],
-) -> SkillInfo | None:
+def _load(directory: Path, source: Source, skipped: list[Path]) -> SkillInfo | None:
     """Return the skill ``directory/SKILL.md`` holds; ``None`` for none or a bad one."""
     path = directory / "SKILL.md"
     try:

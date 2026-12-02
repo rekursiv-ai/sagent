@@ -173,10 +173,4 @@ def _validate(
     elif isinstance(node, yaml.SequenceNode):
         children = node.value
     for child in children:
-        _validate(
-            child,
-            loader=loader,
-            where=where,
-            string_keys=string_keys,
-            seen=seen,
-        )
+        _validate(child, loader=loader, where=where, string_keys=string_keys, seen=seen)

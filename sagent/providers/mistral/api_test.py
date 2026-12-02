@@ -67,10 +67,7 @@ def test_mixed_thinking_and_text_streams_both_chunks() -> None:
                 },
             ],
         },
-    ) == (
-        TextChunk(text="Plan", thinking=True),
-        TextChunk(text="Answer", record=1),
-    )
+    ) == (TextChunk(text="Plan", thinking=True), TextChunk(text="Answer", record=1))
     response = reader.response()
     assert len(response.records) == 2
     assert isinstance(response.records[0], Thinking)
@@ -78,10 +75,7 @@ def test_mixed_thinking_and_text_streams_both_chunks() -> None:
     assert response.records[1] == AssistantMessage(content="Answer")
     replay = provider.encode(Request(records=response.records), model=model)
     assert replay["messages"] == [
-        {
-            "role": "assistant",
-            "content": [thought, {"type": "text", "text": "Answer"}],
-        },
+        {"role": "assistant", "content": [thought, {"type": "text", "text": "Answer"}]},
     ]
 
 

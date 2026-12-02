@@ -1110,9 +1110,7 @@ class RemoteTool:
             here = self.local.get(tool)
             (
                 only if here is None else same if here.digest == digest else differs
-            ).append(
-                tool,
-            )
+            ).append(tool)
         return "\n".join(
             [
                 f"{name}  up",

@@ -44,13 +44,7 @@ from sagent.model.exceptions import (
     RateLimitedError,
     UnknownModelError,
 )
-from sagent.model.scripted import (
-    Reply,
-    ScriptedModel,
-    ScriptedProvider,
-    call,
-    reply,
-)
+from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.providers import login as login_module
 from sagent.providers.catalog import ModelCatalog
 from sagent.providers.login import Logins, Spent
@@ -68,11 +62,7 @@ if TYPE_CHECKING:
     from treekle import PlainTree
 
     from sagent.model.types import Request, Response
-    from sagent.providers.types import (
-        Model,
-        ProviderFactory,
-        ProviderResources,
-    )
+    from sagent.providers.types import Model, ProviderFactory, ProviderResources
     from sagent.runtime.tape import ContextSplice, TapeRecord, TapeRef
 
 
@@ -177,10 +167,7 @@ def test_a_child_may_be_named(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("label", "parent", "match"),
-    [
-        ("Agent", None, "already labelled 'Agent'"),
-        ("x", "nobody", "No agent 'nobody'"),
-    ],
+    [("Agent", None, "already labelled 'Agent'"), ("x", "nobody", "No agent 'nobody'")],
 )
 def test_a_taken_label_or_an_unknown_parent_is_refused(
     tmp_path: Path,
@@ -655,12 +642,7 @@ def test_one_who_rejoins_under_a_leaver_s_label_takes_up_none_of_its_ties(
 async def test_a_stopped_agent_tells_those_it_owes(tmp_path: Path) -> None:
     team = _team()
     _ = team.join(_agent(tmp_path))
-    _ = team.join(
-        _agent(tmp_path),
-        label="a",
-        parent="Agent",
-        closing=AsyncExitStack(),
-    )
+    _ = team.join(_agent(tmp_path), label="a", parent="Agent", closing=AsyncExitStack())
     shown: list[tuple[str, str]] = []
     team.to_user = lambda sender, text: shown.append((sender, text))
     team.send("Agent", "a", "x")
@@ -670,11 +652,7 @@ async def test_a_stopped_agent_tells_those_it_owes(tmp_path: Path) -> None:
 
     assert shown == [("a", "[a stopped]")]
     (told,) = team["Agent"].runtime.inbox.drain_nowait()
-    assert told == AgentMessage(
-        sender="a",
-        recipient="Agent",
-        content="[a stopped]",
-    )
+    assert told == AgentMessage(sender="a", recipient="Agent", content="[a stopped]")
 
 
 @pytest.mark.asyncio
@@ -804,9 +782,7 @@ def test_a_watched_debtor_with_no_agentsend_tells_its_watcher_why(
     "event",
     [
         types.ModelResponseCompleted(outcome=Cancelled()),
-        types.ModelResponseCompleted(
-            outcome=Failed(exception=ValueError("down")),
-        ),
+        types.ModelResponseCompleted(outcome=Failed(exception=ValueError("down"))),
         types.ModelHalt(),
         types.ModelHaltCompleted(outcome=Succeeded(value=None)),
         types.SessionClearCompleted(outcome=Succeeded(value=None)),
@@ -1201,9 +1177,7 @@ def test_what_a_child_said_before_it_stopped_is_not_told_again(
     team = _family(tmp_path)
     a = team["a"].runtime
     a.publish(types.ModelResponseStarted())
-    a.publish(
-        types.ModelResponseCompleted(outcome=Succeeded(value=reply("half done"))),
-    )
+    a.publish(types.ModelResponseCompleted(outcome=Succeeded(value=reply("half done"))))
     for event in events:
         a.publish(event)
     _complete_responses_and_idle(team["a"], reply(calls=[call("Read")]))
@@ -1276,10 +1250,7 @@ def test_a_run_that_says_nothing_tells_nothing_said_before_it(tmp_path: Path) ->
     for _ in range(3):
         _complete_responses_and_idle(team["a"], reply(calls=[call("Read")]))
 
-    assert _told(team["Agent"]) == [
-        ("a", "[a is idle] old news"),
-        ("a", "[a is idle]"),
-    ]
+    assert _told(team["Agent"]) == [("a", "[a is idle] old news"), ("a", "[a is idle]")]
     assert _nudged(team["a"]) == 3
 
 
@@ -1732,10 +1703,7 @@ async def test_every_login_spent_waits_for_the_earliest_reset_and_takes_it(
 
     agent.runtime.observers.append(suspended)
     soon = clock[0] + 60.0
-    await logins.spend(
-        "personal",
-        Spent(window="5-hour", model="scripted", until=soon),
-    )
+    await logins.spend("personal", Spent(window="5-hour", model="scripted", until=soon))
     sending = asyncio.create_task(agent.send("hi"))
     try:
         await asyncio.wait_for(waiting.wait(), timeout=10)
@@ -1902,10 +1870,7 @@ async def test_a_login_signed_out_a_day_ago_is_tried_again(
     monkeypatch.setattr(time, "time", lambda: now - 2 * 86_400)
     await logins.sign_out("other")
     monkeypatch.setattr(time, "time", lambda: now)
-    await logins.spend(
-        None,
-        Spent(window="5-hour", model="scripted", until=now + 60),
-    )
+    await logins.spend(None, Spent(window="5-hour", model="scripted", until=now + 60))
     accounts = _Accounts()
     accounts.script("other", reply("from other"))
     _, agent, _ = await _session(accounts, tmp_path)
@@ -1980,10 +1945,7 @@ async def test_a_compaction_on_a_spent_login_moves_to_one_with_quota_first(
     until = time.time() + 60
     try:
         assert await agent.send("first") == "one"
-        await logins.spend(
-            None,
-            Spent(window="5-hour", model="scripted", until=until),
-        )
+        await logins.spend(None, Spent(window="5-hour", model="scripted", until=until))
         agent.runtime.push(types.SessionCompact())
         async with asyncio.timeout(5):
             await recording.asked.wait()
@@ -2165,9 +2127,7 @@ async def test_a_login_moved_onto_and_found_signed_out_is_passed_over(
 
 
 @pytest.mark.asyncio
-async def test_the_chosen_login_signed_out_is_the_user_s_to_fix(
-    tmp_path: Path,
-) -> None:
+async def test_the_chosen_login_signed_out_is_the_user_s_to_fix(tmp_path: Path) -> None:
     _saved("personal")
     accounts = _Accounts()
     accounts.script("default", AuthError("expired"))
@@ -2200,9 +2160,7 @@ async def test_a_window_of_one_family_leaves_the_login_for_the_others(
 
 
 @pytest.mark.asyncio
-async def test_the_chosen_login_comes_first_then_the_precedence(
-    tmp_path: Path,
-) -> None:
+async def test_the_chosen_login_comes_first_then_the_precedence(tmp_path: Path) -> None:
     logins = _saved("personal", "work")
     await logins.prefer(("work", "default", "personal"))
     accounts = _Accounts()
@@ -2562,10 +2520,7 @@ def test_a_message_from_the_user_is_owed_no_reply(tmp_path: Path) -> None:
 
 
 def test_legacy_user_debt_is_dropped_on_restore(tmp_path: Path) -> None:
-    stood = UncategorizedRecord(
-        kind="owed",
-        payload={"user": "old", "Agent": "finish"},
-    )
+    stood = UncategorizedRecord(kind="owed", payload={"user": "old", "Agent": "finish"})
     only_user = UncategorizedRecord(kind="owed", payload={"user": "old"})
     team = _team()
     _ = team.join(_member(tmp_path))

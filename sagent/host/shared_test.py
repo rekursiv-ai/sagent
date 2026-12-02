@@ -47,9 +47,7 @@ def test_admission_and_states_use_the_shared_host_files(
     monkeypatch.setattr(shared, "FileGate", factory)
     first, replacement = (
         DaemonGate(tmp_path / "daemon.sock"),
-        DaemonGate(
-            tmp_path / "replacement.sock",
-        ),
+        DaemonGate(tmp_path / "replacement.sock"),
     )
 
     assert first.admit("work", _POLICY) is refused
@@ -151,9 +149,7 @@ async def _noted_wait(
 
 
 @asynccontextmanager
-async def _waiting(
-    served: ServedGate,
-) -> AsyncGenerator[asyncio.Task[GateAnswer]]:
+async def _waiting(served: ServedGate) -> AsyncGenerator[asyncio.Task[GateAnswer]]:
     ready = asyncio.Event()
     observing = AsyncMock(
         side_effect=partial(_noted_wait, ready, served._changed.wait_for),
@@ -209,10 +205,7 @@ async def test_each_change_wakes_its_waiters_and_forwards_the_complete_request(
     result: Admission,
 ) -> None:
     admitting = Mock(
-        side_effect=[
-            Admission(wait_sec=30.0, admitted=gate_call.op == "hold"),
-            result,
-        ],
+        side_effect=[Admission(wait_sec=30.0, admitted=gate_call.op == "hold"), result],
     )
     files = Mock(spec=Gate, admit=admitting)
     served = ServedGate(gate=cast(Gate, files))
@@ -330,9 +323,7 @@ async def test_async_admission_closes_its_connection_and_falls_back_after_failur
     assert writing.call_args_list == (
         []
         if outcome == "connect"
-        else [
-            call(encoded(GateCall(op="admitted", key="k", policy=_LONG))),
-        ]
+        else [call(encoded(GateCall(op="admitted", key="k", policy=_LONG)))]
     )
     assert draining.await_count == (0 if outcome == "connect" else 1)
     assert closing.call_args_list == ([] if outcome == "connect" else [call()])

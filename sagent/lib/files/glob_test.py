@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, cast
 
 import os
 import shutil
@@ -116,9 +116,7 @@ def test_a_literal_prefix_must_itself_be_a_kept_directory(
 
 
 @_BOTH
-def test_a_symlink_to_a_directory_is_listed_but_never_descended(
-    tmp_path: Path,
-) -> None:
+def test_a_symlink_to_a_directory_is_listed_but_never_descended(tmp_path: Path) -> None:
     """It is an entry in its own right, so its target's files match only once."""
     (tmp_path / "real").mkdir()
     (tmp_path / "real" / "deep.py").write_text("")
@@ -176,9 +174,7 @@ def test_an_absolute_pattern_enters_its_directory_as_a_root_is_entered(
     ]
 
 
-def test_a_prefix_is_not_satisfied_by_a_root_sharing_its_name(
-    tmp_path: Path,
-) -> None:
+def test_a_prefix_is_not_satisfied_by_a_root_sharing_its_name(tmp_path: Path) -> None:
     """A walk lists its own start, whose name must not stand in for a child."""
     root = tmp_path / "build"
     (root / "build").mkdir(parents=True)
@@ -328,9 +324,7 @@ def test_every_glob_metacharacter_reads_as_fd_reads_it(
 
 
 @_BOTH
-def test_a_leading_bracket_in_a_class_is_a_member_not_the_close(
-    tmp_path: Path,
-) -> None:
+def test_a_leading_bracket_in_a_class_is_a_member_not_the_close(tmp_path: Path) -> None:
     """``[]]`` names ``]`` itself, as globset and a shell both read it."""
     (tmp_path / "]").write_text("")
     (tmp_path / "a.py").write_text("")
@@ -339,10 +333,7 @@ def test_a_leading_bracket_in_a_class_is_a_member_not_the_close(
 
 @_BOTH
 @pytest.mark.parametrize("bang", ["!", "^"])
-def test_a_negated_class_may_hold_the_bracket_itself(
-    tmp_path: Path,
-    bang: str,
-) -> None:
+def test_a_negated_class_may_hold_the_bracket_itself(tmp_path: Path, bang: str) -> None:
     """``[!]]`` is "anything but ``]``", so the close sits past the negation."""
     (tmp_path / "]").write_text("")
     (tmp_path / "x").write_text("")
@@ -404,14 +395,18 @@ def test_a_failed_fd_run_raises_rather_than_answering_empty(
 ) -> None:
     """A non-zero exit is a fault to surface, not an empty answer to believe."""
     (tmp_path / "a.py").write_text("")
-    argv = [shutil.which("fd") or "", "--not-a-real-flag"]
+    # A stand-in that fails as fd does on a bad flag, with a message not UTF-8.
+    argv = ["/bin/sh", "-c", "printf 'bad \\377 flag\\n' >&2; exit 2"]
 
     def fd_command(*_args: object, **_kwargs: object) -> object:
         return argv
 
     monkeypatch.setattr(files_glob, "fd_command", fd_command)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(subprocess.CalledProcessError) as raised:
         glob(tmp_path, "**/*.py")
+    assert raised.value.returncode == 2
+    assert cast(list[str], raised.value.cmd) == argv
+    assert cast(str, raised.value.stderr) == "bad \ufffd flag\n"
 
 
 @pytest.mark.parametrize("fd", [True], ids=["fd"])
@@ -473,10 +468,10 @@ def test_a_caller_that_stops_reading_leaves_no_fd_behind(
     monkeypatch.setattr(files_glob, "fd_command", fd_command)
     paths = streamed_paths(tmp_path, "**/*.py")
     assert next(paths) == tmp_path / "a.py"
-    alive = Path(f"/proc/{pid.read_text().strip()}")
-    assert alive.exists()
+    started = int(pid.read_text())
+    assert _exists(started)
     paths.close()
-    assert not alive.exists()
+    assert not _exists(started)
 
 
 @pytest.mark.parametrize("fd", [True], ids=["fd"])
@@ -495,7 +490,7 @@ def test_an_fd_that_hangs_is_stopped_at_the_limit(
     monkeypatch.setattr(files_glob, "fd_command", fd_command)
     with pytest.raises(GlobError, match=r"^fd timed out after 0\.05s; narrow"):
         glob(tmp_path, "**/*.py", timeout_sec=0.05)
-    assert not Path(f"/proc/{pid.read_text().strip()}").exists()
+    assert not _exists(int(pid.read_text()))
 
 
 @pytest.mark.parametrize("name", ["fd", "fdfind"])
@@ -598,6 +593,17 @@ def test_class_members_are_not_regex_set_operations(
     (tmp_path / member).touch()
     (tmp_path / "X").touch()
     assert glob(tmp_path, f"**/{pattern}") == [tmp_path / member]
+
+
+# Asked of the kernel, which macOS has no ``/proc`` to list: a zombie still
+# exists, so only a run killed and reaped is gone.
+def _exists(pid: int) -> bool:
+    """Return whether ``pid`` names a process, a zombie included."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 if __name__ == "__main__":

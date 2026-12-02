@@ -124,9 +124,7 @@ class MaskRange:
     def __post_init__(self) -> None:
         """Validate ``0 <= lo <= hi``."""
         if self.lo < 0:
-            raise InvalidReplacementError(
-                f"MaskRange lo={self.lo} is negative",
-            )
+            raise InvalidReplacementError(f"MaskRange lo={self.lo} is negative")
         if self.hi < self.lo:
             raise InvalidReplacementError(
                 f"MaskRange hi={self.hi} < lo={self.lo} is inverted",
@@ -470,9 +468,7 @@ def coalesce_roles(
     return tuple(out)
 
 
-def unpaired_call_ids(
-    replacement: Sequence[ModelContextEvent],
-) -> frozenset[str]:
+def unpaired_call_ids(replacement: Sequence[ModelContextEvent]) -> frozenset[str]:
     """Return the call ids of ``replacement`` whose partner it lacks.
 
     A splice's ``paired_externally``, computed from its final replacement: an id

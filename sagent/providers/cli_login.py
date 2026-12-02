@@ -31,9 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
 
-__all__ = [
-    "cli_sign_in",
-]
+__all__ = ["cli_sign_in"]
 
 
 async def cli_sign_in(

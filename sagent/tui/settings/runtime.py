@@ -21,10 +21,7 @@ from sagent.settings.exceptions import SettingError
 from sagent.settings.types import Setting
 
 
-__all__ = [
-    "RuntimeSettings",
-    "wake_schedule",
-]
+__all__ = ["RuntimeSettings", "wake_schedule"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

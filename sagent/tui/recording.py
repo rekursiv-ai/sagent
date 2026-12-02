@@ -32,10 +32,7 @@ else:
     Console = lazy_import("rich.console", "Console")
 
 
-__all__ = [
-    "PrintedEntry",
-    "RecordingPrinter",
-]
+__all__ = ["PrintedEntry", "RecordingPrinter"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -248,9 +248,7 @@ async def test_an_exchange_without_a_lifetime_expires_at_its_start(
 
 
 @pytest.mark.asyncio
-async def test_an_exchange_reply_must_be_an_object(
-    identity_command: AsyncMock,
-) -> None:
+async def test_an_exchange_reply_must_be_an_object(identity_command: AsyncMock) -> None:
     endpoint = _Endpoint(replies=[httpx2.Response(200, content=b"[]")])
 
     with pytest.raises(ReadError):

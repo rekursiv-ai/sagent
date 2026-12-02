@@ -59,9 +59,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Grep",
-]
+__all__ = ["Grep"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -72,10 +70,7 @@ class Grep:
     class Arguments:
         """What the model passes; ripgrep's own spellings, such as ``-B``, as keys."""
 
-        pattern: Annotated[
-            str,
-            "The regular expression to search file contents for.",
-        ]
+        pattern: Annotated[str, "The regular expression to search file contents for."]
         path: Annotated[
             tuple[str, ...] | str,
             "File or directory to search, or several in order (rg PATH...)."
@@ -171,11 +166,9 @@ class Grep:
             "Stop each file after N selected lines (rg -m). Omit or 0 for no cap.",
             Arg(minimum=0, key="-m"),
         ] = 0
-        text: Annotated[
-            bool,
-            "Search binary files as text (rg -a).",
-            Arg(key="-a"),
-        ] = False
+        text: Annotated[bool, "Search binary files as text (rg -a).", Arg(key="-a")] = (
+            False
+        )
         search_ignored: Annotated[
             bool,
             "Also search files .gitignore/.ignore name (rg --no-ignore).",

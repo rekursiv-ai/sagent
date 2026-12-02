@@ -45,13 +45,7 @@ from sagent.journal.types import (
 from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
 from sagent.model.cost import PriceCatalog, TokenCost, TokenCount
 from sagent.model.exceptions import OverloadedError, RateLimitedError
-from sagent.model.scripted import (
-    Reply,
-    ScriptedModel,
-    ScriptedProvider,
-    call,
-    reply,
-)
+from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.model.types import Response
 from sagent.providers.catalog import CachedModel, ModelCatalog
 from sagent.providers.table import ModelTable
@@ -328,10 +322,7 @@ async def _messages(agent: Agent, count: int) -> list[AgentMessage]:
     ("arguments", "summary"),
     [
         ({"prompt": "list   the\nTODOs"}, "AgentSpawn: list the TODOs"),
-        (
-            {"prompt": "go", "label": "r"},
-            "AgentSpawn r: go",
-        ),
+        ({"prompt": "go", "label": "r"}, "AgentSpawn r: go"),
         ({}, "AgentSpawn"),
     ],
 )
@@ -435,10 +426,7 @@ async def test_a_grandchild_spends_from_each_agent_above_once(tmp_path: Path) ->
         (e.spend.total, e.label)
         for e in setup.seen
         if isinstance(e, types.SessionSpendCharged)
-    ] == [
-        (0.4, "Agent"),
-        (0.25, "grand"),
-    ]
+    ] == [(0.4, "Agent"), (0.25, "grand")]
 
 
 @pytest.mark.asyncio
@@ -450,11 +438,7 @@ async def test_a_childs_compaction_spends_from_its_parent(tmp_path: Path) -> Non
         compactor=SummaryCompactor,
     )
     async with setup.team:
-        _ = await _spawn(
-            setup,
-            tmp_path,
-            {"prompt": "wait"},
-        )
+        _ = await _spawn(setup, tmp_path, {"prompt": "wait"})
         child = setup.team["Agent_0"]
         await child.session.compactor.run()
 
@@ -999,11 +983,7 @@ async def test_a_persistent_child_inherits_from_its_parent_unless_told(
     setup.parent.runtime.tool_context.max_result_chars = 4321
     setup.parent.environment = False
     async with setup.team:
-        inherited = await _spawn(
-            setup,
-            tmp_path,
-            {"prompt": "wait"},
-        )
+        inherited = await _spawn(setup, tmp_path, {"prompt": "wait"})
         told = await _spawn(
             setup,
             tmp_path,
@@ -1140,11 +1120,7 @@ async def test_a_child_waits_out_rate_limits_when_its_parent_does(
 async def test_a_child_given_no_work_tools_can_only_message(tmp_path: Path) -> None:
     setup = _setup(tmp_path, reply("ready"))
     async with setup.team:
-        _ = await _spawn(
-            setup,
-            tmp_path,
-            {"prompt": "go", "tools": []},
-        )
+        _ = await _spawn(setup, tmp_path, {"prompt": "go", "tools": []})
         child = setup.team["Agent_0"]
 
         assert list(child.tools) == ["Read", "Grep", "AgentSend"]
@@ -1182,11 +1158,7 @@ async def test_a_child_may_call_only_what_its_gated_parent_may(tmp_path: Path) -
     async with setup.team:
         _ = await _spawn(setup, tmp_path, {"prompt": "go"})
         with pytest.raises(ValueError, match="Unknown tools Read; yours: Grep"):
-            _ = await _spawn(
-                setup,
-                tmp_path,
-                {"prompt": "go", "tools": ["Read"]},
-            )
+            _ = await _spawn(setup, tmp_path, {"prompt": "go", "tools": ["Read"]})
 
         assert setup.team["Agent_0"].allowed == frozenset({"Grep", "AgentSend"})
 
@@ -1216,11 +1188,7 @@ async def test_a_child_asked_again_is_nudged_until_it_replies_by_agentsend(
         await seen.idle()
 
     assert result.text() == "first answer"
-    assert told == AgentMessage(
-        sender="helper",
-        recipient="Agent",
-        content="done",
-    )
+    assert told == AgentMessage(sender="helper", recipient="Agent", content="done")
     records = setup.children.requests[-1].records
     nudged = [
         r for r in records if isinstance(r, SystemMessage) and r.subtype == "nudge"
@@ -1234,9 +1202,7 @@ async def test_a_child_asked_again_is_nudged_until_it_replies_by_agentsend(
 
 
 @pytest.mark.asyncio
-async def test_a_child_that_replies_by_agentsend_is_not_nudged(
-    tmp_path: Path,
-) -> None:
+async def test_a_child_that_replies_by_agentsend_is_not_nudged(tmp_path: Path) -> None:
     setup = _setup(
         tmp_path,
         reply("ready"),
@@ -1420,11 +1386,7 @@ async def test_a_child_keeps_its_parent_s_window_and_stands_with_it(
         setup.team.catalog = catalog
         setup.parent.model = catalog["wide"]["wide+200k"]
         async with setup.team:
-            _ = await _spawn(
-                setup,
-                tmp_path,
-                {"prompt": "wait", "label": "helper"},
-            )
+            _ = await _spawn(setup, tmp_path, {"prompt": "wait", "label": "helper"})
             (spec,) = setup.team.standing("Agent")
 
             assert setup.team["helper"].model.settings.context_size.tokens == 200_000
@@ -1444,10 +1406,7 @@ async def test_a_child_on_a_provider_without_the_model_gets_the_one_in_its_role(
     def tiered(model_id: str, family: str, *replies: Reply) -> ProviderFactory:
         return partial(
             ScriptedProvider,
-            models=ModelTable(
-                rows=(_capability(model_id),),
-                roles={"default": family},
-            ),
+            models=ModelTable(rows=(_capability(model_id),), roles={"default": family}),
             replies=replies,
         )
 
@@ -1475,11 +1434,7 @@ async def test_a_persistent_child_of_a_parent_in_memory_does_not_stand(
 ) -> None:
     setup = _setup(tmp_path, reply("ready"))
     async with setup.team:
-        result = await _spawn(
-            setup,
-            tmp_path,
-            {"prompt": "wait"},
-        )
+        result = await _spawn(setup, tmp_path, {"prompt": "wait"})
 
         assert setup.team.standing("Agent") == []
     assert result.is_error is False
@@ -1537,10 +1492,7 @@ async def test_a_resumed_parent_starts_its_running_children_again(
     assert any(isinstance(e, types.ChildEvent) for e in setup.seen)
     # The ids come from the journals, so the resumed child is the same agent.
     assert setup.children.requests[0].agent == str(
-        uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            kept.resolve().as_uri(),
-        ),
+        uuid.uuid5(uuid.NAMESPACE_URL, kept.resolve().as_uri()),
     )
 
 
@@ -1555,10 +1507,7 @@ async def test_a_resumed_parent_starts_its_childrens_children_again(
                 _ = await _spawn(
                     setup,
                     tmp_path,
-                    {
-                        "prompt": "wait",
-                        "label": label,
-                    },
+                    {"prompt": "wait", "label": label},
                     label=spawner,
                 )
 
@@ -1694,10 +1643,7 @@ async def test_a_spawn_onto_a_journal_kept_from_before_takes_the_model_it_is_tol
 async def test_a_child_journaled_under_the_old_name_resumes_renamed(
     tmp_path: Path,
 ) -> None:
-    await _first_session(
-        tmp_path,
-        {"prompt": "remember 7", "label": "helper"},
-    )
+    await _first_session(tmp_path, {"prompt": "remember 7", "label": "helper"})
     (written,) = (tmp_path / "parent").glob("*/session.jsonl")
     old = written.rename(written.with_name("journal.jsonl"))
     parent = tmp_path / "parent" / "journal.jsonl"
@@ -1722,11 +1668,7 @@ async def test_a_child_starts_from_its_parents_cache_and_keeps_a_copy(
         settings=replace(capability.default, thinking_effort="high"),
     )
     async with setup.team:
-        _ = await _spawn(
-            setup,
-            tmp_path,
-            {"prompt": "wait", "provider": "other"},
-        )
+        _ = await _spawn(setup, tmp_path, {"prompt": "wait", "provider": "other"})
         child = setup.team["Agent_0"]
 
         assert child.model.settings.thinking_effort == "high"
@@ -1758,10 +1700,7 @@ async def test_a_resumed_child_comes_back_on_its_own_model_and_prompt(
             assert (
                 helper.model.provider.name,
                 helper.model.settings.thinking_effort,
-            ) == (
-                "other",
-                "high",
-            )
+            ) == ("other", "high")
             assert helper.system_prompt == "the helper's prompt"
 
 
@@ -1786,13 +1725,7 @@ async def test_a_reply_owed_at_the_end_is_still_owed_on_resume(tmp_path: Path) -
 async def test_a_child_whose_label_is_taken_resumes_under_a_new_one(
     tmp_path: Path,
 ) -> None:
-    await _first_session(
-        tmp_path,
-        {
-            "prompt": "wait",
-            "label": "helper",
-        },
-    )
+    await _first_session(tmp_path, {"prompt": "wait", "label": "helper"})
 
     async with JsonlJournal(tmp_path / "parent" / "journal.jsonl") as journal:
         setup = _setup(tmp_path, journal=journal)
@@ -1818,16 +1751,8 @@ async def test_a_child_that_cannot_be_rebuilt_is_skipped(
 ) -> None:
     await _first_session(
         tmp_path,
-        {
-            "prompt": "a",
-            "label": "gone",
-            "provider": "other",
-            "model": "other",
-        },
-        {
-            "prompt": "b",
-            "label": "locked",
-        },
+        {"prompt": "a", "label": "gone", "provider": "other", "model": "other"},
+        {"prompt": "b", "label": "locked"},
         {"prompt": "c", "label": "kept"},
     )
 
@@ -1856,9 +1781,7 @@ async def test_a_child_that_cannot_be_rebuilt_is_skipped(
 
 
 @pytest.mark.asyncio
-async def test_a_child_owing_a_reply_whose_model_fails_says_so(
-    tmp_path: Path,
-) -> None:
+async def test_a_child_owing_a_reply_whose_model_fails_says_so(tmp_path: Path) -> None:
     setup = _setup(tmp_path, reply("ready"), RuntimeError("model gone"))
     async with setup.team:
         _ = await _spawn(setup, tmp_path, {"prompt": "work", "label": "helper"})
@@ -1892,20 +1815,11 @@ async def test_parallel_spawns_each_get_a_label_of_their_own(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_stopping_a_parent_mid_spawn_ends_the_spawn(
-    tmp_path: Path,
-) -> None:
+async def test_stopping_a_parent_mid_spawn_ends_the_spawn(tmp_path: Path) -> None:
     wait = _Wait(name="Wait")
     setup = _setup(tmp_path, reply("ready"), reply(calls=[call("Wait")]), tools=[wait])
     async with setup.team:
-        _ = await _spawn(
-            setup,
-            tmp_path,
-            {
-                "prompt": "wait",
-                "label": "p",
-            },
-        )
+        _ = await _spawn(setup, tmp_path, {"prompt": "wait", "label": "p"})
         task = asyncio.ensure_future(
             _spawn(setup, tmp_path, {"prompt": "go"}, label="p"),
         )
@@ -2112,10 +2026,7 @@ async def test_watch_starts_the_callers_watcher_its_prompt_the_first_request(
     _ = team.join(root)
     context = root.runtime.tool_context
     async with team:
-        with pytest.raises(
-            ValueError,
-            match=r"^A watcher needs a policy in prompt\.$",
-        ):
+        with pytest.raises(ValueError, match=r"^A watcher needs a policy in prompt\.$"):
             _ = await spawn.call(context, {"prompt": " ", "watch": True}).result
         started = await settled(
             spawn.call(context, {"prompt": "keep me honest", "watch": True}),
@@ -2347,10 +2258,7 @@ async def test_a_watcher_that_cannot_open_is_refused_or_skipped_on_resume(
                 UncategorizedRecord(kind="watcher", payload={"label": 7}),
             )
 
-    async with (
-        JsonlJournal(root) as journal,
-        JsonlJournal(held),
-    ):
+    async with JsonlJournal(root) as journal, JsonlJournal(held):
         setup = _setup(tmp_path, journal=journal)
         async with setup.parent, setup.team:
             with caplog.at_level(logging.WARNING, logger=agent_spawn.__name__):
@@ -2494,11 +2402,7 @@ async def test_an_agent_on_another_machine_spawns_a_child_here(tmp_path: Path) -
         _spawn_result(result).agent_id,
         result.text(),
         _spawn_result(result).state,
-    ) == (
-        "far_0",
-        "done",
-        "completed",
-    )
+    ) == ("far_0", "done", "completed")
     child = setup.team["far_0"]
     assert setup.team.parent("far_0") == "far"
     assert list(child.tools) == ["Read", "AgentSend"]
@@ -2672,10 +2576,7 @@ async def test_a_watcher_can_read_the_watched_session_without_gaining_its_work_t
         assert (
             refused.is_error,
             "Mutations require self or a descendant." in refused.text(),
-        ) == (
-            True,
-            True,
-        )
+        ) == (True, True)
 
 
 @pytest.mark.asyncio

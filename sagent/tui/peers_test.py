@@ -57,8 +57,7 @@ async def test_flag_slash_and_conversation_share_the_inherited_choice(
     assert team.peer_messaging("child")
     _ = await settled(
         AgentSelf(team=team).call(
-            child.runtime.tool_context,
-            {"peer_messaging": False},
+            child.runtime.tool_context, {"peer_messaging": False}
         ),
     )
     _ = await commands("/peer-messaging off")

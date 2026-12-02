@@ -13,11 +13,7 @@ import threading
 
 import pytest
 
-from sagent.journal.types import (
-    EditResult,
-    Splice,
-    ToolMessage,
-)
+from sagent.journal.types import EditResult, Splice, ToolMessage
 from sagent.tools import edit
 from sagent.tools.command_analyzer import invocations
 from sagent.tools.edit import Edit
@@ -79,12 +75,7 @@ async def test_replace_all_replaces_each_and_records_each_line(tmp_path: Path) -
         replace_all=True,
     )
     splices = [item for item in result.stdout if isinstance(item, Splice)]
-    assert [(s.start, s.count) for s in splices] == [
-        (1, 1),
-        (3, 1),
-        (3, 1),
-        (5, 1),
-    ]
+    assert [(s.start, s.count) for s in splices] == [(1, 1), (3, 1), (3, 1), (5, 1)]
     assert (tmp_path / "a.py").read_text() == "baz\nbar\nbaz baz\nend\nbaz\n"
 
 
@@ -482,11 +473,7 @@ def _latin1_locale(monkeypatch: pytest.MonkeyPatch) -> None:
         encoding: str | None = None,
         errors: str | None = None,
     ) -> str:
-        return real(
-            self,
-            encoding=encoding or "latin-1",
-            errors=errors,
-        )
+        return real(self, encoding=encoding or "latin-1", errors=errors)
 
     monkeypatch.setattr(Path, "read_text", read_text)
 

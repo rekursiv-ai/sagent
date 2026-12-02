@@ -325,9 +325,7 @@ async def test_list_without_jobs() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_shows_each_background_job(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_list_shows_each_background_job(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(time, "time", lambda: 100.0)
     table = FakeTable(
         listed={

@@ -177,10 +177,7 @@ class TestHost:
         assert seen.count(b"early") == 1
         assert seen.index(b"early") < seen.index(b"ECHO:go")
 
-    def test_output_while_detached_is_in_the_next_replay(
-        self,
-        short_dir: Path,
-    ) -> None:
+    def test_output_while_detached_is_in_the_next_replay(self, short_dir: Path) -> None:
         """Leaving does not stop the child, and coming back shows what it did."""
 
         async def run() -> tuple[bool, bytes, bool]:
@@ -321,10 +318,7 @@ class TestHost:
 
         assert b"WINCH" in asyncio.run(run())
 
-    def test_stop_ends_the_child_and_reports_its_status(
-        self,
-        short_dir: Path,
-    ) -> None:
+    def test_stop_ends_the_child_and_reports_its_status(self, short_dir: Path) -> None:
         async def run() -> tuple[int | None, int]:
             async with _hosted(_SLEEPER, short_dir) as (spec, serving):
                 await _wait_for(lambda: b"ready" in _read(spec.scrollback), 5.0)
@@ -868,12 +862,7 @@ class _ClosingWriter(asyncio.StreamWriter):
 class _FakeTerminal(Terminal):
     """A terminal whose child never runs; records each lifecycle call."""
 
-    def __init__(
-        self,
-        *,
-        pid: int | None = None,
-        chunks: Sequence[bytes] = (),
-    ) -> None:
+    def __init__(self, *, pid: int | None = None, chunks: Sequence[bytes] = ()) -> None:
         super().__init__(["true"])
         self._fake_pid = pid
         self._chunks = tuple(chunks)
@@ -962,10 +951,7 @@ class _UnservedHost(Host):
 class TestOffsetAttach:
     """A viewer that numbers the output continues it exactly where it left off."""
 
-    @pytest.mark.parametrize(
-        ("offset", "resume"),
-        [(0, 0), (3, 3), (10_000, 13)],
-    )
+    @pytest.mark.parametrize(("offset", "resume"), [(0, 0), (3, 3), (10_000, 13)])
     def test_it_acks_where_the_stream_resumes_then_sends_every_byte_from_there(
         self,
         short_dir: Path,

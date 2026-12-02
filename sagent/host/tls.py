@@ -35,12 +35,7 @@ if TYPE_CHECKING:
     import asyncio
 
 
-__all__ = [
-    "client_context",
-    "fingerprint",
-    "peer_fingerprint",
-    "server_context",
-]
+__all__ = ["client_context", "fingerprint", "peer_fingerprint", "server_context"]
 
 
 def fingerprint(directory: Path) -> str:

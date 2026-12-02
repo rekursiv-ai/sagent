@@ -21,10 +21,7 @@ import os
 import tempfile
 
 
-__all__ = [
-    "open_private",
-    "write_private",
-]
+__all__ = ["open_private", "write_private"]
 
 
 def open_private(path: Path, flags: int) -> int:

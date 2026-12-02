@@ -13,12 +13,7 @@ import pytest
 
 from sagent.agent.agent import Agent, NoShrinker
 from sagent.agent.compaction.pruner import Pruner
-from sagent.journal.types import (
-    AssistantMessage,
-    ToolCall,
-    ToolMessage,
-    UserMessage,
-)
+from sagent.journal.types import AssistantMessage, ToolCall, ToolMessage, UserMessage
 from sagent.model.scripted import ScriptedProvider
 from sagent.scripts.prompt_debug.experiments import prune_note
 from sagent.scripts.prompt_debug.harness import CaseResult, load_cases

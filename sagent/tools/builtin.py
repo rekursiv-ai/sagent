@@ -12,11 +12,7 @@ from typing import TYPE_CHECKING, Final
 
 from sagent.agent.agents_md import TIERS
 from sagent.host.wire import ToolSpec
-from sagent.journal.projects import (
-    merge_legacy_memories,
-    project_dir,
-    repo_root,
-)
+from sagent.journal.projects import merge_legacy_memories, project_dir, repo_root
 from sagent.tools.agent_self import AgentSelf
 from sagent.tools.agent_send import AgentSend
 from sagent.tools.agent_session import AgentSession
@@ -54,10 +50,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "TOOLS",
-    "builders",
-]
+__all__ = ["TOOLS", "builders"]
 
 
 TOOLS: Final = (

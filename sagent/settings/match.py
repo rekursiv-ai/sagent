@@ -17,17 +17,10 @@ if TYPE_CHECKING:
     from sagent.settings.types import Setting
 
 
-__all__ = [
-    "Tier",
-    "match",
-]
+__all__ = ["Tier", "match"]
 
 
-type Tier = Literal[
-    "exact",
-    "suffix",
-    "fuzzy",
-]
+type Tier = Literal["exact", "suffix", "fuzzy"]
 """How a typed name may match: the whole name, its last segments, or its letters."""
 
 

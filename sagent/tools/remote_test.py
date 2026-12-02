@@ -52,11 +52,7 @@ from sagent.host.wire import (
     received,
 )
 from sagent.journal.jsonl import JsonlJournal, read_record
-from sagent.journal.types import (
-    RemoteToolResult,
-    ToolMessage,
-    UncategorizedToolResult,
-)
+from sagent.journal.types import RemoteToolResult, ToolMessage, UncategorizedToolResult
 from sagent.lib.files.owner_only import write_private
 from sagent.lib.posix.sockets import socket_address
 from sagent.lib.userdirs import config_dir
@@ -1112,9 +1108,7 @@ async def _scripted(
 
 
 def _welcome_line(*calls: str, tools: Mapping[str, str] | None = None) -> bytes:
-    return encoded(
-        Welcome(name="gpu1", resumed=False, calls=calls, tools=tools or {}),
-    )
+    return encoded(Welcome(name="gpu1", resumed=False, calls=calls, tools=tools or {}))
 
 
 def _called(message: Message | None) -> str:
@@ -1225,12 +1219,7 @@ async def test_a_call_that_resumes_inside_its_grace_is_unaffected(
         writer.write(encoded(Result(id=ids[0], record=_DONE)))
         _ = await reader.read()
 
-    async with _scripted(
-        tmp_path,
-        take,
-        resume,
-        grace_sec=grace_sec,
-    ) as session:
+    async with _scripted(tmp_path, take, resume, grace_sec=grace_sec) as session:
         endpoint = await _until(session, lambda e: e.up)
         assert await _ran(endpoint) == _DONE
 
@@ -1498,13 +1487,7 @@ async def test_a_call_made_after_an_outage_with_no_call_has_its_whole_grace(
         writer.write(encoded(Result(id=ids[0], record=_DONE)))
         _ = await reader.read()
 
-    async with _scripted(
-        tmp_path,
-        drop,
-        take,
-        resume,
-        grace_sec=grace_sec,
-    ) as session:
+    async with _scripted(tmp_path, drop, take, resume, grace_sec=grace_sec) as session:
         endpoint = await _until(session, lambda e: e.up and "Gate" in e.tools)
         assert await _ran(endpoint) == _DONE
 
@@ -1579,11 +1562,7 @@ async def test_a_result_this_sagent_cannot_read_ends_its_call_and_is_acked(
         assert endpoint._pending == {}
         await asyncio.wait_for(resent.wait(), 5)
         assert await _ran(endpoint) == _DONE
-    assert (failure.state, failure.is_error, failure.wire_id) == (
-        "done",
-        True,
-        ids[0],
-    )
+    assert (failure.state, failure.is_error, failure.wire_id) == ("done", True, ids[0])
     assert failure.text() == (
         "gpu1's sagent sent a result this sagent cannot read, so what the call did "
         "there is unknown here: check before repeating it, and update sagent where "
@@ -1655,13 +1634,7 @@ async def test_a_ping_restores_contact_so_a_later_outage_has_its_own_grace(
         writer.write(encoded(Result(id=ids[0], record=_DONE)))
         _ = await reader.read()
 
-    async with _scripted(
-        tmp_path,
-        take,
-        ping,
-        resume,
-        grace_sec=grace_sec,
-    ) as session:
+    async with _scripted(tmp_path, take, ping, resume, grace_sec=grace_sec) as session:
         endpoint = await _until(session, lambda e: e.up)
         assert await _ran(endpoint) == _DONE
 
@@ -1907,20 +1880,13 @@ async def test_a_link_says_hello_with_its_token_and_tools() -> None:
         assert endpoint.name == "far"
         assert endpoint.where == f"127.0.0.1:{plain.port}"
         (hello,) = plain.hellos
-        assert (hello.token, hello.tools, hello.client) == (
-            token,
-            ("Read",),
-            "laptop",
-        )
+        assert (hello.token, hello.tools, hello.client) == (token, ("Read",), "laptop")
 
 
 @pytest.mark.asyncio
 async def test_a_dropped_link_redials() -> None:
     async with _plain(drop_first=True) as plain:
-        async with RemoteSession(
-            [_plain_link(plain)],
-            retry_sec=0,
-        ) as session:
+        async with RemoteSession([_plain_link(plain)], retry_sec=0) as session:
             _ = await _until(session, lambda e: e.up)
         assert plain.connections == 2
 
@@ -2371,9 +2337,7 @@ async def test_a_name_added_before_the_session_opens_starts_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_name_removed_while_open_has_its_task_cancelled(
-    tmp_path: Path,
-) -> None:
+async def test_a_name_removed_while_open_has_its_task_cancelled(tmp_path: Path) -> None:
     async with RemoteSession(
         [local_link(tmp_path / "daemon.sock")],
         retry_sec=3600.0,
@@ -2432,10 +2396,7 @@ async def test_an_unknown_endpoint_is_answered_with_the_ones_there_are(
     with pytest.raises(ValueError, match=re.escape("endpoints: local, local-2.")):
         _ = (
             await RemoteTool(remote=session)
-            .call(
-                ToolContext(),
-                {"endpoint": "nope"},
-            )
+            .call(ToolContext(), {"endpoint": "nope"})
             .result
         )
 
@@ -2454,10 +2415,7 @@ async def test_a_call_naming_an_endpoint_and_no_tool_is_a_done_record(
     session = RemoteSession([local_link(tmp_path / "daemon.sock")])
     record = (
         await RemoteTool(remote=session)
-        .call(
-            ToolContext(),
-            {"endpoint": "local"},
-        )
+        .call(ToolContext(), {"endpoint": "local"})
         .result
     )
     assert record == ToolMessage(
@@ -2476,10 +2434,7 @@ async def test_a_tool_asked_for_its_schema_is_a_done_record_from_the_local_spec(
     session = RemoteSession([])
     session._endpoints = [endpoint]
     tool = RemoteTool(remote=session, local={"Read": _READ})
-    record = await tool.call(
-        ToolContext(),
-        {"endpoint": "gpu1", "tool": "Read"},
-    ).result
+    record = await tool.call(ToolContext(), {"endpoint": "gpu1", "tool": "Read"}).result
     assert record == ToolMessage(
         call_id="",
         state="done",

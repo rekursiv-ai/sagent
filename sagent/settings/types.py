@@ -31,10 +31,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 
-__all__ = [
-    "HasSettings",
-    "Setting",
-]
+__all__ = ["HasSettings", "Setting"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

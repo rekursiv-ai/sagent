@@ -220,9 +220,7 @@ def test_the_probe_waits_half_a_second_by_default(
     assert timeouts == [0.5]
 
 
-def test_a_listening_socket_accepts_and_a_missing_one_does_not(
-    tmp_path: Path,
-) -> None:
+def test_a_listening_socket_accepts_and_a_missing_one_does_not(tmp_path: Path) -> None:
     address = socket_address(tmp_path / "s")
     assert not accepts(address)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

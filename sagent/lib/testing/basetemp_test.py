@@ -125,10 +125,7 @@ def test_a_worker_under_a_claimed_basetemp_deletes_its_tree_at_session_finish(
 
 @pytest.mark.parametrize(
     ("name", "extra"),
-    [
-        ("explicit/popen-gw0", {"workerinput": {}}),
-        ("claimed", {}),
-    ],
+    [("explicit/popen-gw0", {"workerinput": {}}), ("claimed", {})],
     ids=["worker-of-explicit-basetemp", "controller"],
 )
 def test_only_a_worker_of_a_claimed_basetemp_deletes_at_session_finish(

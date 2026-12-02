@@ -69,11 +69,7 @@ async def test_text_and_notebooks_are_utf8_whatever_the_locale(
         encoding: str | None = None,
         errors: str | None = None,
     ) -> str:
-        return real(
-            self,
-            encoding=encoding or "latin-1",
-            errors=errors,
-        )
+        return real(self, encoding=encoding or "latin-1", errors=errors)
 
     monkeypatch.setattr(Path, "read_text", latin1_default)
     assert (await _read(tmp_path, file_path="f.txt")).text() == "1\tcafé\n2\tb\n"
@@ -466,17 +462,11 @@ async def test_a_long_pdf_needs_a_range(tmp_path: Path) -> None:
         'has 3 pages, over 2. Pass pages="1-N" to read some.',
     )
     ranged = await settled(
-        tool.call(
-            ToolContext(cwd=tmp_path),
-            {"file_path": "doc.pdf", "pages": "1-3"},
-        ),
+        tool.call(ToolContext(cwd=tmp_path), {"file_path": "doc.pdf", "pages": "1-3"}),
     )
     assert len(ranged.attachments) == 3
     at_cap = await settled(
-        Read(max_pdf_pages=3).call(
-            ToolContext(cwd=tmp_path),
-            {"file_path": "doc.pdf"},
-        ),
+        Read(max_pdf_pages=3).call(ToolContext(cwd=tmp_path), {"file_path": "doc.pdf"}),
     )
     assert len(at_cap.attachments) == 3
 
@@ -517,10 +507,7 @@ async def test_pages_past_the_byte_budget_are_left_for_another_read(
     per_page = len(one.attachments[0].data)
     tool = Read(max_rendered_bytes=per_page * 2)
     result = await settled(
-        tool.call(
-            ToolContext(cwd=tmp_path),
-            {"file_path": "doc.pdf", "pages": "1-"},
-        ),
+        tool.call(ToolContext(cwd=tmp_path), {"file_path": "doc.pdf", "pages": "1-"}),
     )
     assert len(result.attachments) == 2
     assert result.text() == (
@@ -915,10 +902,7 @@ async def test_a_file_that_is_no_memory_carries_no_age(
     assert (await _read(tmp_path, file_path=name)).text() == "1\tx\n"
 
 
-async def _read(
-    cwd: Path,
-    **arguments: PlainTree,
-) -> ToolMessage:
+async def _read(cwd: Path, **arguments: PlainTree) -> ToolMessage:
     """Read with ``arguments`` in a fresh context at ``cwd``; the runtime names the call."""
     streaming_result = Read().call(ToolContext(cwd=cwd), arguments)
     result = await settled(streaming_result)

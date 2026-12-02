@@ -5,12 +5,7 @@ from typing import override
 import httpx2
 import pytest
 
-from sagent.journal.types import (
-    AssistantMessage,
-    ToolCall,
-    ToolMessage,
-    UserMessage,
-)
+from sagent.journal.types import AssistantMessage, ToolCall, ToolMessage, UserMessage
 from sagent.model.exceptions import DisconnectedError
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers.cohere.api import Cohere
@@ -202,10 +197,7 @@ def test_parallel_calls_preserve_indices() -> None:
     provider = Cohere(api_key="key")
     reader = provider.reader(model=provider["default"])
     assert reader.feed(
-        {
-            "type": "tool-plan-delta",
-            "delta": {"message": {"tool_plan": "Plan"}},
-        },
+        {"type": "tool-plan-delta", "delta": {"message": {"tool_plan": "Plan"}}},
     ) == (TextChunk(text="Plan", thinking=True),)
     for index in (2, 0):
         assert (

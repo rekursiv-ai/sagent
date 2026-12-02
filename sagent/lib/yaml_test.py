@@ -112,11 +112,7 @@ def test_keys_may_be_any_scalar_when_asked() -> None:
     ],
     ids=["lf", "crlf", "bom", "empty", "trailing-space", "indented-fence", "lines"],
 )
-def test_frontmatter_is_split_from_the_body(
-    text: str,
-    meta: object,
-    body: str,
-) -> None:
+def test_frontmatter_is_split_from_the_body(text: str, meta: object, body: str) -> None:
     assert split_frontmatter(text) == (meta, body)
 
 

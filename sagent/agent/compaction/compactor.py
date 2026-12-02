@@ -84,19 +84,10 @@ if TYPE_CHECKING:
     from sagent.runtime.types import Job, ModelContextEvent
 
 
-__all__ = [
-    "Style",
-    "SummaryCompactor",
-    "halve",
-    "summary_tokens",
-    "text",
-]
+__all__ = ["Style", "SummaryCompactor", "halve", "summary_tokens", "text"]
 
 
-type Style = Literal[
-    "summary",
-    "session-audit",
-]
+type Style = Literal["summary", "session-audit"]
 
 
 logger = logging.getLogger(__name__)

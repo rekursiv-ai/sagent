@@ -393,7 +393,7 @@ async def test_overlapping_admissions_reserve_one_session_owner(
     )
     assert first_sent == [
         encoded(
-            Welcome(name="gpu1", resumed=False, calls=(), tools=template.digests()),
+            Welcome(name="gpu1", resumed=False, calls=(), tools=template.digests())
         ),
     ]
     if second == "same-token":
@@ -1080,11 +1080,7 @@ async def test_ending_a_session_waits_for_its_pump_to_answer_calls(
     reader = asyncio.StreamReader()
     reader.feed_eof()
     stopped, host_closed, client_closed = AsyncMock(), Mock(), Mock()
-    host = Mock(
-        reader=reader,
-        writer=Mock(close=host_closed),
-        stop=stopped,
-    )
+    host = Mock(reader=reader, writer=Mock(close=host_closed), stop=stopped)
     sent: list[bytes] = []
     session = host_server._Session(
         id="s1",
@@ -1218,11 +1214,7 @@ async def test_a_session_that_is_ending_takes_no_more_calls(tmp_path: Path) -> N
     host.reader.feed_data(
         encoded(
             Note(
-                id="n",
-                sender="kid",
-                recipient="other#s2",
-                content="late",
-                kind="ask",
+                id="n", sender="kid", recipient="other#s2", content="late", kind="ask"
             ),
         )
         + encoded(Ping()),
@@ -1273,12 +1265,7 @@ async def _broken(
     )
     reader.feed_data(encoded(_TOOLS))
     hosts.append(
-        _BrokenHost(
-            reader=reader,
-            writer=writer,
-            sent=sent,
-            asked=asyncio.Event(),
-        ),
+        _BrokenHost(reader=reader, writer=writer, sent=sent, asked=asyncio.Event()),
     )
     return hosts[-1]
 
@@ -1621,10 +1608,7 @@ async def test_local_daemon_needs_no_tls_credentials(
         sent: list[bytes] = []
         reader = asyncio.StreamReader()
         reader.feed_data(encoded(DaemonControl()))
-        writer = cast(
-            asyncio.StreamWriter,
-            Mock(write=sent.append, drain=AsyncMock()),
-        )
+        writer = cast(asyncio.StreamWriter, Mock(write=sent.append, drain=AsyncMock()))
         await server._local_connected(reader, writer)
         assert sent == [
             encoded(DaemonStatus(pid=os.getpid(), source_version="", listen=())),
@@ -1792,12 +1776,7 @@ async def test_owner_configures_the_existing_daemon_and_requests_upgrade(
     assert opened.listeners == [local]
     assert await server._control(
         DaemonControl(source_version="new", python="/checkout/.venv/bin/python"),
-    ) == DaemonStatus(
-        pid=os.getpid(),
-        source_version="old",
-        listen=(),
-        restarting=True,
-    )
+    ) == DaemonStatus(pid=os.getpid(), source_version="old", listen=(), restarting=True)
     assert server.stopping.is_set()
     assert server.replacement == "new"
     assert server.replacement_python == "/checkout/.venv/bin/python"
@@ -2295,12 +2274,7 @@ async def test_inherited_worker_socket_restores_calls_and_local_registrations(
             registration.labels,
             registration.fd,
             registration.pid,
-        ) == (
-            "local",
-            ("local-agent",),
-            -1,
-            0,
-        )
+        ) == ("local", ("local-agent",), -1, 0)
 
         running_pump = None if failed_handoff else tasks.create_task(pending())
         if running_pump is not None:
@@ -2994,13 +2968,7 @@ async def test_an_adopted_session_crosses_a_handoff(
     first = Server(dirs, listen=[], tools=["Gate"], start_host=start)
     await first.aopen()
     reader, writer, welcome, adopted = await _adopt(
-        _Served(
-            server=first,
-            dirs=dirs,
-            host=workers,
-            gate=Gate(),
-            token="",
-        ),
+        _Served(server=first, dirs=dirs, host=workers, gate=Gate(), token=""),
     )
     assert isinstance(welcome, Welcome)
     state = await first.handoff()
@@ -3066,10 +3034,7 @@ async def test_a_relay_link_resumes_a_dropped_call_and_removal_ends_the_session(
                 await endpoint.until(lambda e: e.up)
                 calling = asyncio.create_task(
                     endpoint.call(
-                        agent="Agent",
-                        window="w1",
-                        tool="Gate",
-                        arguments={},
+                        agent="Agent", window="w1", tool="Gate", arguments={}
                     ),
                 )
                 await served.gate.started.wait()
@@ -3159,11 +3124,7 @@ async def test_a_hello_arriving_while_suspended_opens_no_host(tmp_path: Path) ->
         reader, writer = await asyncio.open_connection(sock=far, limit=MAX_LINE_BYTES)
         writer.write(_hello_line())
         await asyncio.wait_for(
-            served.server._serve_connection(
-                streams,
-                peer="relay:tok",
-                grant=_GRANT,
-            ),
+            served.server._serve_connection(streams, peer="relay:tok", grant=_GRANT),
             5,
         )
         refused = await _next(reader)
@@ -3193,9 +3154,7 @@ async def test_closing_ends_a_session_that_opened_while_connections_were_cancell
     near, far = socket.socketpair()
     streams = await asyncio.open_connection(sock=near, limit=MAX_LINE_BYTES)
     reader, writer = await asyncio.open_connection(sock=far, limit=MAX_LINE_BYTES)
-    adopted = asyncio.create_task(
-        server.adopt(streams, peer="relay:tok", grant=_GRANT),
-    )
+    adopted = asyncio.create_task(server.adopt(streams, peer="relay:tok", grant=_GRANT))
     writer.write(_hello_line())
     await asyncio.wait_for(entered.wait(), 5)
     closing = asyncio.create_task(server.aclose())

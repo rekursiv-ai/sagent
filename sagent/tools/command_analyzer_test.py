@@ -549,11 +549,7 @@ def test_a_line_of_reads_that_drops_its_errors_becomes_each_call() -> None:
 
 @pytest.mark.parametrize(
     "command",
-    [
-        "cat a || head b",
-        "cd /srv && cat a; head b",
-        "cat a b; head c",
-    ],
+    ["cat a || head b", "cd /srv && cat a; head b", "cat a b; head c"],
     ids=["fallback", "cd", "inexact"],
 )
 def test_a_line_that_only_reads_is_refused_when_its_calls_would_differ(
@@ -845,9 +841,7 @@ def test_a_policy_asset_error_names_the_asset(
         "cat f &>>/dev/null",
     ],
 )
-def test_a_subshell_or_drop_that_only_reads_may_run_beside_others(
-    command: str,
-) -> None:
+def test_a_subshell_or_drop_that_only_reads_may_run_beside_others(command: str) -> None:
     assert ReadOnly.default().reads(command)
 
 
@@ -914,11 +908,7 @@ def test_any_redirect_that_diverts_diverts_the_command(
 
 def test_a_denied_long_flag_is_denied_whatever_its_value_holds() -> None:
     cat = _one("cat --show-all=x=y f", "cat")
-    assert not replaceable(
-        cat,
-        exes=frozenset({"cat"}),
-        deny=frozenset({"--show-all"}),
-    )
+    assert not replaceable(cat, exes=frozenset({"cat"}), deny=frozenset({"--show-all"}))
 
 
 def test_a_flags_value_is_no_operand_of_a_replaceable_command() -> None:
@@ -932,14 +922,8 @@ def test_a_flags_value_is_no_operand_of_a_replaceable_command() -> None:
 
 def test_a_valued_flag_that_ends_the_args_has_no_operand() -> None:
     assert operands(("-n",), takes_value=frozenset({"-n"})) == ()
-    assert operands(("-n", "5", "f", "g"), takes_value=frozenset({"-n"})) == (
-        "f",
-        "g",
-    )
-    assert operands(("f", "-n", "5", "g"), takes_value=frozenset({"-n"})) == (
-        "f",
-        "g",
-    )
+    assert operands(("-n", "5", "f", "g"), takes_value=frozenset({"-n"})) == ("f", "g")
+    assert operands(("f", "-n", "5", "g"), takes_value=frozenset({"-n"})) == ("f", "g")
 
 
 def test_a_dot_prefix_names_the_same_path() -> None:

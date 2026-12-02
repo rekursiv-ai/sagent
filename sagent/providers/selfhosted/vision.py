@@ -23,10 +23,7 @@ from treekle import from_plain
 import torch
 
 
-__all__ = [
-    "VisionModel",
-    "remap_hf_vision_state_dict",
-]
+__all__ = ["VisionModel", "remap_hf_vision_state_dict"]
 
 
 class VisionRotaryEmbedding(nn.Module):

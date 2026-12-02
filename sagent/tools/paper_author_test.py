@@ -13,11 +13,7 @@ from wesearch.fetch import FetchSession
 from wesearch.paper.authors import AuthorSearchResult
 from wesearch.paper.details import Listing
 from wesearch.paper.errors import PaperError
-from wesearch.paper.render import (
-    format_author_block,
-    format_author_line,
-    format_record,
-)
+from wesearch.paper.render import format_author_block, format_author_line, format_record
 from wesearch.paper.types import AuthorRecord, PaperRecord
 
 import pytest
@@ -135,9 +131,7 @@ async def test_ids_are_looked_up_in_one_batch_and_kept_when_all_are_found(
         == again.text()
         == (f"{format_author_block(_ADA)}\n\n{format_author_block(_BOB)}")
     )
-    assert calls == [
-        _Call(args=(["1741101", "2262347"],), kwargs={"session": session}),
-    ]
+    assert calls == [_Call(args=(["1741101", "2262347"],), kwargs={"session": session})]
 
 
 @pytest.mark.asyncio
@@ -200,12 +194,7 @@ async def test_an_authors_papers_come_with_every_filter_and_are_kept(
     assert none.text() == "(no results)"
     assert calls[0] == _Call(
         args=("1741101",),
-        kwargs={
-            "limit": 5,
-            "year_from": 2015,
-            "year_to": 2020,
-            "session": session,
-        },
+        kwargs={"limit": 5, "year_from": 2015, "year_to": 2020, "session": session},
     )
     assert len(calls) == 2
 
@@ -350,10 +339,7 @@ async def test_another_id_or_abstract_cut_is_another_lookup(
     bob = await settled(tool.call(context, {"ids": "2262347"}))
     full = await settled(tool.call(context, {"ids": "1", "operation": "papers"}))
     cut = await settled(
-        tool.call(
-            context,
-            {"ids": "1", "operation": "papers", "abstract_chars": 3},
-        ),
+        tool.call(context, {"ids": "1", "operation": "papers", "abstract_chars": 3}),
     )
     assert (ada.text(), bob.text()) == (
         format_author_block(_ADA),
@@ -391,11 +377,7 @@ class _Call:
     kwargs: dict[str, object]
 
 
-def _fake(
-    monkeypatch: pytest.MonkeyPatch,
-    name: str,
-    *answers: object,
-) -> list[_Call]:
+def _fake(monkeypatch: pytest.MonkeyPatch, name: str, *answers: object) -> list[_Call]:
     """Replace ``paper_author.<name>``: answer in turn, raise an exception given."""
     calls: list[_Call] = []
     pending = list(answers)

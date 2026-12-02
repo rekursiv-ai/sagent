@@ -85,27 +85,21 @@ class Echo:
         return "Echo"
 
     def serialize_key(
-        self,
-        context: ToolContext,
-        arguments: Mapping[str, PlainTree],
+        self, context: ToolContext, arguments: Mapping[str, PlainTree]
     ) -> str | None:
         return None
 
     def call(
-        self,
-        context: ToolContext,
-        arguments: Mapping[str, PlainTree],
+        self, context: ToolContext, arguments: Mapping[str, PlainTree]
     ) -> ToolStreamingResult[UncategorizedToolResult, str, str]:
         return whole_output(self._run(arguments))
 
     async def _run(
-        self,
-        arguments: Mapping[str, PlainTree],
+        self, arguments: Mapping[str, PlainTree]
     ) -> ToolOutput[UncategorizedToolResult, str, str]:
         a = parse(arguments, Echo.Arguments)
         return ToolOutput(
-            stdout=(" ".join([a.text] * a.times),),
-            result=UncategorizedToolResult(),
+            stdout=(" ".join([a.text] * a.times),), result=UncategorizedToolResult()
         )
 ```
 

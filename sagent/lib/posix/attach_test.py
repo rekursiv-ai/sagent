@@ -37,13 +37,7 @@ from sagent.lib.posix.terminal import Terminal
 _CWD: Final[Path] = Path(__file__).resolve().parent
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        AsyncGenerator,
-        Awaitable,
-        Callable,
-        Generator,
-        Iterator,
-    )
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterator
 
 
 # SIGINT and SIGWINCH are blocked before ``early`` and taken by ``sigwait`` on a thread
@@ -1040,10 +1034,7 @@ class TestOneShotClients:
         assert submitted
         assert status == 128 + 15
 
-    def test_submit_to_an_exiting_child_reports_failure(
-        self,
-        short_dir: Path,
-    ) -> None:
+    def test_submit_to_an_exiting_child_reports_failure(self, short_dir: Path) -> None:
         async def run() -> bool:
             async with _hosted(short_dir) as (spec, serving):
                 assert await submit(spec.address, text="quit")

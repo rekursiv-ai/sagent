@@ -29,10 +29,7 @@ if TYPE_CHECKING:
     from sagent.scripts.prompt_debug.harness import CaseResult
 
 
-pytestmark = [
-    pytest.mark.network_anthropic,
-    pytest.mark.cli_real_llm,
-]
+pytestmark = [pytest.mark.network_anthropic, pytest.mark.cli_real_llm]
 
 
 async def _guard(case: Case, provider: str) -> CaseResult:
@@ -44,10 +41,7 @@ async def _guard(case: Case, provider: str) -> CaseResult:
             raise pytest.skip.Exception(f"{provider} unavailable: {e}") from e
 
 
-@pytest.mark.parametrize(
-    "provider",
-    ["anthropic", "openai"],
-)
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
 @pytest.mark.parametrize(
     "case",
     [pytest.param(case, id=case.name) for case in load_cases()],

@@ -592,9 +592,7 @@ async def test_the_catalog_lists_providers_or_one_providers_models(
 async def test_a_provider_s_models_are_listed_comma_separated(tmp_path: Path) -> None:
     rows = (_capability("first-1.0"), _capability("second-1.0"))
     catalog = ModelCatalog(
-        factories={
-            "scripted": partial(ScriptedProvider, models=ModelTable(rows=rows)),
-        },
+        factories={"scripted": partial(ScriptedProvider, models=ModelTable(rows=rows))},
     )
     team = Team(catalog=catalog)
     agent = Agent(

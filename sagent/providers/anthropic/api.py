@@ -52,12 +52,7 @@ else:
     httpx2 = lazy_import("httpx2")
 
 
-__all__ = [
-    "EXCHANGE_URL",
-    "Anthropic",
-    "AnthropicModel",
-    "exchange",
-]
+__all__ = ["EXCHANGE_URL", "Anthropic", "AnthropicModel", "exchange"]
 
 EXCHANGE_URL: Final = "https://api.anthropic.com/v1/oauth/token"
 
