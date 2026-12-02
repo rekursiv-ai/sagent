@@ -34,11 +34,11 @@ def _imports(path: Path) -> set[str]:
 
 
 def _outside_the_frontend() -> list[Path]:
-    """Return the package's modules but the frontend's and the entry point."""
+    """Return the package's modules but the frontends' and the entry point."""
     return [
         path
         for path in sorted(_ROOT.rglob("*.py"))
-        if "tui" not in path.relative_to(_ROOT).parts[:1]
+        if not any(part in ("tui", "server") for part in path.relative_to(_ROOT).parts[:1])
         and path.name != "__main__.py"
         and not path.name.endswith("_test.py")
     ]

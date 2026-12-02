@@ -74,6 +74,7 @@ dynamic = ["version"]
 
 [project.scripts]
 sagent = "sagent.tui.main:main"
+sagent-server = "sagent.server:main"
 
 [dependency-groups]
 

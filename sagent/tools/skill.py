@@ -138,6 +138,9 @@ class Skill:
     """The skills sagent ships, found last: a project's or the user's of the same
     name is found first."""
 
+    additional_dirs: tuple[Path, ...] = ()
+    """Extra skill roots supplied by a frontend or workspace profile."""
+
     display: ToolDisplay = field(default=ToolDisplay())
 
     tiers: frozenset[Tier] = TIERS
@@ -180,6 +183,7 @@ class Skill:
                 for d in (resolved, *resolved.parents)
                 if "Project" in self.tiers
             ),
+            *((directory, "user") for directory in self.additional_dirs),
             *user,
             (self.builtin_dir, "builtin"),
         ]
@@ -294,13 +298,21 @@ def _skills_under(
     skipped: list[Path],
 ) -> Iterator[SkillInfo]:
     """Yield every skill below ``root``, depth first, in name order; stamp each path read."""
+    resolved_root = root.resolve()
+    if resolved_root in visited:
+        return
+    visited.add(resolved_root)
     # Stamped before reading: a write landing between them then shows as a change.
     stamps.append((root, _stamp(root)))
+    direct_skill = root / "SKILL.md"
+    if direct_skill.is_file():
+        stamps.append((direct_skill, _stamp(direct_skill)))
+        info = _load(root, source, skipped)
+        if info is not None:
+            yield info
     for child in _subdirs(root):
-        resolved = child.resolve()
-        if resolved in visited:
+        if child.resolve() in visited:
             continue
-        visited.add(resolved)
         stamps.append((child / "SKILL.md", _stamp(child / "SKILL.md")))
         info = _load(child, source, skipped)
         if info is not None:
