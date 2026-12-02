@@ -476,7 +476,8 @@ def test_a_note_that_drives_the_model_is_shown_as_the_model_read_it() -> None:
     render(types.ModelResponseTextStreamed(text="held"))
     render(
         SystemMessage(
-            content="[talk t1 still running after 15s]\none", subtype="nudge"
+            content="[talk t1 still running after 15s]\none",
+            subtype="nudge",
         ),
     )
     assert printer.printed == [

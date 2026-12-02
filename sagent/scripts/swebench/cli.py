@@ -772,7 +772,11 @@ def _checkout(task: Task, *, mirror: Path, work: Path, run: Runner) -> Path:
     _must(run(argv, work, "", 600.0, None))
     _must(
         run(
-            ["git", "checkout", "--quiet", task.base_commit], checkout, "", 600.0, None
+            ["git", "checkout", "--quiet", task.base_commit],
+            checkout,
+            "",
+            600.0,
+            None,
         ),
     )
     return checkout

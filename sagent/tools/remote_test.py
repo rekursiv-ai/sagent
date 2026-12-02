@@ -2327,7 +2327,7 @@ def test_peer_messaging_lists_only_the_agents_that_allow_it(
     endpoint.publish()
     assert connection.lines == [
         encoded(
-            Peers(labels=("a@laptop",), statuses={"a@laptop": "Fixing the parser"})
+            Peers(labels=("a@laptop",), statuses={"a@laptop": "Fixing the parser"}),
         ),
     ]
 

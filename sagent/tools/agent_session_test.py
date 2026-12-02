@@ -731,7 +731,8 @@ async def test_a_drop_at_once_that_is_not_done_says_why(
             {"action": "compact", "prompt": "keep it"},
             Succeeded(
                 value=types.SessionCompacted(
-                    masked_tokens=9_000, replacement_tokens=90
+                    masked_tokens=9_000,
+                    replacement_tokens=90,
                 ),
             ),
             "Compacted (summary): ~9,000 to ~90 tokens.",

@@ -135,7 +135,8 @@ async def test_a_call_may_choose_backend_and_transport(searches: Searches) -> No
     _ = await settled(tool.call(_CONTEXT, {"query": "q"}))
     _ = await settled(
         tool.call(
-            _CONTEXT, {"query": "q", "backend": "searxng", "transport": "stdlib"}
+            _CONTEXT,
+            {"query": "q", "backend": "searxng", "transport": "stdlib"},
         ),
     )
     assert [(s["backend"], s["transport"]) for s in searches.seen] == [
