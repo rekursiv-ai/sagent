@@ -1575,7 +1575,7 @@ class Runtime:
             self._kill_detached(self._calls[cid])
         self.publish(
             ToolHaltCompleted(
-                outcome=Succeeded(value=None) if stopped else Cancelled()
+                outcome=Succeeded(value=None) if stopped else Cancelled(),
             ),
         )
 

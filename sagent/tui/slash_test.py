@@ -1566,7 +1566,9 @@ async def test_focus_on_a_lone_agent_lists_no_agents(
     assert runtime.mock_calls == []
     assert said == [
         CommandOutput(
-            tone="error", command="/focus", text="no agent 'a'; agents: none"
+            tone="error",
+            command="/focus",
+            text="no agent 'a'; agents: none",
         ),
     ]
 

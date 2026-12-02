@@ -393,7 +393,7 @@ async def test_overlapping_admissions_reserve_one_session_owner(
     )
     assert first_sent == [
         encoded(
-            Welcome(name="gpu1", resumed=False, calls=(), tools=template.digests())
+            Welcome(name="gpu1", resumed=False, calls=(), tools=template.digests()),
         ),
     ]
     if second == "same-token":
@@ -1214,7 +1214,11 @@ async def test_a_session_that_is_ending_takes_no_more_calls(tmp_path: Path) -> N
     host.reader.feed_data(
         encoded(
             Note(
-                id="n", sender="kid", recipient="other#s2", content="late", kind="ask"
+                id="n",
+                sender="kid",
+                recipient="other#s2",
+                content="late",
+                kind="ask",
             ),
         )
         + encoded(Ping()),
@@ -3050,7 +3054,10 @@ async def test_a_relay_link_resumes_a_dropped_call_and_removal_ends_the_session(
                 await endpoint.until(lambda e: e.up)
                 calling = asyncio.create_task(
                     endpoint.call(
-                        agent="Agent", window="w1", tool="Gate", arguments={}
+                        agent="Agent",
+                        window="w1",
+                        tool="Gate",
+                        arguments={},
                     ),
                 )
                 await served.gate.started.wait()

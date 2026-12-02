@@ -2694,7 +2694,8 @@ async def test_a_standing_record_outlives_a_new_window_until_withdrawn(
     assert isinstance(window[0], ContextClear)
     assert window[1:] == [
         UncategorizedRecord(
-            kind="note", payload={"what": "child", "standing": "child"}
+            kind="note",
+            payload={"what": "child", "standing": "child"},
         ),
     ]
     assert [r for r in agent.session.standing() if r.kind == "note"] == [record]

@@ -81,7 +81,7 @@ async def test_a_write_waits_for_another_agents_hold_then_sees_its_change(
     ):
         writing = tasks.create_task(
             settled(
-                Write().call(context, {"file_path": "notes.md", "content": "mine"})
+                Write().call(context, {"file_path": "notes.md", "content": "mine"}),
             ),
         )
         async with asyncio.timeout(1):

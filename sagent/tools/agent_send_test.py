@@ -544,7 +544,9 @@ async def test_a_delayed_message_reaches_whoever_holds_the_label_then(
     assert delay == 5
     assert new.runtime.inbox.drain_nowait() == [
         AgentMessage(
-            sender="Agent", recipient="bob", content="[delayed 5s] check back"
+            sender="Agent",
+            recipient="bob",
+            content="[delayed 5s] check back",
         ),
     ]
     assert old.runtime.inbox.drain_nowait() == []
