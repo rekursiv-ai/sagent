@@ -64,12 +64,7 @@ class UsageWindow:
 class ProcessPool(Resource, Protocol):
     """Running processes, each started before it is asked for."""
 
-    async def acquire(
-        self,
-        argv: Sequence[str],
-        *,
-        env: Mapping[str, str],
-    ) -> Process:
+    async def acquire(self, argv: Sequence[str], *, env: Mapping[str, str]) -> Process:
         """Return a process running ``argv`` in ``env``, started ahead if one was."""
         ...
 
@@ -139,12 +134,7 @@ class ProviderResources(Resource, Protocol):
 class ProviderFactory(Protocol):
     """Builds a provider, as a provider class's constructor does."""
 
-    def __call__(
-        self,
-        *,
-        name: str,
-        resources: ProviderResources,
-    ) -> Provider:
+    def __call__(self, *, name: str, resources: ProviderResources) -> Provider:
         """Return a provider the catalog knows as ``name``, sharing ``resources``."""
         ...
 

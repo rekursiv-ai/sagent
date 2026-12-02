@@ -70,23 +70,13 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from types import ModuleType
 
-    from sagent.model.capability import (
-        ModelCapability,
-        ModelSettings,
-    )
+    from sagent.model.capability import ModelCapability, ModelSettings
     from sagent.model.types import Request
-    from sagent.providers.types import (
-        ProviderResources,
-        ToolMount,
-        UsageWindow,
-    )
+    from sagent.providers.types import ProviderResources, ToolMount, UsageWindow
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "GoogleCLI",
-    "GoogleCLIModel",
-]
+__all__ = ["GoogleCLI", "GoogleCLIModel"]
 
 
 class GoogleCLI(HasModels, AsyncResource):
@@ -323,12 +313,7 @@ class GoogleCLIModel(AsyncResource):
             self._mount = await self.provider.resources.tool_server.mount()
         return self._mount
 
-    async def _start(
-        self,
-        request: Request,
-        *,
-        started_with: tuple[str, ...],
-    ) -> _Agy:
+    async def _start(self, request: Request, *, started_with: tuple[str, ...]) -> _Agy:
         """Start a fresh ``agy`` in a home of its own, and tell it the conversation."""
         await self._stop()
         mount = await self._mounted()
@@ -792,10 +777,7 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.extend(_transcript(history))
             # Labeled as a running process hears it (``_prompt_line``).
             case (
-                UserMessage(content=str() as text)
-                | AgentMessage(
-                    content=str() as text,
-                )
+                UserMessage(content=str() as text) | AgentMessage(content=str() as text)
             ) if text:
                 lines.append(f"User: {_prompt_line(record)}")
             case SystemMessage() | SessionContext():

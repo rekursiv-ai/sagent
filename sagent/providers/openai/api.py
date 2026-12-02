@@ -30,11 +30,7 @@ if TYPE_CHECKING:
     from sagent.providers.openai.compat import OpenAIModel
 
 
-__all__ = [
-    "EXCHANGE_URL",
-    "OpenAI",
-    "exchange",
-]
+__all__ = ["EXCHANGE_URL", "OpenAI", "exchange"]
 
 EXCHANGE_URL: Final = "https://auth.openai.com/oauth/token"
 
@@ -113,12 +109,7 @@ class OpenAI(ResponsesCompatible):
         return from_plain(reply.get("input_tokens"), int)
 
 
-def exchange(
-    subject: str,
-    *,
-    provider: str,
-    service_account: str,
-) -> dict[str, object]:
+def exchange(subject: str, *, provider: str, service_account: str) -> dict[str, object]:
     """Build OpenAI's token exchange request for an identity token.
 
     Args:

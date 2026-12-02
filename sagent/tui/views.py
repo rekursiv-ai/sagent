@@ -25,13 +25,7 @@ import logging
 
 from sagent.agent.types import Agent
 from sagent.tui.console import Title
-from sagent.tui.prompt import (
-    Deferred,
-    Navigation,
-    Panes,
-    commit_panes,
-    key_bindings,
-)
+from sagent.tui.prompt import Deferred, Navigation, Panes, commit_panes, key_bindings
 from sagent.tui.render import Scrollback, error_text
 from sagent.tui.replay import replay
 from sagent.tui.slash import Commands
@@ -54,10 +48,7 @@ else:
     key_binding = lazy_import("prompt_toolkit.key_binding")
 
 
-__all__ = [
-    "View",
-    "Views",
-]
+__all__ = ["View", "Views"]
 
 
 logger = logging.getLogger(__name__)

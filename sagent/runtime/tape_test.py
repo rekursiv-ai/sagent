@@ -34,9 +34,7 @@ from sagent.model.cost import TokenCost, TokenCount
 from sagent.model.scripted import call, reply
 from sagent.model.types import Response
 from sagent.runtime import tape
-from sagent.runtime.context import (
-    validate_context,
-)
+from sagent.runtime.context import validate_context
 from sagent.runtime.tape import (
     ContextSplice,
     InvalidReplacementError,
@@ -723,11 +721,7 @@ def test_splice_safe_repair_of_a_turn_merged_across_an_empty_note_is_a_fixed_poi
     None
 ):
     """The merge carries the call to before the note; its answer follows the call."""
-    history = [
-        reply("a"),
-        SessionContext(),
-        reply(calls=[call("Bash", "u0")]),
-    ]
+    history = [reply("a"), SessionContext(), reply(calls=[call("Bash", "u0")])]
     once = splice_safe_repair(history)
     assert splice_safe_repair(once) == once
     assert [type(e).__name__ for e in once] == [
@@ -785,10 +779,7 @@ def test_merging_tolerates_turns_without_text() -> None:
 def test_a_merge_across_senders_keeps_the_attachments() -> None:
     picture = Attachment(mime_descriptor="image/png", data=b"p")
     merged = coalesce_roles(
-        (
-            _user("u"),
-            AgentMessage(sender="A", content="a", attachments=(picture,)),
-        ),
+        (_user("u"), AgentMessage(sender="A", content="a", attachments=(picture,))),
     )
     assert merged == (UserMessage(content="u\n\n[from A]: a", attachments=(picture,)),)
 
@@ -1128,9 +1119,7 @@ def test_unpaired_call_ids_closes_pending_at_the_next_model_turn() -> None:
                 result=UncategorizedToolResult(),
             ),
         ),
-    ) == frozenset(
-        {"a"},
-    )
+    ) == frozenset({"a"})
 
 
 def test_unpaired_call_ids_of_a_paired_payload_is_empty() -> None:

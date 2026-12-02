@@ -38,12 +38,7 @@ else:
     httpx2 = lazy_import("httpx2")
 
 
-__all__ = [
-    "Closable",
-    "SharedResources",
-    "SubprocessPool",
-    "close_all",
-]
+__all__ = ["Closable", "SharedResources", "SubprocessPool", "close_all"]
 
 
 class SubprocessPool(AsyncResource):
@@ -62,12 +57,7 @@ class SubprocessPool(AsyncResource):
             tuple[str, asyncio.Task[Process]],
         ] = {}
 
-    async def acquire(
-        self,
-        argv: Sequence[str],
-        *,
-        env: Mapping[str, str],
-    ) -> Process:
+    async def acquire(self, argv: Sequence[str], *, env: Mapping[str, str]) -> Process:
         """Return a process running ``argv`` in ``env``, and start its successor.
 
         Args:
@@ -170,9 +160,7 @@ class SharedResources(AsyncResource):
         if self._http is None:
             # One stalled Wi-Fi connect outlasts httpx's 5s default; the read
             # timeout is the stream's idle allowance, not the turn's length.
-            self._http = httpx2.AsyncClient(
-                timeout=httpx2.Timeout(600.0, connect=30.0),
-            )
+            self._http = httpx2.AsyncClient(timeout=httpx2.Timeout(600.0, connect=30.0))
         return self._http
 
     def process_pool(self, name: str) -> SubprocessPool:

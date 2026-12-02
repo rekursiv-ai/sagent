@@ -177,12 +177,7 @@ async def test_a_get_returns_the_pages_text(fetches: Fetches) -> None:
 
 @pytest.mark.asyncio
 async def test_a_lowercase_method_is_accepted(fetches: Fetches) -> None:
-    await settled(
-        WebFetch().call(
-            _CONTEXT,
-            {"url": "https://e.com", "method": "post"},
-        ),
-    )
+    await settled(WebFetch().call(_CONTEXT, {"url": "https://e.com", "method": "post"}))
     assert fetches.seen[0]["method"] == "POST"
 
 
@@ -191,10 +186,7 @@ async def test_an_unknown_method_is_an_argument_error(fetches: Fetches) -> None:
     with pytest.raises(ValueError, match="'method' must be one of"):
         _ = (
             await WebFetch()
-            .call(
-                _CONTEXT,
-                {"url": "https://e.com", "method": "PUT"},
-            )
+            .call(_CONTEXT, {"url": "https://e.com", "method": "PUT"})
             .result
         )
     assert fetches.seen == []
@@ -218,10 +210,7 @@ async def test_a_body_must_fit_the_method(
     error: str,
 ) -> None:
     result = await settled(
-        WebFetch().call(
-            _CONTEXT,
-            {"url": "https://e.com", **arguments},
-        ),
+        WebFetch().call(_CONTEXT, {"url": "https://e.com", **arguments}),
     )
     assert result == ToolMessage(
         call_id="",
@@ -236,16 +225,10 @@ async def test_a_body_must_fit_the_method(
 async def test_a_post_sends_its_body(fetches: Fetches) -> None:
     tool = WebFetch()
     _ = await settled(
-        tool.call(
-            _CONTEXT,
-            {"url": "https://e.com", "method": "POST", "json": None},
-        ),
+        tool.call(_CONTEXT, {"url": "https://e.com", "method": "POST", "json": None}),
     )
     _ = await settled(
-        tool.call(
-            _CONTEXT,
-            {"url": "https://e.com", "method": "POST", "json": [1]},
-        ),
+        tool.call(_CONTEXT, {"url": "https://e.com", "method": "POST", "json": [1]}),
     )
     _ = await settled(
         tool.call(
@@ -306,12 +289,7 @@ async def test_a_post_is_never_replayed(fetches: Fetches) -> None:
 async def test_a_long_page_is_cut_with_a_note(fetches: Fetches) -> None:
     fetches.text = "".join(f"line {i:03}\n" for i in range(100))
     context = ToolContext(cwd=Path("/"), max_result_chars=200)
-    result = await settled(
-        WebFetch().call(
-            context,
-            {"url": "https://e.com"},
-        ),
-    )
+    result = await settled(WebFetch().call(context, {"url": "https://e.com"}))
     assert result.text() is not None
     body, note = result.text().rsplit("\n... ", 1)
     kept = body.splitlines()
@@ -323,12 +301,7 @@ async def test_a_long_page_is_cut_with_a_note(fetches: Fetches) -> None:
 @pytest.mark.asyncio
 async def test_a_bot_block_says_how_to_clear_it(fetches: Fetches) -> None:
     fetches.error = CloudflareChallengeError(url="https://e.com")
-    result = await settled(
-        WebFetch().call(
-            _CONTEXT,
-            {"url": "https://e.com"},
-        ),
-    )
+    result = await settled(WebFetch().call(_CONTEXT, {"url": "https://e.com"}))
     assert result == ToolMessage(
         call_id="",
         state="done",

@@ -208,10 +208,7 @@ async def test_saving_and_forgetting_leave_a_memory_whose_name_ends_the_same(
     await _save(memory, "testing")
     assert (tmp_path / "feedback_unit_testing.md").exists()
     forgot = await settled(
-        memory.call(
-            ToolContext(cwd=tmp_path),
-            {"action": "forget", "name": "testing"},
-        ),
+        memory.call(ToolContext(cwd=tmp_path), {"action": "forget", "name": "testing"}),
     )
     assert forgot.text() == "Forgot feedback_testing.md."
     assert forgot.is_error is False
@@ -233,16 +230,10 @@ async def test_forget_removes_every_type_of_a_name_and_keeps_other_lines(
     with (tmp_path / "MEMORY.md").open("a") as index:
         index.write("\n  \nhand-written line\n")
     result = await settled(
-        memory.call(
-            ToolContext(cwd=tmp_path),
-            {"action": "forget", "name": "role"},
-        ),
+        memory.call(ToolContext(cwd=tmp_path), {"action": "forget", "name": "role"}),
     )
     assert result.text() == "Forgot user_role.md, reference_role.md."
-    assert _names(tmp_path) == [
-        "MEMORY.md",
-        "feedback_keep.md",
-    ]
+    assert _names(tmp_path) == ["MEMORY.md", "feedback_keep.md"]
     assert (tmp_path / "MEMORY.md").read_text() == (
         "- [keep](feedback_keep.md) -- keep\nhand-written line\n"
     )
@@ -257,10 +248,7 @@ async def test_a_name_that_files_like_another_is_refused_not_overwritten(
     await _save(memory, "Foo Bar")
     saved = await _save(memory, "foo-bar", content="y")
     forgot = await settled(
-        memory.call(
-            ToolContext(cwd=tmp_path),
-            {"action": "forget", "name": "foo-bar"},
-        ),
+        memory.call(ToolContext(cwd=tmp_path), {"action": "forget", "name": "foo-bar"}),
     )
     assert saved.is_error is True
     assert saved.text() == (

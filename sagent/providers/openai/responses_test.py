@@ -27,11 +27,7 @@ from sagent.journal.types import (
 )
 from sagent.model.capability import ModelLimits, ModelSettings, model_setting_names
 from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
-from sagent.model.exceptions import (
-    DisconnectedError,
-    RateLimitedError,
-    RefusedError,
-)
+from sagent.model.exceptions import DisconnectedError, RateLimitedError, RefusedError
 from sagent.model.types import CallChunk, Request, TextChunk
 from sagent.providers.openai import responses, wire
 from sagent.providers.openai.api import OpenAI
@@ -128,11 +124,7 @@ def test_encode_renders_each_record_as_its_input_item() -> None:
         ToolMessage(
             call_id="toolu_a",
             state="done",
-            stdout=(
-                "x = 1",
-                image,
-                pdf,
-            ),
+            stdout=("x = 1", image, pdf),
             result=UncategorizedToolResult(),
         ),
         ToolMessage(
@@ -271,12 +263,9 @@ def test_encode_asks_for_reasoning_at_the_effort_chosen() -> None:
     }
     assert body["include"] == ["reasoning.encrypted_content"]
     # No summary unless one is asked for, and only GPT-5.6 on reasons over every turn.
-    assert _encode(
-        Request(),
-        "gpt-5.5",
-        thinking_effort="low",
-        thinking_output="none",
-    )["reasoning"] == {"effort": "low"}
+    assert _encode(Request(), "gpt-5.5", thinking_effort="low", thinking_output="none")[
+        "reasoning"
+    ] == {"effort": "low"}
 
 
 def test_encode_sends_the_tier_and_a_temperature_only_where_they_apply() -> None:
@@ -354,9 +343,9 @@ def test_an_openai_summary_returns_as_its_compaction_item() -> None:
 
 def test_feed_returns_the_text_and_reasoning_as_they_arrive() -> None:
     reader = _reader()
-    assert reader.feed(
-        {"type": "response.output_text.delta", "delta": "Hi"},
-    ) == (TextChunk(text="Hi"),)
+    assert reader.feed({"type": "response.output_text.delta", "delta": "Hi"}) == (
+        TextChunk(text="Hi"),
+    )
     for kind in (
         "response.reasoning_summary_text.delta",
         "response.reasoning_text.delta",
@@ -769,9 +758,9 @@ def test_a_refusal_with_no_item_id_is_shown_once() -> None:
         TextChunk(text="No."),
     )
     assert reader.feed({"type": "response.refusal.done", "refusal": "No."}) == ()
-    assert reader.feed(
-        {"type": "response.refusal.done", "item_id": "other"},
-    ) == (TextChunk(text=""),)
+    assert reader.feed({"type": "response.refusal.done", "item_id": "other"}) == (
+        TextChunk(text=""),
+    )
 
 
 def test_an_item_with_no_index_follows_those_before_it() -> None:

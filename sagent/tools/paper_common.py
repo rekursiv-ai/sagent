@@ -25,11 +25,7 @@ if TYPE_CHECKING:
     from wesearch.paper.details import Listing
 
 
-__all__ = [
-    "listed",
-    "paper_ids",
-    "summary_ids",
-]
+__all__ = ["listed", "paper_ids", "summary_ids"]
 
 
 def paper_ids(

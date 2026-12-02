@@ -534,9 +534,7 @@ async def test_each_item_is_seen_as_it_is_read_while_the_tool_runs() -> None:
 
 @pytest.mark.parametrize("shown", [None, "a\n... (1 lines omitted)\nc\n"])
 @pytest.mark.asyncio
-async def test_a_view_goes_to_the_record_beside_every_item(
-    shown: str | None,
-) -> None:
+async def test_a_view_goes_to_the_record_beside_every_item(shown: str | None) -> None:
     out, err = Stream[str](), Stream[str]()
     for line in ("a\n", "b\n", "c\n"):
         out.write(line)
@@ -1456,11 +1454,7 @@ def test_fit_always_keeps_some_of_the_first_unit() -> None:
             25,
             "a\n... (1 chars omitted)\n... (1 lines omitted)\n\n",
         ),
-        (
-            ["a\n", "b\n", "c" * 30 + "\n"],
-            40,
-            "a\nb\n... (1 lines omitted)\n",
-        ),
+        (["a\n", "b\n", "c" * 30 + "\n"], 40, "a\nb\n... (1 lines omitted)\n"),
     ],
     ids=[
         "the-end-gets-three-fifths",

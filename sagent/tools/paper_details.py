@@ -15,12 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Literal
 
 import asyncio
 
-from wesearch.paper.details import (
-    citations,
-    metadata,
-    metadata_batch,
-    references,
-)
+from wesearch.paper.details import citations, metadata, metadata_batch, references
 from wesearch.paper.errors import PaperError
 from wesearch.paper.ids import normalize_id, s2_wire_id
 from wesearch.paper.render import format_block
@@ -29,11 +24,7 @@ import cachetools
 
 from sagent.journal.types import PaperDetailsResult
 from sagent.tools.display import ToolDisplay
-from sagent.tools.paper_common import (
-    listed,
-    paper_ids,
-    summary_ids,
-)
+from sagent.tools.paper_common import listed, paper_ids, summary_ids
 from sagent.tools.types import (
     Arg,
     ToolOutput,
@@ -53,9 +44,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "PaperDetails",
-]
+__all__ = ["PaperDetails"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,10 +74,7 @@ class PaperDetails:
             " one id in 'ids'.",
         ] = None
         source: Annotated[
-            Literal[
-                "s2",
-                "openalex",
-            ],
+            Literal["s2", "openalex"],
             "Citation-graph backend for references/citations. Default 's2'"
             " (Semantic Scholar; DOI + arXiv, flags influential edges). 'openalex'"
             " (DOI only; independent quota, broad non-CS coverage; no influential"
@@ -259,11 +245,7 @@ class PaperDetails:
                 ),
             ]
         else:
-            records = await asyncio.to_thread(
-                metadata_batch,
-                wire,
-                session=session,
-            )
+            records = await asyncio.to_thread(metadata_batch, wire, session=session)
         text = "\n\n".join(
             format_block(r, abstract_chars=abstract_chars)
             if r is not None

@@ -63,11 +63,7 @@ from sagent.host.wire import (
     encoded,
     received,
 )
-from sagent.journal.types import (
-    AgentMessage,
-    UncategorizedToolResult,
-    stored_record,
-)
+from sagent.journal.types import AgentMessage, UncategorizedToolResult, stored_record
 from sagent.lib.files.owner_only import open_private
 from sagent.lib.posix.pids import unlocked_within
 from sagent.lib.posix.sockets import socket_address
@@ -216,11 +212,7 @@ def test_fingerprint_tracks_daemon_and_shared_sources_not_tests(
 ) -> None:
     paths = [
         tmp_path / name
-        for name in (
-            "sagent/host/daemon.py",
-            "lib/helper.py",
-            "treekle/codec.py",
-        )
+        for name in ("sagent/host/daemon.py", "lib/helper.py", "treekle/codec.py")
     ]
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -314,11 +306,7 @@ async def test_startup_reports_child_exit_without_waiting_for_deadline(
         "time",
         SimpleNamespace(monotonic=iter([0, 1, 2, 100]).__next__),
     )
-    monkeypatch.setattr(
-        daemon,
-        "asyncio",
-        SimpleNamespace(sleep=sleep),
-    )
+    monkeypatch.setattr(daemon, "asyncio", SimpleNamespace(sleep=sleep))
     with pytest.raises(RuntimeError, match=f"exited with status {exit_code}") as exc:
         _ = await ensure(dirs, version="test")
     assert str(dirs.state / "daemon.log") in str(exc.value)
@@ -396,11 +384,7 @@ async def test_startup_retries_one_live_child_until_it_answers(
 
     monkeypatch.setattr(daemon, "control", partial(_control_answers, answers=answers))
     monkeypatch.setattr(daemon, "_spawn", spawn)
-    monkeypatch.setattr(
-        daemon,
-        "asyncio",
-        SimpleNamespace(sleep=sleep),
-    )
+    monkeypatch.setattr(daemon, "asyncio", SimpleNamespace(sleep=sleep))
     assert await ensure(dirs, version="new") == ready
     assert spawned == ["new"]
     assert sleeps == [0.02, 0.02, 0.02]
@@ -858,14 +842,7 @@ async def test_daemon_serves_controls_and_hands_state_to_exec(
             socket_address(dirs.state / "daemon.sock"),
         )
         writer.write(
-            encoded(
-                Hello(
-                    version=VERSION,
-                    token="",
-                    session_id="kept",
-                    client="here",
-                ),
-            ),
+            encoded(Hello(version=VERSION, token="", session_id="kept", client="here")),
         )
         assert isinstance(await received(reader), Welcome)
         writer.write(encoded(Peers(labels=("registered",))))
@@ -902,14 +879,7 @@ async def test_daemon_serves_controls_and_hands_state_to_exec(
             socket_address(dirs.state / "daemon.sock"),
         )
         writer.write(
-            encoded(
-                Hello(
-                    version=VERSION,
-                    token="",
-                    session_id="kept",
-                    client="here",
-                ),
-            ),
+            encoded(Hello(version=VERSION, token="", session_id="kept", client="here")),
         )
         welcome = await received(reader)
         assert isinstance(welcome, Welcome)
@@ -1214,10 +1184,7 @@ async def test_message_transition_over_the_daemon_socket(
             for address in ("", "b", "b#", "b#../receiver", "b@host#receiver"):
                 sender.writer.write(encoded(replace(note, recipient=address)))
                 await sender.expect(
-                    Refused(
-                        id=note.id,
-                        reason=f"Agent {address!r} is not reachable.",
-                    ),
+                    Refused(id=note.id, reason=f"Agent {address!r} is not reachable."),
                 )
         sender.writer.write(encoded(note) * 2)
         await sender.expect(Ack(id=note.id))
@@ -1328,11 +1295,7 @@ class _ModelClient:
             if clients
             else frozenset(
                 encoded(Peers(labels=labels))
-                for labels in (
-                    (),
-                    ("a#sender",),
-                    ("b#receiver",),
-                )
+                for labels in ((), ("a#sender",), ("b#receiver",))
             ),
         )
         clients.append(client)
@@ -1657,18 +1620,8 @@ async def test_reply_debts_survive_a_resumable_disconnect(
             (connection,) = await strings.add(dirs, peer_messaging=True)
             links = [tls_link(SavedRemote(url=connection.url))]
         async with (
-            RemoteSession(
-                links,
-                team=a,
-                client="here",
-                retry_sec=100,
-            ) as sender,
-            RemoteSession(
-                links,
-                team=b,
-                client="here",
-                retry_sec=100,
-            ) as receiver,
+            RemoteSession(links, team=a, client="here", retry_sec=100) as sender,
+            RemoteSession(links, team=b, client="here", retry_sec=100) as receiver,
         ):
             first = next(iter(sender.endpoints().values()))
             second = next(iter(receiver.endpoints().values()))

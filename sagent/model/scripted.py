@@ -36,13 +36,7 @@ if TYPE_CHECKING:
     from sagent.providers.types import ProviderResources, UsageWindow
 
 
-__all__ = [
-    "Reply",
-    "ScriptedModel",
-    "ScriptedProvider",
-    "call",
-    "reply",
-]
+__all__ = ["Reply", "ScriptedModel", "ScriptedProvider", "call", "reply"]
 
 
 type Reply = Response | BaseException | Callable[[Request], Response]

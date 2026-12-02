@@ -38,9 +38,7 @@ if TYPE_CHECKING:
     import httpx2
 
 
-__all__ = [
-    "WorkloadIdentity",
-]
+__all__ = ["WorkloadIdentity"]
 
 
 class _Http(Protocol):

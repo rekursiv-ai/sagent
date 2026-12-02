@@ -119,11 +119,7 @@ class Wheel:
                 if isinstance(source, dict) and "git" in source
                 for part in (
                     "--with",
-                    _git_requirement(
-                        name,
-                        cast(dict[str, str], source),
-                        locked=locked,
-                    ),
+                    _git_requirement(name, cast(dict[str, str], source), locked=locked),
                 )
             ),
             "python",

@@ -36,13 +36,7 @@ import time
 
 from sagent.journal.types import BashResult
 from sagent.lib.posix.child import Child, finish
-from sagent.tools.command_analyzer import (
-    ReadOnly,
-    Rewrite,
-    ShellTool,
-    moves,
-    rewrite,
-)
+from sagent.tools.command_analyzer import ReadOnly, Rewrite, ShellTool, moves, rewrite
 from sagent.tools.display import DisplaySpec, ToolDisplay
 from sagent.tools.types import (
     Arg,
@@ -63,9 +57,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Bash",
-]
+__all__ = ["Bash"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -190,11 +182,7 @@ class Bash:
         command = arguments.get("command")
         if not isinstance(command, str):
             return None
-        return rewrite(
-            command,
-            peers=self.peers,
-            reads=self.read_only.reads(command),
-        )
+        return rewrite(command, peers=self.peers, reads=self.read_only.reads(command))
 
     def call(
         self,
@@ -398,10 +386,7 @@ class Bash:
         if (
             not printed.unrecorded
             and not stderr_printed.unrecorded
-            and view.strip()
-            == "".join(
-                (*lines, *stderr_printed.lines),
-            ).strip()
+            and view.strip() == "".join((*lines, *stderr_printed.lines)).strip()
         ):
             return code, None
         return code, view + (f"\n[exit {code}]" if code not in (None, 0) else "")

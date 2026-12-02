@@ -388,9 +388,7 @@ def test_streamed_scrollback_equals_replay_from_supplied_records() -> None:
             types.ToolCohortStarted(),
             echo,
             edit,
-            types.ModelResponseCompleted(
-                outcome=Succeeded(value=_turn(background)),
-            ),
+            types.ModelResponseCompleted(outcome=Succeeded(value=_turn(background))),
             pending,
             types.ToolCohortStarted(),
             types.ModelResponseCompleted(outcome=Succeeded(value=later)),

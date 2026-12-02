@@ -151,11 +151,7 @@ class Scrollback:
             self.printer.call(header)
             job = self._jobs.get(header.key)
             if job is not None:
-                self.printer.output(
-                    f"[detached; {job}]",
-                    display=_NOTED,
-                    header=header,
-                )
+                self.printer.output(f"[detached; {job}]", display=_NOTED, header=header)
 
     def _holds(self, record: Record) -> bool:
         """Return whether ``record`` belongs with the held labels: a call, or its stub."""
@@ -258,9 +254,7 @@ class Scrollback:
             case types.SessionCompactCompleted(outcome=outcome):
                 self._flush()
                 p.note(_compacted(outcome))
-            case types.SessionContextUpdateCompleted(
-                outcome=Succeeded(value=context),
-            ):
+            case types.SessionContextUpdateCompleted(outcome=Succeeded(value=context)):
                 for path in context.skipped_instruction_files:
                     self._flush()
                     p.error(f"Skipping {path}: see the log for why.", prose=True)
@@ -447,10 +441,7 @@ class Scrollback:
             del self._calls[header.key]
             if event.is_error:
                 p.failed(f"{label}: {_without_reminders(event.text())}", header=header)
-        elif isinstance(event, ModelIdle) and isinstance(
-            event.outcome,
-            Failed,
-        ):
+        elif isinstance(event, ModelIdle) and isinstance(event.outcome, Failed):
             p.error(f"{label}: {error_text(event.outcome.exception)}", prose=True)
         elif isinstance(event, types.ModelResponseSuspended):
             if event.reset_at_by_login:
@@ -614,12 +605,7 @@ def stamped(
     )
 
 
-def show_result(
-    printer: Printer,
-    result: ToolMessage,
-    *,
-    header: Header,
-) -> None:
+def show_result(printer: Printer, result: ToolMessage, *, header: Header) -> None:
     """Print a tool call's record: an error in full, an edit or a write as a diff.
 
     A failed call prints its whole text. A ``pending`` record prints nothing:

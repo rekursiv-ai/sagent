@@ -272,12 +272,7 @@ def _source_names(
 
 # Cached by file: the tests that walk one module's graph share what they read.
 @functools.cache
-def _imported_names(
-    source: Path,
-    *,
-    package: str,
-    counted: Counted,
-) -> frozenset[str]:
+def _imported_names(source: Path, *, package: str, counted: Counted) -> frozenset[str]:
     """Return every dotted name ``source`` imports, with each package on the way."""
     return imported_names(
         source.read_text(encoding="utf-8"),

@@ -175,10 +175,7 @@ async def test_the_key_is_read_from_dashscope_api_key(
 
 def test_a_model_of_unknown_reply_length_is_sent_no_cap() -> None:
     dashscope = DashScope(api_key="k")
-    capability = replace(
-        dashscope["qwen-plus-3.7"].capability,
-        limits=ModelLimits(),
-    )
+    capability = replace(dashscope["qwen-plus-3.7"].capability, limits=ModelLimits())
     model = OpenAIModel(
         provider=dashscope,
         capability=capability,

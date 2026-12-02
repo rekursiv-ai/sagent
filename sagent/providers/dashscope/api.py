@@ -27,9 +27,7 @@ if TYPE_CHECKING:
     from sagent.providers.openai.compat import OpenAIModel
 
 
-__all__ = [
-    "DashScope",
-]
+__all__ = ["DashScope"]
 
 
 class DashScope(OpenAICompatible):

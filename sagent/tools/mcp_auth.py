@@ -40,12 +40,7 @@ import httpx2
 from sagent.lib.files.owner_only import write_private
 from sagent.lib.userdirs import config_dir
 from sagent.model.exceptions import AuthError
-from sagent.providers.login import (
-    file_lock,
-    open_browser,
-    read_pasted_code,
-    redirected,
-)
+from sagent.providers.login import file_lock, open_browser, read_pasted_code, redirected
 
 
 if TYPE_CHECKING:
@@ -72,12 +67,7 @@ else:
     shared_auth = lazy_import("mcp.shared.auth")
 
 
-__all__ = [
-    "McpTokenStorage",
-    "login_auth",
-    "session_auth",
-    "sign_ins",
-]
+__all__ = ["McpTokenStorage", "login_auth", "session_auth", "sign_ins"]
 
 
 _HELD = ContextVar[frozenset[tuple[Path, asyncio.Task[object] | None]]](

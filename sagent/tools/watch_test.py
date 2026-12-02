@@ -196,9 +196,7 @@ def test_a_clear_after_the_first_record_is_shown() -> None:
     assert lines([ContextClear()], start=1, label="Agent", tools={}) == ["r1 [clear]"]
 
 
-def _watched(
-    journal: RecordingJournal | None = None,
-) -> tuple[Team, Agent, Agent]:
+def _watched(journal: RecordingJournal | None = None) -> tuple[Team, Agent, Agent]:
     """Return a team of ``Agent``, journaled, and its ``watcher``, both unopened."""
     team = Team(catalog=ModelCatalog(factories={}))
     agent = Agent(
@@ -328,9 +326,7 @@ def test_a_turn_a_clear_stopped_is_told_as_the_clear_not_a_halt() -> None:
     "event",
     [
         types.ModelResponseCompleted(outcome=Cancelled()),
-        types.ModelResponseCompleted(
-            outcome=Failed(exception=ValueError("down")),
-        ),
+        types.ModelResponseCompleted(outcome=Failed(exception=ValueError("down"))),
         types.ModelHalt(),
         ModelIdle(outcome=Succeeded(value=None)),
     ],

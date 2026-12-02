@@ -1210,11 +1210,7 @@ class TestTerminalBranchEdges:
         with mock.patch.dict(os.environ, {"PATH": "/bin"}, clear=True):
             term = Terminal(["true"], clean_env=True, env={"CUSTOM": "yes"})
             child_env = term._child_env()
-        assert child_env == {
-            "PATH": "/bin",
-            "TERM": "xterm-256color",
-            "CUSTOM": "yes",
-        }
+        assert child_env == {"PATH": "/bin", "TERM": "xterm-256color", "CUSTOM": "yes"}
 
     def test_start_rejects_missing_bash(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def which(cmd: str) -> str | None:

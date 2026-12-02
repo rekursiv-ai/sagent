@@ -64,24 +64,13 @@ if TYPE_CHECKING:
     from types import ModuleType
 
     from sagent.journal.types import SessionRecord
-    from sagent.model.capability import (
-        ModelCapability,
-        ModelLimits,
-        ModelSettings,
-    )
+    from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
     from sagent.model.types import Request, Response, TextChunk
-    from sagent.providers.types import (
-        ProviderResources,
-        ToolMount,
-        UsageWindow,
-    )
+    from sagent.providers.types import ProviderResources, ToolMount, UsageWindow
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "AnthropicCLI",
-    "AnthropicCLIModel",
-]
+__all__ = ["AnthropicCLI", "AnthropicCLIModel"]
 
 
 class AnthropicCLI(HasModels, AsyncResource):
@@ -788,10 +777,7 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.extend(_transcript(history))
             # Labeled as a running process hears it (``_prompt_line``).
             case (
-                UserMessage(content=str() as text)
-                | AgentMessage(
-                    content=str() as text,
-                )
+                UserMessage(content=str() as text) | AgentMessage(content=str() as text)
             ) if text:
                 lines.append(f"User: {_prompt_line(record)}")
             case SystemMessage() | SessionContext():

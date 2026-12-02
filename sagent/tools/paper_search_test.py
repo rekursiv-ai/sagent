@@ -225,10 +225,7 @@ async def test_a_captcha_names_the_source_as_a_user_knows_it(
 ) -> None:
     _searches(monkeypatch, PuzzleChallengeError("blocked"))
     failed = await settled(
-        _tool().call(
-            ToolContext(cwd=tmp_path),
-            {"query": "x", "source": source},
-        ),
+        _tool().call(ToolContext(cwd=tmp_path), {"query": "x", "source": source}),
     )
     assert failed.text().startswith(f"{named} returned a CAPTCHA: blocked.")
 

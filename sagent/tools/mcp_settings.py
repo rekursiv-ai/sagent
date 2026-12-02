@@ -45,10 +45,7 @@ if TYPE_CHECKING:
     from sagent.tools.mcp import McpScope
 
 
-__all__ = [
-    "McpSettings",
-    "add_config_arguments",
-]
+__all__ = ["McpSettings", "add_config_arguments"]
 
 
 def add_config_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]:

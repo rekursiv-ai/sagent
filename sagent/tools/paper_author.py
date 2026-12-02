@@ -48,9 +48,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "PaperAuthor",
-]
+__all__ = ["PaperAuthor"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -216,11 +214,7 @@ class PaperAuthor:
             elif a.operation == "papers":
                 text = await self._papers(ids[0], a, session=session)
             else:
-                records = await asyncio.to_thread(
-                    author_metadata,
-                    ids,
-                    session=session,
-                )
+                records = await asyncio.to_thread(author_metadata, ids, session=session)
                 text = "\n\n".join(
                     format_author_block(r) if r is not None else f"{label}: not found"
                     for label, r in zip(ids, records, strict=True)

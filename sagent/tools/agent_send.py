@@ -44,9 +44,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "AgentSend",
-]
+__all__ = ["AgentSend"]
 
 
 logger = logging.getLogger(__name__)
@@ -62,11 +60,7 @@ class AgentSend:
 
         to: Annotated[str, "Label of the target agent, parent, or user."]
         content: Annotated[str, "The message text."]
-        delay: Annotated[
-            int,
-            "Seconds to wait before delivering.",
-            Arg(minimum=0),
-        ] = 0
+        delay: Annotated[int, "Seconds to wait before delivering.", Arg(minimum=0)] = 0
 
     name = "AgentSend"
     description = (files(__package__) / "assets" / "agentsend.md").read_text(
@@ -77,9 +71,7 @@ class AgentSend:
     team: Team = field(repr=False)
     """Who can be reached."""
 
-    display: ToolDisplay = field(
-        default=ToolDisplay(command=DisplaySpec(lines=(4, 2))),
-    )
+    display: ToolDisplay = field(default=ToolDisplay(command=DisplaySpec(lines=(4, 2))))
 
     def summary(self, arguments: Mapping[str, PlainTree]) -> str:
         """Return ``AgentSend →<to>``, then the message's lines."""
@@ -214,10 +206,7 @@ class AgentSend:
             if a.to in self.team or a.to == "user"
             else f"Sent to {a.to}; you are told if it does not arrive."
         )
-        return ToolOutput(
-            stdout=(f"{started}{sent}",),
-            result=AgentSendResult(to=a.to),
-        )
+        return ToolOutput(stdout=(f"{started}{sent}",), result=AgentSendResult(to=a.to))
 
     # A root kept from spawning, such as a watcher gated off AgentSpawn, starts none:
     # its watcher would be a spawn it may not make.

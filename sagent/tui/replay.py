@@ -28,9 +28,7 @@ if TYPE_CHECKING:
     from sagent.tui.render import Scrollback
 
 
-__all__ = [
-    "replay",
-]
+__all__ = ["replay"]
 
 
 def replay(agent: Agent, scrollback: Scrollback) -> None:

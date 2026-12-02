@@ -72,28 +72,14 @@ from sagent.model.exceptions import (
     RateLimitedError,
     RefusedError,
 )
-from sagent.model.scripted import (
-    Reply,
-    ScriptedModel,
-    ScriptedProvider,
-    call,
-    reply,
-)
+from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers.openai import wire
 from sagent.providers.types import Model
 from sagent.runtime import runtime
-from sagent.runtime.context import (
-    InvalidContextError,
-    validate_context,
-)
+from sagent.runtime.context import InvalidContextError, validate_context
 from sagent.runtime.exceptions import UserFacingError, log_task_exception
-from sagent.runtime.runtime import (
-    Await,
-    Compactor,
-    GatedDeque,
-    Runtime,
-)
+from sagent.runtime.runtime import Await, Compactor, GatedDeque, Runtime
 from sagent.runtime.tape import (
     ContextSplice,
     InvalidReplacementError,
@@ -223,10 +209,7 @@ class Gated:
             raise RuntimeError("boom")
         self.finished.append(tag)
         return ToolOutput(
-            stdout=(
-                str(arguments.get("out", self.output)),
-                *self.attachments,
-            ),
+            stdout=(str(arguments.get("out", self.output)), *self.attachments),
             result=UncategorizedToolResult(),
         )
 
@@ -1822,10 +1805,7 @@ async def test_calls_on_either_side_of_an_exclusive_call_run_in_parallel() -> No
 async def test_an_unkeyed_call_waits_for_an_exclusive_call_before_it() -> None:
     tool = Gated(hold=True)
     script = reply(
-        calls=[
-            call("echo", "bash", tag="bash", key="*"),
-            call("echo", "r", tag="r"),
-        ],
+        calls=[call("echo", "bash", tag="bash", key="*"), call("echo", "r", tag="r")],
     )
     async with Harness(script, reply("done"), tools=[tool]) as h:
         h.push(_user("go"))
@@ -1841,10 +1821,7 @@ async def test_an_unkeyed_call_waits_for_an_exclusive_call_before_it() -> None:
 async def test_an_exclusive_call_does_not_wait_for_an_unkeyed_call_before_it() -> None:
     tool = Gated(hold=True)
     script = reply(
-        calls=[
-            call("echo", "r", tag="r"),
-            call("echo", "bash", tag="bash", key="*"),
-        ],
+        calls=[call("echo", "r", tag="r"), call("echo", "bash", tag="bash", key="*")],
     )
     async with Harness(script, reply("done"), tools=[tool]) as h:
         h.push(_user("go"))
@@ -2221,9 +2198,7 @@ async def test_a_verb_stopping_the_tools_acts_after_a_halt(verb: RuntimeEvent) -
         h.push(ModelHalt())
         await h.seen(ModelHalt)
         h.push(verb)
-        await h.until(
-            lambda: not (h.runtime.running_tools or h.runtime.detached),
-        )
+        await h.until(lambda: not (h.runtime.running_tools or h.runtime.detached))
         await spin()
         assert len(h.requests()) == 1
         h.push(_user("resume"))
@@ -3180,12 +3155,7 @@ async def test_quit_cancels_running_and_detached_tools() -> None:
     assert not h.runtime.detached
     # Each wait told to have begun is told to have ended: the redirect's, then the quit's.
     assert (
-        _waits(h)
-        == [
-            ToolCohortStarted(),
-            ToolCohortCompleted(outcome=Cancelled()),
-        ]
-        * 2
+        _waits(h) == [ToolCohortStarted(), ToolCohortCompleted(outcome=Cancelled())] * 2
     )
 
 
@@ -3339,11 +3309,7 @@ async def test_a_cancellation_already_answered_is_not_delivered_again(
     caplog.set_level(logging.DEBUG, logger=runtime.__name__)
     async with h:
         h.push(
-            ToolMessage(
-                call_id="c1",
-                state="cancelled",
-                stdout=(Stubs().cancelled,),
-            ),
+            ToolMessage(call_id="c1", state="cancelled", stdout=(Stubs().cancelled,)),
         )
         await h.seen(ToolCallCompleted)
         await spin()
@@ -3358,11 +3324,7 @@ async def test_a_background_cancellation_is_delivered() -> None:
     await _with_stub(h, stub="pending")
     async with h:
         h.push(
-            ToolMessage(
-                call_id="c1",
-                state="cancelled",
-                stdout=(Stubs().cancelled,),
-            ),
+            ToolMessage(call_id="c1", state="cancelled", stdout=(Stubs().cancelled,)),
         )
         await h.seen(_answered)
     assert [r.state for r in _arrival(h, "c1")] == ["cancelled"]
@@ -3506,11 +3468,7 @@ async def test_a_terminal_answer_inside_a_splice_blocks_redelivery() -> None:
     await _ran_apart(h, "c1")
     async with h:
         h.push(
-            ToolMessage(
-                call_id="c1",
-                state="cancelled",
-                stdout=(Stubs().cancelled,),
-            ),
+            ToolMessage(call_id="c1", state="cancelled", stdout=(Stubs().cancelled,)),
         )
         await h.seen(ToolCallCompleted)
         await spin()
@@ -3833,13 +3791,7 @@ async def test_a_message_mid_stream_is_answered_next_and_the_calls_run_on() -> N
     async with h:
         h.push(_user("user1"))
         await h.seen(_answered)
-        assert h.texts() == [
-            "user1",
-            "",
-            Stubs().detached,
-            "hey",
-            "answer to hey",
-        ]
+        assert h.texts() == ["user1", "", Stubs().detached, "hey", "answer to hey"]
         assert tool.started
         tool.release.set()
         await h.seen(_answered, 2)
@@ -3891,13 +3843,7 @@ async def test_before_tool_spawn_may_cut_in_with_a_user_message() -> None:
         h.runtime.before_tool_spawn = _once(_user("urgent"))
         h.push(_user("start"))
         await h.seen(_answered)
-        assert h.texts() == [
-            "start",
-            "",
-            Stubs().detached,
-            "urgent",
-            "urgent answered",
-        ]
+        assert h.texts() == ["start", "", Stubs().detached, "urgent", "urgent answered"]
         tool.release.set()
         await h.seen(_answered, 2)
     assert [r.text() for r in _arrival(h, "t1")] == ["REAL"]
@@ -4376,11 +4322,7 @@ async def test_an_overflowing_request_compacts_and_retries(tokens: int | None) -
             " (32768 tokens), try increasing it",
         )
     )
-    async with Harness(
-        overflow,
-        reply("ok"),
-        compactor=summarizer,
-    ) as h:
+    async with Harness(overflow, reply("ok"), compactor=summarizer) as h:
         h.push(_user("go"))
         await h.seen(_answered)
     assert summarizer.instructions == [None]
@@ -4752,9 +4694,7 @@ async def test_a_message_held_for_the_model_stays_held_when_a_halt_stops_the_tur
         await spin()
         # The turn stopped; the model did not finish. What waits for that still waits.
         assert h.published() == ["go"]
-        assert _held(h, ModelIdle) == [
-            UserMessage(due_after=ModelIdle, content="held"),
-        ]
+        assert _held(h, ModelIdle) == [UserMessage(due_after=ModelIdle, content="held")]
         assert h.count(ModelResponseStarted) == 1
 
 
@@ -5017,11 +4957,7 @@ async def test_queued_input_waits_for_a_streaming_reply() -> None:
 async def test_queued_inputs_coalesce_and_keep_each_sender() -> None:
     async with Harness(reply("reply")) as h:
         h.push(
-            AgentMessage(
-                due_after=ModelIdle,
-                sender="reviewer",
-                content="finding",
-            ),
+            AgentMessage(due_after=ModelIdle, sender="reviewer", content="finding"),
             UserMessage(due_after=ModelIdle, content="first"),
             UserMessage(due_after=ModelIdle, content="second"),
         )
@@ -5036,13 +4972,7 @@ async def test_queued_inputs_coalesce_and_keep_each_sender() -> None:
 @pytest.mark.asyncio
 async def test_an_agents_queued_message_keeps_its_type() -> None:
     async with Harness(reply("reply")) as h:
-        h.push(
-            AgentMessage(
-                due_after=ModelIdle,
-                sender="reviewer",
-                content="finding",
-            ),
-        )
+        h.push(AgentMessage(due_after=ModelIdle, sender="reviewer", content="finding"))
         await h.seen(_answered)
     first = h.history()[0]
     assert first == AgentMessage(sender="reviewer", content="finding")
@@ -5054,11 +4984,7 @@ async def test_deferred_input_follows_queued_input_one_round_later() -> None:
     async with Harness(reply("first"), reply("deferred reply")) as h:
         h.push(
             UserMessage(due_after=AgentIdle, content="later"),
-            AgentMessage(
-                due_after=AgentIdle,
-                sender="reviewer",
-                content="agent later",
-            ),
+            AgentMessage(due_after=AgentIdle, sender="reviewer", content="agent later"),
             UserMessage(due_after=ModelIdle, content="start"),
         )
         await h.seen(_answered, 2)
@@ -5304,11 +5230,7 @@ async def test_compact_replaces_history_with_the_summary() -> None:
         complete.masked_tokens,
         complete.replacement_tokens,
         complete.replacement_entries,
-    ) == (
-        100,
-        10,
-        1,
-    )
+    ) == (100, 10, 1)
     taped = [r.event for r in h.runtime.tape if isinstance(r, ReferrableTapeEvent)]
     assert any(isinstance(e, SessionCompactStarted) for e in taped)
     assert any(
@@ -5664,11 +5586,7 @@ async def test_a_compaction_fallback_reaches_its_completion_event() -> None:
         complete.masked_tokens,
         complete.replacement_tokens,
         complete.replacement_entries,
-    ) == (
-        90,
-        9,
-        1,
-    )
+    ) == (90, 9, 1)
 
 
 def test_a_raising_observer_does_not_stop_the_others() -> None:
@@ -6042,13 +5960,7 @@ async def test_a_clear_ends_each_message_it_drops_and_the_one_whose_turn_it_stop
                 UserMessage(due_after=AgentIdle, content="held for rest"),
             )
         ]
-        h.push(
-            AgentMessage(
-                due_after=AgentIdle,
-                sender="kid",
-                content="a peer's",
-            ),
-        )
+        h.push(AgentMessage(due_after=AgentIdle, sender="kid", content="a peer's"))
         await h.until(lambda: len(_held(h, AgentIdle)) == 2)
         h.push(SessionClear())
         await h.seen(SessionClearCompleted)
@@ -6207,10 +6119,7 @@ def test_a_request_keeps_senders_turns_apart_only_for_an_api_that_does(
     apart: bool,
     sent: list[UserMessage | AgentMessage],
 ) -> None:
-    capability = ModelCapability(
-        model_id="scripted",
-        keeps_user_turns_apart=apart,
-    )
+    capability = ModelCapability(model_id="scripted", keeps_user_turns_apart=apart)
     rt = Runtime(model=ScriptedProvider(capability=capability)["scripted"])
     rt.tape.append_history(AgentMessage(sender="kid", content="the build is green"))
     rt.tape.append_history(_user("so?"))
@@ -6864,12 +6773,7 @@ async def test_a_bash_line_of_reads_is_recorded_and_run_as_each_read(
     (tmp_path / "b.txt").write_text("beta\n")
     tools: list[Tool] = [Bash(peers=(Read(),)), Read()]
     async with Harness(
-        reply(
-            calls=[
-                _bash("b1", "cat a.txt; cat b.txt"),
-                _bash("b1_1", "echo taken"),
-            ],
-        ),
+        reply(calls=[_bash("b1", "cat a.txt; cat b.txt"), _bash("b1_1", "echo taken")]),
         reply("read them"),
         tools=tools,
         cwd=tmp_path,
@@ -7411,10 +7315,7 @@ async def test_a_scheduling_failure_loses_no_following_input() -> None:
         tools=[_Unkeyable()],
     ) as h:
         _ = h.runtime.tape.append_history(_user("go"))
-        h.push(
-            ModelMessage(response=reply(calls=[call("bad", "b1")])),
-            _user("next"),
-        )
+        h.push(ModelMessage(response=reply(calls=[call("bad", "b1")])), _user("next"))
         await h.seen(_answered, n=2)
     assert h.count(_failed) == 0
     assert [answer for answer in h.answers() if answer] == [
@@ -7631,11 +7532,7 @@ async def test_a_cancellation_with_no_answer_on_tape_is_delivered() -> None:
         h.push(SessionCompact())
         await h.seen(_answered)
         h.push(
-            ToolMessage(
-                call_id="t1",
-                state="cancelled",
-                stdout=(Stubs().cancelled,),
-            ),
+            ToolMessage(call_id="t1", state="cancelled", stdout=(Stubs().cancelled,)),
         )
         await h.seen(_answered, 2)
     assert [r.state for r in _arrival(h, "t1")] == ["cancelled"]
@@ -8672,9 +8569,7 @@ async def test_an_id_used_again_is_renamed_past_the_last_use() -> None:
 async def test_queued_input_keeps_its_attachments() -> None:
     picture = Attachment(mime_descriptor="image/png", data=b"p")
     async with Harness(reply("seen")) as h:
-        h.push(
-            UserMessage(due_after=ModelIdle, content="look", attachments=(picture,)),
-        )
+        h.push(UserMessage(due_after=ModelIdle, content="look", attachments=(picture,)))
         await h.seen(_answered)
     assert h.history()[0] == UserMessage(content="look", attachments=(picture,))
 
@@ -8740,11 +8635,7 @@ async def test_a_cancellation_whose_answer_was_compacted_away_is_delivered() -> 
         h.push(SessionCompact())
         await h.seen(_answered)
         h.push(
-            ToolMessage(
-                call_id="t1",
-                state="cancelled",
-                stdout=(Stubs().cancelled,),
-            ),
+            ToolMessage(call_id="t1", state="cancelled", stdout=(Stubs().cancelled,)),
         )
         await h.seen(_answered, 2)
     assert [r.state for r in _arrival(h, "t1")] == ["cancelled"]
@@ -9108,11 +8999,7 @@ async def test_tool_results_are_published_as_they_land() -> None:
 _TEXT = st.text(alphabet="ab \n", max_size=8)
 _SENDERS = st.sampled_from(("alice", "bob", "carol"))
 _HISTORY_KINDS = st.sampled_from(("user", "agent", "turn", "result", "note"))
-_TURN_IDS = st.lists(
-    st.sampled_from(("c0", "c1", "c2", "c3")),
-    max_size=3,
-    unique=True,
-)
+_TURN_IDS = st.lists(st.sampled_from(("c0", "c1", "c2", "c3")), max_size=3, unique=True)
 
 
 def _peer(sender: str, text: str) -> AgentMessage:
@@ -9370,13 +9257,7 @@ def test_the_request_keeps_every_model_turn_text(
     assert sent == model_texts
 
 
-@given(
-    _SENDERS,
-    st.one_of(
-        _TEXT,
-        st.builds(_labeled, _SENDERS, _TEXT),
-    ),
-)
+@given(_SENDERS, st.one_of(_TEXT, st.builds(_labeled, _SENDERS, _TEXT)))
 def test_labeling_is_idempotent(sender: str, text: str) -> None:
     """A label is added once: relabeling labeled text changes nothing.
 
@@ -9978,11 +9859,7 @@ async def test_a_reply_not_taken_fails_once_and_keeps_what_came_with_it(
             h.runtime.before_tool_spawn = broken
             h.runtime.tape.append_history(_user("go"))
             h.runtime.hold_for_user()
-            h.push(
-                ModelMessage(response=reply("lost")),
-                _user("b"),
-                _user("c"),
-            )
+            h.push(ModelMessage(response=reply("lost")), _user("b"), _user("c"))
             await h.seen(_answered)
     (record,) = caplog.records
     assert record.getMessage() == "dispatching ModelMessage raised: hook broke"
@@ -10168,10 +10045,7 @@ async def test_a_peer_s_message_mid_cohort_detaches_the_running_tool() -> None:
 
 @pytest.mark.parametrize(
     "following",
-    [
-        UserMessage(content="next"),
-        AgentMessage(sender="Sender", content="next"),
-    ],
+    [UserMessage(content="next"), AgentMessage(sender="Sender", content="next")],
     ids=["user", "peer"],
 )
 @pytest.mark.asyncio
@@ -10230,11 +10104,7 @@ async def test_the_first_input_after_a_clear_is_the_user_resuming() -> None:
 async def test_a_retry_ends_the_failure_s_hold_before_a_compaction_it_starts() -> None:
     summarizer = Summarizer(hold=True)
     due = [True]
-    async with Harness(
-        AuthError("signed out"),
-        reply("ok"),
-        compactor=summarizer,
-    ) as h:
+    async with Harness(AuthError("signed out"), reply("ok"), compactor=summarizer) as h:
         h.push(_user("go"))
         await h.seen(_turn_failed)
         await spin()
@@ -10247,10 +10117,7 @@ async def test_a_retry_ends_the_failure_s_hold_before_a_compaction_it_starts() -
     assert h.answers() == ["ok"]
 
 
-@pytest.mark.parametrize(
-    "ending",
-    ["switched-away", "suspended", "calls"],
-)
+@pytest.mark.parametrize("ending", ["switched-away", "suspended", "calls"])
 @pytest.mark.asyncio
 async def test_input_held_for_a_reply_is_taken_in_where_the_reply_ended(
     monkeypatch: pytest.MonkeyPatch,
@@ -10935,9 +10802,7 @@ async def test_a_call_whose_tool_wakes_no_one_is_waited_for(
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_ended_wakes_no_one(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_call_that_ended_wakes_no_one(monkeypatch: pytest.MonkeyPatch) -> None:
     armed = _wakes(monkeypatch)
     talk = Talking()
     async with Harness(
@@ -11171,9 +11036,7 @@ async def test_a_call_the_model_waits_on_that_asks_is_detached_with_what_it_wrot
         _asks(h, "t1")
         if background:
             await h.seen(_answered)
-            assert [r.text() for r in h.results("t1")] == [
-                f"{Stubs().detached}\nhit",
-            ]
+            assert [r.text() for r in h.results("t1")] == [f"{Stubs().detached}\nhit"]
         else:
             await spin()
             assert set(h.runtime.running_tools) == {"t1"}
@@ -11329,12 +11192,7 @@ async def test_a_result_the_runtime_answers_itself_says_when() -> None:
     """A stub, a killed job's cancellation, and an unknown tool's refusal."""
     tool = Gated(hold=True)
     async with Harness(
-        reply(
-            calls=[
-                call("echo", "b1", background=True),
-                call("nope", "m1"),
-            ],
-        ),
+        reply(calls=[call("echo", "b1", background=True), call("nope", "m1")]),
         reply("started"),
         *_replies(3),
         tools=[tool],
@@ -11374,14 +11232,8 @@ def test_a_message_ends_as_its_own_kind_of_message_ends() -> None:
 
 def test_a_call_run_again_takes_the_next_id_no_run_gave() -> None:
     used: set[str] = set()
-    assert list(itertools.islice(runtime._fresh_ids("c", used=used), 2)) == [
-        "c",
-        "c_1",
-    ]
-    assert list(itertools.islice(runtime._fresh_ids("c", used=used), 2)) == [
-        "c",
-        "c_2",
-    ]
+    assert list(itertools.islice(runtime._fresh_ids("c", used=used), 2)) == ["c", "c_1"]
+    assert list(itertools.islice(runtime._fresh_ids("c", used=used), 2)) == ["c", "c_2"]
 
 
 def test_stamping_marks_only_the_calls_not_yet_stamped() -> None:

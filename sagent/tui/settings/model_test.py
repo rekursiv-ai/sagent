@@ -272,10 +272,7 @@ def test_each_setting_shows_its_value_and_what_it_may_take() -> None:
             "false (default)",
             ("default", "false", "true"),
         ),
-        "model.compaction": (
-            "bespoke (default)",
-            ("default", "bespoke", "provider"),
-        ),
+        "model.compaction": ("bespoke (default)", ("default", "bespoke", "provider")),
     }
 
 
@@ -324,10 +321,7 @@ async def test_a_bare_model_keeps_every_choice_it_does_not_name() -> None:
     assert (
         agent.model.settings.context_size.tokens,
         agent.model.settings.thinking_effort,
-    ) == (
-        200_000,
-        "low",
-    )
+    ) == (200_000, "low")
 
 
 @pytest.mark.asyncio

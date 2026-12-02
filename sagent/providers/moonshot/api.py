@@ -23,9 +23,7 @@ if TYPE_CHECKING:
     from sagent.providers.openai.compat import OpenAIModel
 
 
-__all__ = [
-    "Moonshot",
-]
+__all__ = ["Moonshot"]
 
 
 class Moonshot(OpenAICompatible):

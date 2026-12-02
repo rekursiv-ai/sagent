@@ -26,11 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-__all__ = [
-    "BorrowedLogin",
-    "LeasedToken",
-    "TokenLease",
-]
+__all__ = ["BorrowedLogin", "LeasedToken", "TokenLease"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

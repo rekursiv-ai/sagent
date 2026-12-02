@@ -62,11 +62,7 @@ from sagent.journal.types import (
 from sagent.lib.files.owner_only import write_private
 from sagent.lib.userdirs import data_dir
 from sagent.model.types import Response
-from sagent.runtime.context import (
-    alive_splices,
-    masked_refs_by_alive,
-    resolve_context,
-)
+from sagent.runtime.context import alive_splices, masked_refs_by_alive, resolve_context
 from sagent.runtime.tape import (
     ContextSplice,
     InvalidReplacementError,
@@ -89,12 +85,7 @@ if TYPE_CHECKING:
     from sagent.runtime.types import ModelContextEvent
 
 
-__all__ = [
-    "convert",
-    "find_old",
-    "is_legacy",
-    "upgrade",
-]
+__all__ = ["convert", "find_old", "is_legacy", "upgrade"]
 
 
 logger = logging.getLogger(__name__)
@@ -642,10 +633,7 @@ class _Entries:
             for b in _list(entry.get("thinking_blocks"))
             if (t := _thinking(_object(b), timestamp))
         ]
-        return Response(
-            records=(*thinking, *said, *calls),
-            stop_reason="",
-        )
+        return Response(records=(*thinking, *said, *calls), stop_reason="")
 
 
 def _signature(record: _Record) -> dict[str, PlainTree]:

@@ -26,9 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
 
-__all__ = [
-    "read_calls",
-]
+__all__ = ["read_calls"]
 
 
 def read_calls(text: str, *, offered: Iterable[str]) -> tuple[list[ToolCall], str]:

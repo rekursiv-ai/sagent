@@ -43,13 +43,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import Tool
 
 
-__all__ = [
-    "Agent",
-    "Factory",
-    "Journal",
-    "Session",
-    "Shrinker",
-]
+__all__ = ["Agent", "Factory", "Journal", "Session", "Shrinker"]
 
 
 class Agent(Resource, Protocol):
@@ -169,12 +163,7 @@ class Agent(Resource, Protocol):
         """Count side-call spend and its captured measurement; halt past the cap."""
         ...
 
-    async def send(
-        self,
-        text: str,
-        *,
-        attachments: Sequence[Attachment] = (),
-    ) -> str:
+    async def send(self, text: str, *, attachments: Sequence[Attachment] = ()) -> str:
         """Send ``text``; return the reply once the agent is idle."""
         ...
 

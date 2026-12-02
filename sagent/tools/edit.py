@@ -20,12 +20,7 @@ import re
 
 from sagent.journal.types import EditResult, Splice
 from sagent.providers.login import file_lock
-from sagent.tools.command_analyzer import (
-    Invocation,
-    operands,
-    replaceable,
-    resolve,
-)
+from sagent.tools.command_analyzer import Invocation, operands, replaceable, resolve
 from sagent.tools.display import DisplaySpec, ToolDisplay
 from sagent.tools.types import (
     ToolOutput,
@@ -45,9 +40,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Edit",
-]
+__all__ = ["Edit"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

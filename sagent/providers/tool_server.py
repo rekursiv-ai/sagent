@@ -62,10 +62,7 @@ else:
     Request = lazy_import("starlette.requests", "Request")
 
 
-__all__ = [
-    "McpMount",
-    "McpToolServer",
-]
+__all__ = ["McpMount", "McpToolServer"]
 
 
 class McpMount:
@@ -349,9 +346,7 @@ class _Held:
 
 def _reply(result: ToolMessage) -> mcp_types.CallToolResult:
     """Return ``result`` as an MCP ``tools/call`` reply, with its images."""
-    blocks: list[mcp_types.ContentBlock] = [
-        mcp_types.TextContent(text=result.text()),
-    ]
+    blocks: list[mcp_types.ContentBlock] = [mcp_types.TextContent(text=result.text())]
     blocks.extend(
         mcp_types.ImageContent(
             data=base64.b64encode(attachment.data).decode(),

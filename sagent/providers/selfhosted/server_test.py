@@ -149,10 +149,7 @@ def configs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 @pytest.fixture
-def loads(
-    monkeypatch: pytest.MonkeyPatch,
-    configs: list[str],
-) -> list[server._Spec]:
+def loads(monkeypatch: pytest.MonkeyPatch, configs: list[str]) -> list[server._Spec]:
     """Replace loading with a stand-in, and record each spec loaded."""
     del configs
     loaded: list[server._Spec] = []
@@ -257,10 +254,7 @@ def test_a_name_that_is_no_repo_id_or_path_is_unknown(name: str) -> None:
             server._Spec(path="Org/M", device="auto", dtype="float16", compile=True),
         ),
         ("Org/M+no-compile+mps", server._Spec(path="Org/M", device="mps")),
-        (
-            "~/w+cpu+float32",
-            server._Spec(path="~/w", device="cpu", dtype="float32"),
-        ),
+        ("~/w+cpu+float32", server._Spec(path="~/w", device="cpu", dtype="float32")),
     ],
 )
 def test_a_name_carries_its_load_options_in_any_order(

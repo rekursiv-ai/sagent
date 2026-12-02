@@ -40,12 +40,7 @@ if TYPE_CHECKING:
     from sagent.model.capability import ModelLimits
 
 
-__all__ = [
-    "CallChunk",
-    "Request",
-    "Response",
-    "TextChunk",
-]
+__all__ = ["CallChunk", "Request", "Response", "TextChunk"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

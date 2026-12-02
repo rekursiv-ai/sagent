@@ -36,22 +36,14 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "MAX_STEPS",
-    "Plan",
-    "Step",
-]
+__all__ = ["MAX_STEPS", "Plan", "Step"]
 
 
 MAX_STEPS: Final = 12
 """The most steps a plan may hold."""
 
 
-type Status = Literal[
-    "pending",
-    "in_progress",
-    "completed",
-]
+type Status = Literal["pending", "in_progress", "completed"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -134,10 +126,7 @@ class Plan:
             plan = _checked(arguments)
         except ValueError as e:
             return whole_output(
-                ToolOutput(
-                    stderr=(str(e),),
-                    result=PlanResult(exit_code=1),
-                ),
+                ToolOutput(stderr=(str(e),), result=PlanResult(exit_code=1)),
             )
         said = f"Plan updated: {_done(plan)}."
         current = _current(plan)
@@ -153,9 +142,7 @@ class Plan:
             said += (
                 f" Once {current!r} is done, mark it completed in a Plan call {then}."
             )
-        return whole_output(
-            ToolOutput(stdout=(said,), result=PlanResult()),
-        )
+        return whole_output(ToolOutput(stdout=(said,), result=PlanResult()))
 
 
 def _checked(arguments: Mapping[str, PlainTree]) -> tuple[Step, ...]:
@@ -164,9 +151,7 @@ def _checked(arguments: Mapping[str, PlainTree]) -> tuple[Step, ...]:
     if not plan:
         raise ValueError("A plan needs at least one step.")
     if len(plan) > MAX_STEPS:
-        raise ValueError(
-            f"A plan holds at most {MAX_STEPS} steps, got {len(plan)}.",
-        )
+        raise ValueError(f"A plan holds at most {MAX_STEPS} steps, got {len(plan)}.")
     active = sum(step.status == "in_progress" for step in plan)
     if active > 1:
         raise ValueError(f"Only one step may be in_progress, got {active}.")

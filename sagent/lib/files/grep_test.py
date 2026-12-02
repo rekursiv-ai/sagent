@@ -12,6 +12,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import threading
 
 import pytest
@@ -123,9 +124,11 @@ class _Runs:
 
 def _batch_paths(root: Path) -> list[Path]:
     """Cross the real argv limit with fewer files, using long parent paths."""
-    directory = root.joinpath(*("d" * 200 for _ in range(10)))
+    # Four levels, not more: macOS refuses a path past 1,024 bytes (PATH_MAX),
+    # and its temporary directory alone takes over 100 of them.
+    directory = root.joinpath(*("d" * 200 for _ in range(4)))
     directory.mkdir(parents=True)
-    names = [directory / f"{i:04}.txt" for i in range(100)]
+    names = [directory / f"{i:04}.txt" for i in range(250)]
     assert len(" ".join(map(str, names))) > 2 * ARGV_CHARS
     return names
 
@@ -193,9 +196,7 @@ def test_content_and_count_render_like_rg(
 
 
 @_BOTH
-def test_overlapping_context_merges_into_one_group(
-    tmp_path: Path,
-) -> None:
+def test_overlapping_context_merges_into_one_group(tmp_path: Path) -> None:
     f = tmp_path / "f.txt"
     f.write_text("a\nHIT\nHIT\nb\nc\nd\nHIT\n")
     query = Query(
@@ -349,9 +350,7 @@ def test_a_bad_query_fails_in_every_backend(
 
 
 @_BOTH
-def test_a_missing_path_is_an_error_not_no_matches(
-    tmp_path: Path,
-) -> None:
+def test_a_missing_path_is_an_error_not_no_matches(tmp_path: Path) -> None:
     with pytest.raises(GrepError) as raised:
         grep(tmp_path / "nope", Query(pattern="x"))
     assert str(raised.value) == f"no such file or directory: {tmp_path / 'nope'}"
@@ -368,9 +367,7 @@ def test_lookaround_needs_no_flag(tmp_path: Path) -> None:
 
 
 @_BOTH
-def test_named_files_are_searched_in_order_whatever_their_name(
-    tmp_path: Path,
-) -> None:
+def test_named_files_are_searched_in_order_whatever_their_name(tmp_path: Path) -> None:
     """A named file skips every walk filter: type, glob, ignore, hidden."""
     root = _tree(tmp_path)
     named = [root / "build" / "gen.py", root / "b.txt", root / ".hidden.py"]
@@ -507,9 +504,7 @@ def test_a_zero_width_pattern_counts_every_line_once(
 
 
 @_BOTH
-def test_a_class_matching_a_newline_does_not_hide_a_later_line(
-    tmp_path: Path,
-) -> None:
+def test_a_class_matching_a_newline_does_not_hide_a_later_line(tmp_path: Path) -> None:
     """A cross-line hit is no match; the scan resumes and finds the real one."""
     f = tmp_path / "f.txt"
     f.write_text("a\nb\nazb\n")
@@ -774,9 +769,7 @@ def test_a_big_endian_utf16_file_is_read(tmp_path: Path) -> None:
 def test_invalid_utf16_bytes_are_replaced(tmp_path: Path, raw: bytes) -> None:
     f = tmp_path / "malformed.txt"
     f.write_bytes(raw)
-    assert grep(f, Query(pattern="hit", output_mode="content")) == [
-        f"{f}:1:hit \ufffd",
-    ]
+    assert grep(f, Query(pattern="hit", output_mode="content")) == [f"{f}:1:hit \ufffd"]
 
 
 @_BOTH
@@ -789,9 +782,7 @@ def test_dot_crosses_lines_and_case_folds_only_when_asked(tmp_path: Path) -> Non
 
 
 @_BOTH
-def test_a_multiline_match_around_newlines_keeps_only_its_lines(
-    tmp_path: Path,
-) -> None:
+def test_a_multiline_match_around_newlines_keeps_only_its_lines(tmp_path: Path) -> None:
     f = tmp_path / "f.txt"
     f.write_text("x\nab\ncd\n")
     around = Query(pattern=r"\nab\n", multiline=True, output_mode="content")
@@ -1494,9 +1485,7 @@ def _locked(path: Path) -> Generator[None]:
 
 
 @_BOTH
-def test_an_unreadable_walked_file_is_skipped_in_every_backend(
-    tmp_path: Path,
-) -> None:
+def test_an_unreadable_walked_file_is_skipped_in_every_backend(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("hit\n")
     (tmp_path / "b.txt").write_text("hit\n")
     with _locked(tmp_path / "a.txt"):
@@ -1581,9 +1570,7 @@ def test_word_agrees_with_ripgrep_where_a_match_can_be_empty_or_end_in_a_symbol(
 def test_an_inverted_named_binary_file_splits_at_each_nul(tmp_path: Path) -> None:
     f = tmp_path / "nb"
     f.write_bytes(b"x\0foo\0bar\nbaz\n")
-    assert grep(f, Query(pattern="foo", output_mode="count", invert=True)) == [
-        f"{f}:3",
-    ]
+    assert grep(f, Query(pattern="foo", output_mode="count", invert=True)) == [f"{f}:3"]
     text = Query(pattern="foo", output_mode="count", invert=True, text=True)
     assert grep(f, text) == [f"{f}:1"]
     content = Query(pattern="foo", output_mode="content", invert=True)
@@ -1725,14 +1712,14 @@ def test_runs_started_ahead_are_killed_when_the_caller_stops(
     assert all(process.poll() is not None for process in started)
 
 
+@pytest.mark.skipif(
+    sys.platform == "darwin",
+    reason="APFS refuses a file name that is not UTF-8 (EILSEQ).",
+)
 @pytest.mark.parametrize("rg", [True], ids=["rg"])
 @pytest.mark.parametrize(
     ("mode", "row"),
-    [
-        ("content", "{f}:1:hit"),
-        ("files_with_matches", "{f}"),
-        ("count", "{f}:1"),
-    ],
+    [("content", "{f}:1:hit"), ("files_with_matches", "{f}"), ("count", "{f}:1")],
 )
 def test_a_name_that_is_not_utf8_comes_back_with_replacements(
     tmp_path: Path,
@@ -1742,6 +1729,26 @@ def test_a_name_that_is_not_utf8_comes_back_with_replacements(
     (tmp_path / os.fsdecode(b"\xff.txt")).write_text("hit\n")
     query = Query(pattern="hit", output_mode=mode)
     assert grep(tmp_path, query) == [row.format(f=f"{tmp_path}/\ufffd.txt")]
+
+
+@pytest.mark.parametrize(
+    ("mode", "line", "text"),
+    [
+        ("files_with_matches", b"\xff.txt", "\ufffd.txt"),
+        ("files_without_match", b"\xff.txt", "\ufffd.txt"),
+        ("count", b"\xff.txt:1", "\ufffd.txt:1"),
+    ],
+)
+def test_a_printed_name_that_is_not_utf8_reads_with_replacements(
+    mode: OutputMode,
+    line: bytes,
+    text: str,
+) -> None:
+    """Ripgrep's lines alone, so this runs where no such name can exist (APFS)."""
+    query = Query(pattern="hit", output_mode=mode)
+    assert list(files_grep._rows([line], query=query)) == [
+        Row(text=text, file="\ufffd.txt"),
+    ]
 
 
 @pytest.mark.parametrize("rg", [True], ids=["rg"])

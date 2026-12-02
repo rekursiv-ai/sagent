@@ -276,11 +276,7 @@ async def test_a_result_reaches_the_cli_with_its_images_and_error_flag() -> None
     result = ToolMessage(
         call_id=call.call_id,
         state="failed",
-        stdout=(
-            "out",
-            png,
-            pdf,
-        ),
+        stdout=("out", png, pdf),
         result=BashResult(exit_code=1),
     )
     await mount.answer(call, result)

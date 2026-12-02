@@ -498,10 +498,7 @@ async def test_main_wires_the_socket_contexts_tools_and_shared_gate(
     socket_factory = Mock(return_value=handle)
     monkeypatch.setattr(socket, "socket", socket_factory)
     reader = asyncio.StreamReader()
-    writer = Mock(
-        spec=asyncio.StreamWriter,
-        close=partial(closing.append, "writer"),
-    )
+    writer = Mock(spec=asyncio.StreamWriter, close=partial(closing.append, "writer"))
     connect = AsyncMock(return_value=(reader, writer))
     monkeypatch.setattr(asyncio, "open_unix_connection", connect)
     tool = Read()
@@ -676,14 +673,7 @@ async def test_a_hosted_sender_is_told_when_the_directory_refuses_its_note(
             assert team.leave("kid") is kid
             assert await _said(reader) == Peers(labels=())
         writer.write(encoded(Refused(id=note.id, reason="withdrawn")))
-        writer.write(
-            _call(
-                "barrier",
-                agent="a",
-                window="w",
-                tool="Train",
-            ),
-        )
+        writer.write(_call("barrier", agent="a", window="w", tool="Train"))
         assert (await _result(reader)).id == "barrier"
         assert team.owes("caller#s") == {}
         told = kid.runtime.inbox.drain_nowait()

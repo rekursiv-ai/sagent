@@ -45,11 +45,7 @@ if TYPE_CHECKING:
     from sagent.host.wire import Message
 
 
-__all__ = [
-    "DaemonGate",
-    "ServedGate",
-    "host_gate",
-]
+__all__ = ["DaemonGate", "ServedGate", "host_gate"]
 
 
 def host_gate() -> DaemonGate:

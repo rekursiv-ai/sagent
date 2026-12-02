@@ -152,10 +152,7 @@ class ModelTable(Mapping[str, ModelCapability]):
           table: The section's models, validated, and the document's roles.
 
         """
-        document = from_plain(
-            parse(text, source=source, aliases=True),
-            CatalogDocument,
-        )
+        document = from_plain(parse(text, source=source, aliases=True), CatalogDocument)
         for layer in (document.reference, *document.profiles.values()):
             _require_whole_thinking(layer)
         # Read only to validate: a bad profile fails here, not at the first
@@ -284,10 +281,7 @@ class ModelTable(Mapping[str, ModelCapability]):
             )
         settings = capability.default
         if tags.context is not None:
-            settings = replace(
-                settings,
-                context_size=capability.prices[tags.context],
-            )
+            settings = replace(settings, context_size=capability.prices[tags.context])
         return capability, settings
 
     def _resolved(self, key: str) -> ModelCapability | None:

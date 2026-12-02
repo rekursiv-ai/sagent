@@ -184,11 +184,7 @@ async def test_the_shared_resources_meet_their_protocols() -> None:
 def test_a_usage_window_says_nothing_it_was_not_told() -> None:
     window = UsageWindow(label="5h")
 
-    assert (window.utilization, window.resets_at, window.blocked) == (
-        None,
-        None,
-        False,
-    )
+    assert (window.utilization, window.resets_at, window.blocked) == (None, None, False)
 
 
 if __name__ == "__main__":

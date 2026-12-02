@@ -147,11 +147,7 @@ def test_a_dropped_indent_keeps_each_line_s_relative_indent() -> None:
 
 
 def test_a_blank_line_does_not_keep_the_indent() -> None:
-    assert _plain("@@ -0,0 +1,3 @@\n+    a\n+\n+    b\n") == [
-        "  1 a",
-        "  2",
-        "  3 b",
-    ]
+    assert _plain("@@ -0,0 +1,3 @@\n+    a\n+\n+    b\n") == ["  1 a", "  2", "  3 b"]
 
 
 def test_only_an_identical_prefix_is_dropped_never_tabs_for_spaces() -> None:
@@ -161,10 +157,7 @@ def test_only_an_identical_prefix_is_dropped_never_tabs_for_spaces() -> None:
 
 def test_file_headers_are_neither_shown_nor_counted() -> None:
     rows = _plain("--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-old\n+new\n")
-    assert rows == [
-        "  1 old",
-        "  1 new",
-    ]
+    assert rows == ["  1 old", "  1 new"]
 
 
 def test_a_line_starting_like_a_header_without_a_space_is_content() -> None:
@@ -454,11 +447,7 @@ def test_a_diff_of_only_headers_prints_nothing() -> None:
 
 
 def test_the_margin_widens_with_the_largest_number_on_either_side() -> None:
-    assert _plain("@@ -9 +8 @@\n-a\n+b\n c\n") == [
-        "  9 a",
-        "  8 b",
-        "  9 c",
-    ]
+    assert _plain("@@ -9 +8 @@\n-a\n+b\n c\n") == ["  9 a", "  8 b", "  9 c"]
     assert _plain("@@ -10 +8 @@\n-a\n+b\n") == ["  10 a", "   8 b"]
     assert _plain("@@ -8 +9 @@\n+a\n b\n") == ["   9 a", "  10 b"]
 
@@ -598,11 +587,7 @@ def test_changed_gutters_keep_the_change_color_over_base_text(
 ) -> None:
     theme = load_theme(name)
     before, after = ("value = 1", "value = 2") if paired else ("old", "new")
-    rows = _ansi(
-        f"@@ -1 +1 @@\n-{before}\n+{after}",
-        style=None,
-        theme=theme,
-    )
+    rows = _ansi(f"@@ -1 +1 @@\n-{before}\n+{after}", style=None, theme=theme)
     for row, role in zip(rows, ("removed", "added"), strict=True):
         color = theme.style(role).color
         assert color is not None

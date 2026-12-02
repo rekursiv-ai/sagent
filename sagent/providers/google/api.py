@@ -44,10 +44,7 @@ else:
     httpx2 = lazy_import("httpx2")
 
 
-__all__ = [
-    "Google",
-    "GoogleModel",
-]
+__all__ = ["Google", "GoogleModel"]
 
 
 class Google(HasModels, AsyncResource):

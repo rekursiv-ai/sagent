@@ -474,10 +474,7 @@ async def test_a_trap_in_a_subshell_reports_no_directory(tmp_path: Path) -> None
     """A subshell's ``cd`` never moved the shell, so its exit must not say it did."""
     context = ToolContext(cwd=tmp_path)
     result = await settled(
-        Bash().call(
-            context,
-            _arguments("(trap 'echo x' EXIT; cd /); echo y"),
-        ),
+        Bash().call(context, _arguments("(trap 'echo x' EXIT; cd /); echo y")),
     )
     assert "".join(result.stdout) == "x\ny\n"
     assert "".join(result.stderr) == ""
@@ -506,9 +503,7 @@ async def test_a_vanished_directory_falls_back_to_its_nearest_ancestor(
 
 
 @pytest.mark.asyncio
-async def test_a_reported_directory_that_is_gone_is_not_adopted(
-    tmp_path: Path,
-) -> None:
+async def test_a_reported_directory_that_is_gone_is_not_adopted(tmp_path: Path) -> None:
     context = ToolContext(cwd=tmp_path)
     await settled(
         Bash().call(context, _arguments('mkdir sub && cd sub && rmdir "$PWD"')),
@@ -565,8 +560,12 @@ async def test_long_output_is_cut_on_a_line_and_says_how_much_was_omitted(
 @pytest.mark.asyncio
 async def test_output_past_bash_s_own_cap_is_cut_and_spilled_whole(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    context = ToolContext(cwd=tmp_path, spill_dir=tmp_path / "session")
+    # Relative: the cut names the spill file within the 200-character cap, and
+    # macOS's temporary directory alone runs past 120.
+    monkeypatch.chdir(tmp_path)
+    context = ToolContext(cwd=tmp_path, spill_dir=Path("session"))
     tool = Bash(max_result_chars=200)
     result = await settled(
         tool.call(
@@ -588,6 +587,7 @@ async def test_output_past_bash_s_own_cap_is_cut_and_spilled_whole(
 @pytest.mark.parametrize("spills", [True, False], ids=["spilled", "nowhere"])
 async def test_output_past_the_record_s_cap_is_held_in_no_memory(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
     spills: bool,
 ) -> None:
@@ -595,10 +595,9 @@ async def test_output_past_the_record_s_cap_is_held_in_no_memory(
     to the spill file alone, and the model reads its start, its end, and how much
     the record left out.
     """
-    context = ToolContext(
-        cwd=tmp_path,
-        spill_dir=tmp_path / "session" if spills else None,
-    )
+    # Relative, as in the test above: the record's note names the spill file too.
+    monkeypatch.chdir(tmp_path)
+    context = ToolContext(cwd=tmp_path, spill_dir=Path("session") if spills else None)
     tool = Bash(max_result_chars=200, max_record_chars=200)
     result = await settled(tool.call(context, _arguments("seq 1 1000; echo oops >&2")))
     recorded = "".join(result.stdout)
@@ -1067,9 +1066,7 @@ async def test_a_wrapped_call_never_looks_at_the_shells_directory(
 
 
 @pytest.mark.asyncio
-async def test_a_wrapped_call_keeps_both_streams_and_the_status(
-    tmp_path: Path,
-) -> None:
+async def test_a_wrapped_call_keeps_both_streams_and_the_status(tmp_path: Path) -> None:
     result = await asyncio.wait_for(
         _run(
             tmp_path,
@@ -1435,11 +1432,7 @@ async def test_a_drain_gives_up_on_a_process_that_does_not_end(
     assert read_task.cancelled()
     assert printed == []
     assert caplog.record_tuples == [
-        (
-            "sagent.tools.bash",
-            logging.WARNING,
-            "Shell outlived its stop; output lost",
-        ),
+        ("sagent.tools.bash", logging.WARNING, "Shell outlived its stop; output lost"),
     ]
 
 
@@ -1941,14 +1934,17 @@ async def test_commands_defer_to_the_desktop_unless_told_not_to(
     tool: Bash,
     added: int,
 ) -> None:
-    want = min(19, os.nice(0) + added)
+    # The lowest priority is 19 on Linux and 20 (PRIO_MAX) on macOS.
+    want = min(19 if sys.platform == "linux" else 20, os.nice(0) + added)
     # The priority is set as the shell starts: wait for it, and fail on time.
+    # ``ps``, as BSD's ``nice`` prints no priority.
     result = await settled(
         tool.call(
             ToolContext(cwd=tmp_path),
             {
                 **_arguments(
-                    f'until [ "$(nice)" = {want} ]; do sleep 0.01; done; echo ok',
+                    f"until [ $(ps -o nice= -p $$) = {want} ]; do sleep 0.01; done;"
+                    " echo ok",
                 ),
                 "timeout": 2_000,
             },

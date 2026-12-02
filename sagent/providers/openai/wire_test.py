@@ -233,10 +233,7 @@ def test_user_content_is_what_each_record_says_on_the_users_side() -> None:
         AgentMessage(content="done", sender="worker", attachments=(image,)),
     ) == ("[from worker]: done", (image,))
     assert wire.user_content(AgentMessage(content="anon")) == ("anon", ())
-    assert wire.user_content(AgentMessage(sender="worker")) == (
-        "[from worker]: ",
-        (),
-    )
+    assert wire.user_content(AgentMessage(sender="worker")) == ("[from worker]: ", ())
     assert wire.user_content(SystemMessage(content="note")) == (
         "<system-reminder>\nnote\n</system-reminder>",
         (),
@@ -444,11 +441,7 @@ def test_llama_structured_overflow_kind_does_not_depend_on_its_message(
     message: str,
 ) -> None:
     body = {
-        "error": {
-            "code": 400,
-            "type": "exceed_context_size_error",
-            "message": message,
-        },
+        "error": {"code": 400, "type": "exceed_context_size_error", "message": message},
     }
 
     error = wire.to_exception(400, body=body)

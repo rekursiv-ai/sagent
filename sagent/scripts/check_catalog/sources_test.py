@@ -662,10 +662,11 @@ def test_a_price_column_neither_read_nor_known_unread_is_refused() -> None:
         )
         .replace("| $0.20 | $5.00 |", "| $0.20 | $5.00 | $10.00 |")
     )
-    assert _status(
-        _openai(_sol(), _openai_page(), twelve),
-        "price.auto.request",
-    ) == ("2", "2", "ok")
+    assert _status(_openai(_sol(), _openai_page(), twelve), "price.auto.request") == (
+        "2",
+        "2",
+        "ok",
+    )
     unknown = twelve.replace("12h write", "1d write")
     with pytest.raises(ValueError, match="'Short context 1d write'"):
         _openai(_sol(), _openai_page(), unknown)

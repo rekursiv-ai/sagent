@@ -36,13 +36,7 @@ if TYPE_CHECKING:
     from sagent.tui.theme import Theme
 
 
-__all__ = [
-    "DiffStyle",
-    "highlight_source",
-    "render_diff",
-    "splice_diff",
-    "write_diff",
-]
+__all__ = ["DiffStyle", "highlight_source", "render_diff", "splice_diff", "write_diff"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

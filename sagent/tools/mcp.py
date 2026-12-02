@@ -84,12 +84,7 @@ from sagent.lib.files.owner_only import open_private, write_private
 from sagent.lib.userdirs import data_dir, state_dir
 from sagent.providers.login import SIGN_IN_ERRORS, file_lock
 from sagent.tools.display import ToolDisplay
-from sagent.tools.mcp_auth import (
-    McpTokenStorage,
-    login_auth,
-    session_auth,
-    sign_ins,
-)
+from sagent.tools.mcp_auth import McpTokenStorage, login_auth, session_auth, sign_ins
 from sagent.tools.types import (
     Stream,
     ToolOutput,
@@ -159,15 +154,9 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
-type McpToolLoading = Literal[
-    "every_request",
-    "on_demand",
-]
+type McpToolLoading = Literal["every_request", "on_demand"]
 
-type McpScope = Literal[
-    "local",
-    "user",
-]
+type McpScope = Literal["local", "user"]
 """Whose ``mcp.json``: this project's, or the user's."""
 
 

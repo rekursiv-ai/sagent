@@ -68,10 +68,7 @@ def test_sweep_ignores_entries_without_the_prefix(tmp_path: Path) -> None:
 
     tempclaim.sweep(tmp_path, prefix="run-", max_age_sec=0)
 
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "other",
-        "other.lock",
-    ]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["other", "other.lock"]
 
 
 def test_sweep_skips_claims_owned_by_another_user(
@@ -126,9 +123,7 @@ def test_a_killed_owners_claim_is_swept_by_the_next_claim(tmp_path: Path) -> Non
     assert remaining == [directory.name, f"{directory.name}.lock"]
 
 
-def test_remove_tree_deletes_directories_a_test_made_read_only(
-    tmp_path: Path,
-) -> None:
+def test_remove_tree_deletes_directories_a_test_made_read_only(tmp_path: Path) -> None:
     staged = tmp_path / "run" / "staged" / "agent"
     staged.mkdir(parents=True)
     (staged / "file").touch()
@@ -184,9 +179,7 @@ def test_a_claim_dying_before_its_lock_is_in_view_leaves_a_pending_file(
     assert len(left.stem) == len("run-") + 32
 
 
-def test_a_claim_names_itself_with_as_many_hex_digits_as_asked(
-    tmp_path: Path,
-) -> None:
+def test_a_claim_names_itself_with_as_many_hex_digits_as_asked(tmp_path: Path) -> None:
     """A short id keeps a socket under the claim inside ``sun_path``."""
     with tempclaim.claimed_directory(tmp_path, prefix="run-", id_length=12) as short:
         assert len(short.name) == len("run-") + 12

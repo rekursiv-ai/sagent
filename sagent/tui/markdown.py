@@ -53,10 +53,7 @@ if TYPE_CHECKING:
     from sagent.tui.theme import Theme
 
 
-__all__ = [
-    "TightMarkdown",
-    "stable_boundary",
-]
+__all__ = ["TightMarkdown", "stable_boundary"]
 
 
 class FitCodeBlock(CodeBlock):

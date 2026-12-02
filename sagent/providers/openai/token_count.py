@@ -37,11 +37,7 @@ else:
     tiktoken = lazy_import("tiktoken")
 
 
-__all__ = [
-    "attachment_tokens",
-    "estimate",
-    "image_tokens",
-]
+__all__ = ["attachment_tokens", "estimate", "image_tokens"]
 
 
 def estimate(

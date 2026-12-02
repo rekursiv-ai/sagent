@@ -45,12 +45,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "List",
-    "Sort",
-    "ls_row",
-    "sort_paths",
-]
+__all__ = ["List", "Sort", "ls_row", "sort_paths"]
 
 
 type Sort = Literal[
@@ -74,20 +69,15 @@ class List:
 
         path: Annotated[str, "Directory to list (absolute or cwd-relative)."]
         show_hidden: Annotated[bool, "Include dotfiles. Default false."] = False
-        long: Annotated[
-            bool,
-            "Include size and mtime per entry, like ``ls -l``.",
-        ] = False
+        long: Annotated[bool, "Include size and mtime per entry, like ``ls -l``."] = (
+            False
+        )
         sort: Annotated[
             Sort,
             "Result ordering. Default 'name'. 'mtime_desc' is newest first;"
             " 'size_desc' largest first.",
         ] = "name"
-        max_results: Annotated[
-            int,
-            "Most entries. Default 500.",
-            Arg(minimum=1),
-        ] = 500
+        max_results: Annotated[int, "Most entries. Default 500.", Arg(minimum=1)] = 500
         keep_last: Annotated[
             int | None,
             "Keep only the last N entries, in listing order, like"

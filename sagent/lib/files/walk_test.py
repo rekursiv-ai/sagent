@@ -243,9 +243,7 @@ def _kinds(root: Path) -> dict[str, Path]:
 def test_a_directory_expands_to_files_with_the_wanted_suffixes(tmp_path: Path) -> None:
     files = _kinds(tmp_path)
 
-    assert sorted(walk.expand([tmp_path], suffixes=_SUFFIXES)) == sorted(
-        files.values(),
-    )
+    assert sorted(walk.expand([tmp_path], suffixes=_SUFFIXES)) == sorted(files.values())
 
 
 def test_expanding_a_directory_never_runs_a_subprocess(
@@ -260,14 +258,10 @@ def test_expanding_a_directory_never_runs_a_subprocess(
     monkeypatch.setattr(subprocess, "run", refuse)
     monkeypatch.setattr(subprocess, "Popen", refuse)
 
-    assert sorted(walk.expand([tmp_path], suffixes=_SUFFIXES)) == sorted(
-        files.values(),
-    )
+    assert sorted(walk.expand([tmp_path], suffixes=_SUFFIXES)) == sorted(files.values())
 
 
-def test_expanding_honors_a_gitignore_above_the_named_directory(
-    tmp_path: Path,
-) -> None:
+def test_expanding_honors_a_gitignore_above_the_named_directory(tmp_path: Path) -> None:
     _write(tmp_path, ".gitignore", "sub/gen/\n")
     _write(tmp_path, "pyproject.toml")
     kept = _write(tmp_path, "sub/a.py")
@@ -319,10 +313,11 @@ def test_a_named_file_is_kept_as_given(tmp_path: Path) -> None:
 def test_a_file_named_twice_is_listed_once(tmp_path: Path) -> None:
     files = _kinds(tmp_path)
 
-    assert walk.expand(
-        [files["py"], tmp_path, files["py"]],
-        suffixes=_SUFFIXES,
-    ) == [files["py"], files["pyi"], files["ipynb"]]
+    assert walk.expand([files["py"], tmp_path, files["py"]], suffixes=_SUFFIXES) == [
+        files["py"],
+        files["pyi"],
+        files["ipynb"],
+    ]
 
 
 if __name__ == "__main__":

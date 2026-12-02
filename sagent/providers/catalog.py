@@ -22,11 +22,7 @@ from typing import TYPE_CHECKING, Protocol, Self, override, runtime_checkable
 import math
 import re
 
-from sagent.model.capability import (
-    ModelCapability,
-    ModelSettingName,
-    ModelSettings,
-)
+from sagent.model.capability import ModelCapability, ModelSettingName, ModelSettings
 from sagent.model.exceptions import UnknownModelError, UnknownProviderError
 from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.anthropic.cli import AnthropicCLI
@@ -104,12 +100,7 @@ class Listed(Protocol):
         """Return the other names it answers to."""
         ...
 
-    def __call__(
-        self,
-        *,
-        name: str,
-        resources: ProviderResources,
-    ) -> Provider:
+    def __call__(self, *, name: str, resources: ProviderResources) -> Provider:
         """Return a provider the catalog knows as ``name``."""
         ...
 

@@ -61,11 +61,7 @@ from sagent.model.cost import PriceCatalog, PriceCondition, TokenPrice
 from sagent.model.scripted import ScriptedProvider, reply
 from sagent.model.types import Response
 from sagent.runtime import types
-from sagent.runtime.tape import (
-    ContextSplice,
-    full_tape_mask,
-    unpaired_call_ids,
-)
+from sagent.runtime.tape import ContextSplice, full_tape_mask, unpaired_call_ids
 from sagent.tools.read import Read
 from sagent.tools.types import ToolContext
 
@@ -449,11 +445,7 @@ def test_a_result_is_idle_since_its_file_was_last_named() -> None:
                 ),
             ],
         ),
-        ToolMessage(
-            call_id="e",
-            state="done",
-            result=EditResult(path="/repo/y.py"),
-        ),
+        ToolMessage(call_id="e", state="done", result=EditResult(path="/repo/y.py")),
         reply("done"),
     ]
     at = {e.call_id: i for i, e in enumerate(context) if isinstance(e, ToolMessage)}
@@ -654,11 +646,7 @@ def test_a_file_named_deep_in_frozen_arguments_is_in_use() -> None:
             ],
         ),
         ToolMessage(call_id="a", state="done", result=ReadResult(path=_P)),
-        ToolMessage(
-            call_id="numeric",
-            state="done",
-            result=ReadResult(path="2"),
-        ),
+        ToolMessage(call_id="numeric", state="done", result=ReadResult(path="2")),
         reply("before"),
         reply(
             calls=[
@@ -986,26 +974,14 @@ def test_the_cut_follows_its_spec(
     ("chosen", "prices", "expected"),
     [
         # D = 99 + 99; T = 202 − 198; S = 2·1·198 − 1·4; k = 1·4 / (1·198).
-        (
-            [1, 3],
-            (1.0, 2.0),
-            Saving(saved=198, rewritten=4, priced=(392, 4 / 198)),
-        ),
+        ([1, 3], (1.0, 2.0), Saving(saved=198, rewritten=4, priced=(392, 4 / 198))),
         # The cache breaks at the first chosen: all after it is written again.
         ([3], (1.0, 2.0), Saving(saved=99, rewritten=2, priced=(196, 2 / 99))),
         # S = 2·2·198 − 1·4; k = 1·4 / (2·198).
-        (
-            [1, 3],
-            (2.0, 3.0),
-            Saving(saved=198, rewritten=4, priced=(788, 4 / 396)),
-        ),
+        ([1, 3], (2.0, 3.0), Saving(saved=198, rewritten=4, priced=(788, 4 / 396))),
         ([1, 3], None, Saving(saved=198, rewritten=4, priced=None)),
         # A stub as big as its result saves nothing and never pays.
-        (
-            [0],
-            (1.0, 2.0),
-            Saving(saved=0, rewritten=203, priced=(-203, math.inf)),
-        ),
+        ([0], (1.0, 2.0), Saving(saved=0, rewritten=203, priced=(-203, math.inf))),
     ],
 )
 def test_a_saving_follows_its_spec(
@@ -1448,20 +1424,14 @@ def test_a_note_s_rent_is_what_a_result_holds_beyond_its_stub(tmp_path: Path) ->
 
 def test_a_note_names_news_whose_call_is_gone_as_such(tmp_path: Path) -> None:
     agent, pruner, _ = _agent(tmp_path, price=_UNCACHED)
-    for entry in (
-        UserMessage(content="go"),
-        _wake("c9"),
-        reply("done"),
-    ):
+    for entry in (UserMessage(content="go"), _wake("c9"), reply("done")):
         _ = agent.runtime.tape.append_history(entry)
 
     _ = pruner.prune()
     assert (
         _notes(agent)[0]
         .splitlines()[1]
-        .startswith(
-            "- #1 output of a call no longer shown: $",
-        )
+        .startswith("- #1 output of a call no longer shown: $")
     )
 
 
@@ -1611,9 +1581,7 @@ def test_an_unpriced_queue_drops_at_once(tmp_path: Path) -> None:
     assert _results(agent) == {"c0": _STUB}
 
 
-def test_a_note_while_there_is_room_puts_no_due_compaction_off(
-    tmp_path: Path,
-) -> None:
+def test_a_note_while_there_is_room_puts_no_due_compaction_off(tmp_path: Path) -> None:
     """Full is what the compactor says; the pruner's own count does not decide it."""
     agent, pruner, _ = _agent(tmp_path, price=None, window=4000)
     agent.session.append(*_turns("x" * 12_000, "y" * 400))
@@ -1623,9 +1591,7 @@ def test_a_note_while_there_is_room_puts_no_due_compaction_off(
     assert "The context is full" not in _notes(agent)[0]
 
 
-def test_a_full_context_notes_once_then_leaves_it_to_compaction(
-    tmp_path: Path,
-) -> None:
+def test_a_full_context_notes_once_then_leaves_it_to_compaction(tmp_path: Path) -> None:
     agent, pruner, _ = _agent(tmp_path, price=None, window=4000)
     # 3,100 tokens against a 3,000 trigger; the two results are most of it.
     agent.session.append(*_turns("x" * 12_000, "y" * 400))

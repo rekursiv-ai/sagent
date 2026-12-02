@@ -47,9 +47,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "PaperFetch",
-]
+__all__ = ["PaperFetch"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

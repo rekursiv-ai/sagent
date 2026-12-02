@@ -57,9 +57,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Recall",
-]
+__all__ = ["Recall"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -105,10 +103,7 @@ class Recall:
     """How long a search waits after the last: the server embeds new records
     about as often."""
 
-    sleep: Callable[[float], Awaitable[None]] = field(
-        default=asyncio.sleep,
-        repr=False,
-    )
+    sleep: Callable[[float], Awaitable[None]] = field(default=asyncio.sleep, repr=False)
 
     display: ToolDisplay = field(default=ToolDisplay())
 

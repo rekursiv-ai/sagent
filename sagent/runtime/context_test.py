@@ -791,10 +791,7 @@ def test_a_splice_may_reclaim_what_a_dead_splice_masked() -> None:
         strategy="undo",
     )
     assert _texts(tape) == ["u0"]
-    tape.append_splice(
-        mask=(MaskRange(session_id="s", lo=0, hi=0),),
-        strategy="again",
-    )
+    tape.append_splice(mask=(MaskRange(session_id="s", lo=0, hi=0),), strategy="again")
     assert _texts(tape) == []
 
 
@@ -810,10 +807,7 @@ def test_appends_mint_consecutive_refs_in_the_session() -> None:
         TapeRef(session_id="s", ordinal=0),
         TapeRef(session_id="s", ordinal=1),
     )
-    assert tape._by_ref.get(first) == ReferrableTapeEvent(
-        ref=first,
-        event=_user("a"),
-    )
+    assert tape._by_ref.get(first) == ReferrableTapeEvent(ref=first, event=_user("a"))
     assert tape._by_ref.get(TapeRef(session_id="s", ordinal=9)) is None
 
 
@@ -834,10 +828,7 @@ def test_a_splice_may_not_claim_a_position_another_holds() -> None:
     tape = Tape("s")
     tape.append_history(_user("a"))
     tape.append_history(_user("b"))
-    tape.append_splice(
-        mask=(MaskRange(session_id="s", lo=1, hi=1),),
-        strategy="x",
-    )
+    tape.append_splice(mask=(MaskRange(session_id="s", lo=1, hi=1),), strategy="x")
     with pytest.raises(InvalidSpliceError, match="overlaps alive splice"):
         _ = tape.append_splice(
             mask=(MaskRange(session_id="s", lo=0, hi=1),),
@@ -984,10 +975,7 @@ def test_an_empty_absorber_needs_no_carry() -> None:
 def test_adopt_record_refuses_an_overlapping_mask() -> None:
     tape = Tape("s")
     tape.append_history(_user("a"))
-    tape.append_splice(
-        mask=(MaskRange(session_id="s", lo=0, hi=0),),
-        strategy="x",
-    )
+    tape.append_splice(mask=(MaskRange(session_id="s", lo=0, hi=0),), strategy="x")
     with pytest.raises(InvalidSpliceError, match="overlaps alive splice"):
         tape.adopt_record(
             ContextSplice(
@@ -1108,10 +1096,7 @@ def test_adopting_a_taped_event_appends_it() -> None:
     ref = tape.mint_ref()
     tape.adopt_record(ReferrableTapeEvent(ref=ref, event=_user("a")))
     assert _texts(tape) == ["a"]
-    assert tape._by_ref.get(ref) == ReferrableTapeEvent(
-        ref=ref,
-        event=_user("a"),
-    )
+    assert tape._by_ref.get(ref) == ReferrableTapeEvent(ref=ref, event=_user("a"))
 
 
 def test_absorbing_a_splice_must_carry_its_results_and_settings() -> None:

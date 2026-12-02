@@ -64,11 +64,7 @@ from sagent.host import daemon
 from sagent.host.shared import host_gate
 from sagent.host.strings import ServeDirs
 from sagent.journal.jsonl import JournalInUseError, JsonlJournal
-from sagent.journal.legacy_journal import (
-    find_old,
-    is_legacy,
-    upgrade,
-)
+from sagent.journal.legacy_journal import find_old, is_legacy, upgrade
 from sagent.journal.projects import (
     find_sessions,
     latest_session,
@@ -77,13 +73,7 @@ from sagent.journal.projects import (
     project_dir,
     unused_session_path,
 )
-from sagent.journal.types import (
-    Failed,
-    ModelIdle,
-    Succeeded,
-    ToolCall,
-    ToolMessage,
-)
+from sagent.journal.types import Failed, ModelIdle, Succeeded, ToolCall, ToolMessage
 from sagent.lib.asyncio_stalls import watch_stalls
 from sagent.lib.files.owner_only import open_private
 from sagent.lib.posix.attach import attach, viewers
@@ -123,18 +113,8 @@ from sagent.tui.prompt import (
     prompt_text,
     repaint_on_change,
 )
-from sagent.tui.render import (
-    error_text,
-    login_text,
-    logins_spent_text,
-    suspended_text,
-)
-from sagent.tui.slash import (
-    Commands,
-    apply_setting,
-    help_text,
-    owners_without_agent,
-)
+from sagent.tui.render import error_text, login_text, logins_spent_text, suspended_text
+from sagent.tui.slash import Commands, apply_setting, help_text, owners_without_agent
 from sagent.tui.theme import ThemeState
 from sagent.tui.types import CommandOutput, Frame, ThinkingView
 
@@ -699,10 +679,7 @@ def _run(argv: list[str]) -> int:
 # A setting is no flag here: ``flags`` hands argparse only what this knows.
 def _add_arguments(parser: argparse.ArgumentParser) -> frozenset[str]:
     """Register flags on ``parser``; return every option string it now knows."""
-    actions = [
-        *_session_arguments(parser),
-        *_run_arguments(parser),
-    ]
+    actions = [*_session_arguments(parser), *_run_arguments(parser)]
     return frozenset(
         ("-h", "--help", *(o for action in actions for o in action.option_strings)),
     )
@@ -746,11 +723,7 @@ def _session_arguments(parser: argparse.ArgumentParser) -> list[argparse.Action]
             help="Resume the latest session of any directory.",
         ),
         # The journal the terminal that started the host already picked.
-        parser.add_argument(
-            "--hosted-session",
-            type=Path,
-            help=argparse.SUPPRESS,
-        ),
+        parser.add_argument("--hosted-session", type=Path, help=argparse.SUPPRESS),
         parser.add_argument(
             "--resume-limit",
             type=_positive_int,

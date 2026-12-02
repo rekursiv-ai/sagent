@@ -31,11 +31,7 @@ from sagent.lib.testing.resources import (
 # so concurrent sessions never clean up one another's directories.
 pytest_plugins: Final = ("sagent.lib.testing.basetemp",)
 
-__all__ = [
-    "isolate_user_dirs",
-    "pytest_collection_modifyitems",
-    "pytest_configure",
-]
+__all__ = ["isolate_user_dirs", "pytest_collection_modifyitems", "pytest_configure"]
 
 
 cap_math_threads()

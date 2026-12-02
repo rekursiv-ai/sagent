@@ -60,14 +60,7 @@ if TYPE_CHECKING:
     from sagent.lib.posix.host import HostSpec
 
 
-__all__ = [
-    "Child",
-    "HasFileno",
-    "Relay",
-    "ThreadedRelay",
-    "real_fd",
-    "terminal_size",
-]
+__all__ = ["Child", "HasFileno", "Relay", "ThreadedRelay", "real_fd", "terminal_size"]
 
 _logger = logging.getLogger(__name__)
 
@@ -248,9 +241,7 @@ class Relay:
 
         """
         stdin_fd = real_fd(self._stdin if self._stdin is not None else sys.stdin)
-        out_fd = real_fd(
-            self._stdout if self._stdout is not None else sys.stdout,
-        )
+        out_fd = real_fd(self._stdout if self._stdout is not None else sys.stdout)
         await self._terminal.start()
         # From here the child exists, so every later failure must still reap
         # it: an exception in terminal setup would otherwise leak a live

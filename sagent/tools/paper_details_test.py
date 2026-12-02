@@ -20,9 +20,7 @@ from wesearch.paper.types import PaperRecord
 import pytest
 
 from sagent.journal.types import PaperDetailsResult
-from sagent.tools import (
-    paper_details,
-)
+from sagent.tools import paper_details
 from sagent.tools.paper_details import PaperDetails
 from sagent.tools.types import ToolContext, settled
 
@@ -71,9 +69,7 @@ async def test_one_id_is_looked_up_alone_with_the_shared_session(
     assert result.text() == format_block(_ONE)
     assert result.result == PaperDetailsResult()
     assert result.call_id == ""
-    assert calls == [
-        _Call(args=("arxiv", "2106.15928"), kwargs={"session": session}),
-    ]
+    assert calls == [_Call(args=("arxiv", "2106.15928"), kwargs={"session": session})]
 
 
 @pytest.mark.asyncio
@@ -148,12 +144,7 @@ async def test_metadata_is_kept_by_canonical_id_only_when_every_paper_is_found(
                 "limit": 7,
             },
             "citations",
-            {
-                "limit": 7,
-                "source": "s2",
-                "influential_only": True,
-                "year_from": 2020,
-            },
+            {"limit": 7, "source": "s2", "influential_only": True, "year_from": 2020},
         ),
         (
             {"ids": "10.1000/x", "operation": "citations", "source": "openalex"},
@@ -178,10 +169,7 @@ async def test_the_graph_is_walked_from_one_paper_with_every_filter(
     calls = _fake(monkeypatch, name, Listing(records=[_ONE, _TWO], complete=True))
     tool = _tool()
     result = await settled(
-        tool.call(
-            ToolContext(cwd=tmp_path, fetch_session=session),
-            arguments,
-        ),
+        tool.call(ToolContext(cwd=tmp_path, fetch_session=session), arguments),
     )
     assert result.text() == f"{format_record(_ONE)}\n{format_record(_TWO)}"
     assert result.call_id == ""
@@ -321,12 +309,7 @@ async def test_arguments_that_contradict_are_refused_before_any_lookup(
 ) -> None:
     calls = [
         _fake(monkeypatch, name)
-        for name in (
-            "metadata",
-            "metadata_batch",
-            "references",
-            "citations",
-        )
+        for name in ("metadata", "metadata_batch", "references", "citations")
     ]
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         await _tool().call(ToolContext(cwd=tmp_path), arguments).result
@@ -349,10 +332,7 @@ async def test_a_source_not_offered_is_refused_naming_those_that_are(
     ):
         await (
             _tool()
-            .call(
-                ToolContext(cwd=tmp_path),
-                {"ids": "10.1000/x", "source": "bing"},
-            )
+            .call(ToolContext(cwd=tmp_path), {"ids": "10.1000/x", "source": "bing"})
             .result
         )
 
@@ -369,11 +349,7 @@ def _tool() -> PaperDetails:
     return PaperDetails()
 
 
-def _fake(
-    monkeypatch: pytest.MonkeyPatch,
-    name: str,
-    *answers: object,
-) -> list[_Call]:
+def _fake(monkeypatch: pytest.MonkeyPatch, name: str, *answers: object) -> list[_Call]:
     """Replace ``paper_details.<name>``: answer in turn, raise an exception given."""
     calls: list[_Call] = []
     pending = list(answers)

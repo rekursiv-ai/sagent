@@ -91,27 +91,19 @@ class ConsoleStyle:
     quiet: Style = field(default_factory=lambda: load_theme().style("muted"))
     """What the harness says: notes, calls, their input and output, reasoning."""
 
-    heading: Style = field(
-        default_factory=lambda: load_theme().style("thinking"),
-    )
+    heading: Style = field(default_factory=lambda: load_theme().style("thinking"))
     """The ``∴ Thinking`` over the reasoning."""
 
     user: Style = field(default_factory=lambda: load_theme().style("user"))
     """The bar of what the user said."""
 
-    to_agent: Style = field(
-        default_factory=lambda: load_theme().style("to_agent"),
-    )
+    to_agent: Style = field(default_factory=lambda: load_theme().style("to_agent"))
     """The bar of what another agent sent this one."""
 
-    to_user: Style = field(
-        default_factory=lambda: load_theme().style("to_user"),
-    )
+    to_user: Style = field(default_factory=lambda: load_theme().style("to_user"))
     """The bar of what an agent sent the user."""
 
-    failure: Style = field(
-        default_factory=lambda: load_theme().style("failure"),
-    )
+    failure: Style = field(default_factory=lambda: load_theme().style("failure"))
     """What failed."""
 
     rule: Style = field(default_factory=lambda: load_theme().style("error"))
@@ -469,13 +461,7 @@ class ConsolePrinter:
             lead = first if i == 0 else rest
             if isinstance(line, Elided):
                 marker = Text(line.marker, style=self.style.quiet)
-                hang(
-                    self.console,
-                    marker,
-                    first=lead,
-                    rest=rest,
-                    width=width,
-                )
+                hang(self.console, marker, first=lead, rest=rest, width=width)
                 continue
             # Words wrap under the column their line started in: a help row's
             # under its words, not back under its name.

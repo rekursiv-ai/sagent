@@ -182,10 +182,7 @@ def test_a_conversation_with_calls_results_and_signatures() -> None:
         ToolMessage(
             call_id="c1",
             state="done",
-            stdout=(
-                "a.py",
-                Attachment(mime_descriptor="image/png", data=png),
-            ),
+            stdout=("a.py", Attachment(mime_descriptor="image/png", data=png)),
             result=UncategorizedToolResult(),
         ),
         ToolMessage(
@@ -568,10 +565,7 @@ def test_gemini_2_5_with_no_effort_is_sent_a_zero_budget(
     }
 
 
-@pytest.mark.parametrize(
-    ("as_level", "effort"),
-    [(True, "max"), (True, "none")],
-)
+@pytest.mark.parametrize(("as_level", "effort"), [(True, "max"), (True, "none")])
 def test_an_effort_the_wire_cannot_say_is_refused(
     as_level: bool,
     effort: ThinkingEffort,
@@ -661,9 +655,7 @@ def test_each_images_tiles_add_up(monkeypatch: pytest.MonkeyPatch) -> None:
     sized = Mock(side_effect=[(2, 3), (769, 2)])
     monkeypatch.setattr(image, "size", sized)
     capability = _capability()
-    two = {
-        "parts": [_inline("image/png", b"small"), _inline("image/png", b"wide")],
-    }
+    two = {"parts": [_inline("image/png", b"small"), _inline("image/png", b"wide")]}
     empty = {"parts": [dict[str, object](), dict[str, object]()]}
     assert wire.estimate(two, capability=capability) == (
         wire.estimate(empty, capability=capability) + (1 + 2) * 258
@@ -871,11 +863,7 @@ def test_reasoning_and_a_signed_answer_in_fragments() -> None:
     capability = Google.models()["gemini-pro-3.1"]
     assert (
         response.spend
-        == capability.prices[
-            "auto",
-            response.tokens.prompt,
-            datetime.now(UTC).date(),
-        ]
+        == capability.prices["auto", response.tokens.prompt, datetime.now(UTC).date()]
         * response.tokens
     )
     assert response.spend.total > 0
@@ -893,9 +881,7 @@ def test_looping_keeps_only_the_prefix_and_complete_signed_calls(
         "functionCall": {"id": "c", "name": "Read", "args": {"path": "a.py"}},
         "thoughtSignature": "call-signature",
     }
-    chunks = reader.feed(
-        _event([{"text": "prefix" + char * 127, "thought": thinking}]),
-    )
+    chunks = reader.feed(_event([{"text": "prefix" + char * 127, "thought": thinking}]))
     before_cutoff = reader.looping
     chunks.extend(
         reader.feed(
@@ -952,9 +938,7 @@ def test_repetitive_formats_and_progress_keep_their_text_and_signature() -> None
     text = (table, code, rule, json, progress, short_run[:-1])
     chunks = [chunk for part in text for chunk in reader.feed(_event([{"text": part}]))]
     chunks.extend(
-        reader.feed(
-            _event([{"text": "", "thoughtSignature": "sig"}], finish="STOP"),
-        ),
+        reader.feed(_event([{"text": "", "thoughtSignature": "sig"}], finish="STOP")),
     )
     answer = "".join(text)
     assert "".join(chunk.text for chunk in chunks) == answer
@@ -1469,10 +1453,7 @@ def test_an_attachment_bills_258_per_tile_or_page(
     monkeypatch.setattr(image, "pages", paged)
     attachment = Attachment(mime_descriptor=mime, data=b"attachment")
     assert (
-        wire.attachment_tokens(
-            attachment,
-            limits=ModelLimits(max_image_edge_px=edge),
-        )
+        wire.attachment_tokens(attachment, limits=ModelLimits(max_image_edge_px=edge))
         == tokens
     )
     assert sized.call_args_list == (

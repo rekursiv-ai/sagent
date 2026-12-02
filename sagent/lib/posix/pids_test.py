@@ -79,16 +79,17 @@ async def test_a_process_runs_until_it_has_exited(
     ],
     ids=["proc", "kill"],
 )
-@pytest.mark.skipif(
-    sys.platform == "darwin" and sys.version_info < (3, 13),
-    reason="macOS has os.waitid only from Python 3.13",
-)
 def test_an_unreaped_zombie_runs_only_where_its_state_is_unreadable(
     proc: Path,
     counted: bool,
 ) -> None:
     """It only waits for its parent to collect it, which ``kill(pid, 0)`` cannot tell."""
-    pid = os.posix_spawn("/bin/true", ["/bin/true"], os.environ)
+    # In the body, not a skipif marker: ty narrows ``os.waitid`` only on this
+    # check, so a marker brings back its missing-attribute warning on macOS.
+    if sys.platform == "darwin" and sys.version_info < (3, 13):
+        pytest.skip("macOS has os.waitid only from Python 3.13")
+    # The interpreter, not ``/bin/true``: macOS has ``true`` only in ``/usr/bin``.
+    pid = os.posix_spawn(sys.executable, [sys.executable, "-c", ""], os.environ)
     try:
         _ = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
         assert running(pid, proc=proc) == counted
@@ -400,6 +401,19 @@ def test_a_terminal_its_input_does_not_name_is_given_by_device_number(
     tty = os.makedev(136, 5)
     (tmp_path / "42" / "stat").write_text(f"42 (a) b) S 1 42 42 {tty} 42 0\n")
     assert controlling_terminal(42, proc=tmp_path) == "tty 136:5"
+
+
+def test_a_process_with_no_terminal_has_none_and_one_named_on_its_input_is_that(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "7").mkdir()
+    (tmp_path / "7" / "stat").write_text("7 (a) S 1 7 7 0 7 0\n")
+    assert controlling_terminal(7, proc=tmp_path) is None
+    (tmp_path / "8" / "fd").mkdir(parents=True)
+    tty = os.makedev(136, 5)
+    (tmp_path / "8" / "stat").write_text(f"8 (a) S 1 8 8 {tty} 8 0\n")
+    (tmp_path / "8" / "fd" / "0").symlink_to("/dev/pts/5")
+    assert controlling_terminal(8, proc=tmp_path) == "/dev/pts/5"
 
 
 def test_a_held_lock_is_locked_until_its_holder_lets_go(tmp_path: Path) -> None:

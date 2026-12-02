@@ -52,12 +52,7 @@ from sagent.providers.resources import SharedResources
 from sagent.providers.testing import refuse_browsers
 from sagent.providers.types import HasLogin
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import (
-    Tool,
-    ToolOutput,
-    ToolStreamingResult,
-    whole_output,
-)
+from sagent.tools.types import Tool, ToolOutput, ToolStreamingResult, whole_output
 from sagent.types import AsyncResource
 
 
@@ -435,10 +430,7 @@ async def test_a_tool_results_images_are_shrunk_before_answering(
     result = ToolMessage(
         call_id="toolu_1",
         state="done",
-        stdout=(
-            wide,
-            pdf,
-        ),
+        stdout=(wide, pdf),
         result=UncategorizedToolResult(),
     )
     await _stream(model, Request(records=(*first.records, call, result)))
@@ -594,10 +586,7 @@ async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
 ) -> None:
     claude.script(_reply_output("Hello"))
     records = (
-        ContextClear(
-            summary="We fixed the bug.",
-            history=(UserMessage(content="a"),),
-        ),
+        ContextClear(summary="We fixed the bug.", history=(UserMessage(content="a"),)),
         ContextClear(history=(AssistantMessage(content="b"),)),
         # Messages that say nothing add no line.
         AssistantMessage(content=""),
@@ -984,10 +973,7 @@ async def test_a_request_with_no_new_line_starts_a_fresh_claude(
     events = await _stream(model, again)
     assert _response(events).records == (AssistantMessage(content="Hello again"),)
     replay = "User: hi\n\nAssistant: Hello" if with_reply else "User: hi"
-    assert [_text(*said) for _, said in claude.processes()] == [
-        ["User: hi"],
-        [replay],
-    ]
+    assert [_text(*said) for _, said in claude.processes()] == [["User: hi"], [replay]]
 
 
 @pytest.mark.parametrize(
@@ -1270,9 +1256,7 @@ class _Mount:
     """Where the stub's tool calls would wait; it answers them all at once."""
 
     url: str = "http://127.0.0.1:9/mount-token"
-    offered: list[tuple[Tool, ...]] = field(
-        default_factory=list[tuple["Tool", ...]],
-    )
+    offered: list[tuple[Tool, ...]] = field(default_factory=list[tuple["Tool", ...]])
     answered: list[tuple[ToolCall, ToolMessage]] = field(
         default_factory=list[tuple[ToolCall, ToolMessage]],
     )

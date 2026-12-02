@@ -433,9 +433,7 @@ async def test_a_rejected_api_key_is_not_renewed(slept: list[float]) -> None:
 
 @pytest.mark.asyncio
 async def test_a_401_renews_credentials_and_retries_once(slept: list[float]) -> None:
-    server = _Server(
-        replies=[_failed(401, "authentication_error", "expired"), _ok()],
-    )
+    server = _Server(replies=[_failed(401, "authentication_error", "expired"), _ok()])
     async with _Served(server) as shared:
         renewing = _Renewing(resources=shared)
         await _stream(renewing["opus"])

@@ -465,10 +465,7 @@ def test_a_former_tag_reads_as_the_tag_its_class_bears_now() -> None:
             "[from reviewer]: x",
         ),
         # Another sender's label is not mistaken for this one.
-        (
-            AgentMessage(sender="b", content="[from a]: x"),
-            "[from b]: [from a]: x",
-        ),
+        (AgentMessage(sender="b", content="[from a]: x"), "[from b]: [from a]: x"),
         (AgentMessage(sender="a"), "[from a]: "),
         # A person and an agent of one name are told apart.
         (UserMessage(sender="bob", content="hi"), "[from user bob]: hi"),
@@ -828,11 +825,7 @@ def test_a_restated_result_keeps_its_result_and_drops_attachments() -> None:
 
     restated = result.restated("[pruned]")
 
-    assert restated == replace(
-        result,
-        shown="[pruned]",
-        stdout=("Edited a.py.", edit),
-    )
+    assert restated == replace(result, shown="[pruned]", stdout=("Edited a.py.", edit))
     assert restated.text() == "[pruned]"
     assert restated.is_error
 
@@ -856,9 +849,7 @@ def test_a_result_stored_under_a_former_class_reads_as_a_tool_result(tag: str) -
 
 
 @pytest.mark.parametrize("tag", sorted(FORMER_RESULT_KINDS))
-def test_a_former_result_keeps_its_call_id_context_and_shown_text(
-    tag: str,
-) -> None:
+def test_a_former_result_keeps_its_call_id_context_and_shown_text(tag: str) -> None:
     read = _formerly(
         tag,
         context_id=3,

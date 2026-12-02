@@ -8,7 +8,9 @@ network.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, override
 
@@ -17,7 +19,6 @@ import gc
 import os
 import signal
 import socket
-import sys
 
 from treekle import json_dumps
 
@@ -33,7 +34,7 @@ from sagent.providers.resources import SharedResources
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine
+    from collections.abc import Coroutine
 
 
 _REQUEST = Request(records=(UserMessage(content="hi"),))
@@ -341,13 +342,16 @@ async def test_a_server_that_exits_reports_its_log(
     assert waited[0] == 1.0
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Reads its stdin from /proc.")
 @pytest.mark.asyncio
 async def test_the_server_reads_nothing_from_the_terminal(
     bare: Path,
     tmp_path: Path,
 ) -> None:
-    _install(bare, f"readlink /proc/$$/fd/0 > {tmp_path / 'stdin'}\nexit 1\n")
+    _install(
+        bare,
+        "if [ /dev/fd/0 -ef /dev/null ]; then echo null; else echo other; fi"
+        f" > {tmp_path / 'stdin'}\nexit 1\n",
+    )
     # Our own stdin a pipe, as a terminal would be: the server must not get it.
     ours, theirs = os.pipe()
     saved = os.dup(0)
@@ -364,7 +368,7 @@ async def test_the_server_reads_nothing_from_the_terminal(
         for fd in (saved, ours, theirs):
             os.close(fd)
 
-    assert (tmp_path / "stdin").read_text() == "/dev/null\n"
+    assert (tmp_path / "stdin").read_text() == "null\n"
 
 
 @pytest.mark.asyncio
@@ -417,14 +421,12 @@ async def test_a_server_that_never_answers_is_stopped(
     bare: Path,
     tmp_path: Path,
 ) -> None:
-    """Its log so far explains the failure; refused only once it logged, it has one."""
+    """Its log so far explains the failure; its time runs out only once it logged."""
     _install(bare, _LIVES)
-    async with _Served(_Http(up=False, ready=tmp_path / "args.txt")) as shared:
-        local = LlamaCpp(
-            resources=shared,
-            model_path="/m.gguf",
-            startup_timeout_sec=0.01,
-        )
+    fake = _Http(up=False, ready=tmp_path / "args.txt")
+    async with _Served(fake) as shared:
+        local = LlamaCpp(resources=shared, model_path="/m.gguf")
+        fake.expired = partial(_logged, local)
         with pytest.raises(
             RuntimeError,
             match=r"did not come up; its log:\nloading model",
@@ -602,6 +604,10 @@ class _Http:
     ready: Path | None = None
     """A file the server writes as it starts; until then a request waits."""
 
+    expired: Callable[[], bool] | None = None
+    """Once true, a request for the models ends the wait as its deadline would, so a
+    test's deadline falls where it says, not after a spawn's own time."""
+
     statuses: list[int] = field(default_factory=list[int])
     requests: list[httpx2.Request] = field(default_factory=list[httpx2.Request])
 
@@ -612,6 +618,8 @@ class _Http:
                 return httpx2.Response(self.statuses.pop(0))
             if self.ready is not None:
                 await _written(self.ready)
+            if self.expired is not None and self.expired():
+                raise TimeoutError
             if not self.up:
                 raise httpx2.ConnectError("Connection refused")
             return httpx2.Response(200, content=b'{"data": []}')
@@ -634,6 +642,11 @@ async def _written(path: Path) -> None:
 
 def _has_text(path: Path) -> bool:
     return path.exists() and path.stat().st_size > 0
+
+
+def _logged(local: LlamaCpp) -> bool:
+    """Whether the provider has read a line of its server's log."""
+    return local._log.failure("") != ""
 
 
 class _Served(SharedResources):

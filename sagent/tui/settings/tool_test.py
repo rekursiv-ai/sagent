@@ -149,10 +149,7 @@ def test_a_tool_exports_each_display_setting() -> None:
         "fold (default)",
         ("default", "fold", "ellipsis"),
     )
-    assert shown["tool.Echo.display.command_language"] == (
-        " (default)",
-        ("default",),
-    )
+    assert shown["tool.Echo.display.command_language"] == (" (default)", ("default",))
     assert all(s.cli for s in settings.values())
     assert [(s.help_short, s.usage) for s in settings.values()] == [
         ("the command's lines kept from the head and tail", "HEAD,TAIL|all"),
@@ -192,16 +189,10 @@ async def test_a_value_that_does_not_fit_changes_nothing() -> None:
 
 @pytest.mark.parametrize(
     "tool",
-    [
-        _Fixed(),
-        _Given(display=ToolDisplay(output=DisplaySpec(width=80))),
-        _Plain(),
-    ],
+    [_Fixed(), _Given(display=ToolDisplay(output=DisplaySpec(width=80))), _Plain()],
     ids=["no-dataclass", "no-declared-default", "declared-value"],
 )
-def test_a_tool_s_default_display_is_the_one_it_is_built_with(
-    tool: Tool,
-) -> None:
+def test_a_tool_s_default_display_is_the_one_it_is_built_with(tool: Tool) -> None:
     shown = _settings({"Echo": tool})["tool.Echo.display.output.width"]
     assert shown.value is not None
     assert shown.value() == f"{tool.display.output.width} (default)"

@@ -50,9 +50,7 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Glob",
-]
+__all__ = ["Glob"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

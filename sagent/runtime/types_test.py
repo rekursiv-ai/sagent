@@ -82,13 +82,7 @@ def test_what_a_compaction_did_takes_every_field_from_the_override() -> None:
     [
         (UserMessage(content="u"), "user"),
         (AgentMessage(sender="a", content="a"), "user"),
-        (
-            Response(
-                records=(),
-                stop_reason="",
-            ),
-            "assistant",
-        ),
+        (Response(records=(), stop_reason=""), "assistant"),
         (
             ToolMessage(call_id="c", state="done", result=UncategorizedToolResult()),
             None,
@@ -102,10 +96,7 @@ def test_wire_role(entry: ModelContextEvent, role: str | None) -> None:
 
 
 def _turn(text: str) -> Response:
-    return Response(
-        records=(AssistantMessage(content=text),),
-        stop_reason="end_turn",
-    )
+    return Response(records=(AssistantMessage(content=text),), stop_reason="end_turn")
 
 
 @pytest.mark.parametrize(
@@ -162,11 +153,7 @@ def test_a_wake_with_no_growth_comes_at_a_fixed_gap() -> None:
     assert [
         schedule.delay_sec_until_next_wake(t, cache_left_sec=math.inf).delay_sec
         for t in (0, 50, 500)
-    ] == [
-        10.0,
-        10.0,
-        10.0,
-    ]
+    ] == [10.0, 10.0, 10.0]
 
 
 @pytest.mark.parametrize(

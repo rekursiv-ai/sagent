@@ -224,10 +224,7 @@ async def test_every_setting_a_row_offers_changes_what_is_sent(
 
 @pytest.mark.parametrize(
     ("name", "kind"),
-    [
-        ("anthropic", Anthropic),
-        ("anthropic-cli", AnthropicCLI),
-    ],
+    [("anthropic", Anthropic), ("anthropic-cli", AnthropicCLI)],
 )
 def test_a_section_name_builds_its_provider_class(name: str, kind: type) -> None:
     assert isinstance(ModelCatalog()[name], kind)
@@ -482,10 +479,7 @@ def test_each_provider_declares_its_own_aliases(listed: Listed) -> None:
     ("alias", "section"),
     [(alias, listed.section) for listed in listings() for alias in listed.aliases],
 )
-def test_a_provider_answers_to_each_alias_it_declares(
-    alias: str,
-    section: str,
-) -> None:
+def test_a_provider_answers_to_each_alias_it_declares(alias: str, section: str) -> None:
     """Two providers declaring one alias would both match, and neither answer."""
     assert ModelCatalog().name(alias) == section
 
@@ -494,10 +488,7 @@ def test_a_declared_alias_wins_over_another_providers_abbreviation() -> None:
     # ``acli`` abbreviates ``anthropicclinic`` too; only the declaration
     # keeps a new provider from making it ambiguous.
     catalog = ModelCatalog(
-        factories={
-            "anthropic-cli": AnthropicCLI,
-            "anthropic-clinic": AnthropicCLI,
-        },
+        factories={"anthropic-cli": AnthropicCLI, "anthropic-clinic": AnthropicCLI},
     )
     assert catalog.name("acli") == "anthropic-cli"
 
@@ -1070,11 +1061,7 @@ async def test_recall_builds_the_model_and_its_cache_from_their_lines() -> None:
         settings.context_size.tokens,
         settings.thinking_effort,
         settings.thinking_budget,
-    ) == (
-        300_000,
-        "high",
-        "auto",
-    )
+    ) == (300_000, "high", "auto")
     assert list(cache) == ["scripted/narrow-1.0"]
     assert cache["scripted/narrow-1.0"].settings.thinking_effort == "high"
     assert cache["scripted/narrow-1.0"].capability.model_id == "narrow-1.0"

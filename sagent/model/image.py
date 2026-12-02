@@ -27,13 +27,7 @@ else:
     pdfium = lazy_import("pypdfium2")
 
 
-__all__ = [
-    "PDFIUM",
-    "fit",
-    "pages",
-    "shrink",
-    "size",
-]
+__all__ = ["PDFIUM", "fit", "pages", "shrink", "size"]
 
 
 # PDFium's state is process-wide and not thread-safe; concurrent use double frees

@@ -35,17 +35,8 @@ from sagent.journal.types import (
     UncategorizedToolResult,
     UserMessage,
 )
-from sagent.model.cost import (
-    PriceCatalog,
-    PriceCondition,
-    TokenCount,
-    TokenPrice,
-)
-from sagent.model.exceptions import (
-    AuthError,
-    DisconnectedError,
-    RateLimitedError,
-)
+from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
+from sagent.model.exceptions import AuthError, DisconnectedError, RateLimitedError
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers import cli_login
 from sagent.providers.google import cli
@@ -893,18 +884,10 @@ async def test_answer_forwards_only_results_in_record_order(late: bool) -> None:
         stdout=("two",),
         result=UncategorizedToolResult(),
     )
-    agy = cli._Agy(
-        Mock(),
-        home=Path("/nowhere"),
-        started_with=(),
-        quiet_sec=1.0,
-    )
+    agy = cli._Agy(Mock(), home=Path("/nowhere"), started_with=(), quiet_sec=1.0)
     agy.saw(
         _HELLO,
-        response=Response(
-            records=(first, second),
-            stop_reason="tool_use",
-        ),
+        response=Response(records=(first, second), stop_reason="tool_use"),
         context_tokens=0,
     )
     answered = AsyncMock(side_effect=TimeoutError if late else None)
@@ -944,10 +927,7 @@ async def test_steps_that_say_nothing_or_are_no_reply_add_no_text(
         _step("tool", tool="view_file"),
         {
             "event": "step_update",
-            "step_update": {
-                "step_type": "checkpoint",
-                "usage": {"input_tokens": 4},
-            },
+            "step_update": {"step_type": "checkpoint", "usage": {"input_tokens": 4}},
         },
         _step("user_input"),
         _step("agent_response", text="hi", usage=(1, 1, 0)),
@@ -961,10 +941,7 @@ async def test_steps_that_say_nothing_or_are_no_reply_add_no_text(
 
     assert [
         chunk
-        async for chunk in agy.read(
-            turn,
-            mount=Mock(called=called, answer=answered),
-        )
+        async for chunk in agy.read(turn, mount=Mock(called=called, answer=answered))
     ] == [TextChunk(text="hi")]
     assert turn.tokens == TokenCount(request=5, response=1)
     called.assert_not_awaited()
@@ -1047,10 +1024,7 @@ def test_an_agy_counts_each_turn_it_finishes() -> None:
         started_with=(),
         quiet_sec=1.0,
     )
-    said = Response(
-        records=(AssistantMessage(content="x"),),
-        stop_reason="end_turn",
-    )
+    said = Response(records=(AssistantMessage(content="x"),), stop_reason="end_turn")
     calling = replace(said, records=(ToolCall(call_id="c", name="Echo"),))
 
     turns: list[int] = []

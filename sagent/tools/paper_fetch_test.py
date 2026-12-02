@@ -169,10 +169,7 @@ async def test_many_papers_share_one_lookup_and_report_in_input_order(
     )
     assert result.is_error is True
     assert batches == [
-        _Call(
-            args=(["DOI:10.1000/a", "DOI:10.1000/b"],),
-            kwargs={"session": session},
-        ),
+        _Call(args=(["DOI:10.1000/a", "DOI:10.1000/b"],), kwargs={"session": session}),
     ]
     assert [c.kwargs["oa_url"] for c in calls] == ["https://oa/a.pdf", None]
     assert [c.kwargs["oa_looked_up"] for c in calls] == [True, True]

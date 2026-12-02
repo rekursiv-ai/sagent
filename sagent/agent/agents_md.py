@@ -59,25 +59,13 @@ else:
     MarkdownIt = lazy_import("markdown_it", "MarkdownIt")
 
 
-__all__ = [
-    "TIERS",
-    "AgentsMdConfig",
-    "Directives",
-    "Tier",
-    "directives",
-    "frontmatter",
-]
+__all__ = ["TIERS", "AgentsMdConfig", "Directives", "Tier", "directives", "frontmatter"]
 
 
 logger = logging.getLogger(__name__)
 
 
-type Tier = Literal[
-    "Managed",
-    "User",
-    "Project",
-    "Local",
-]
+type Tier = Literal["Managed", "User", "Project", "Local"]
 
 TIERS: Final[frozenset[Tier]] = frozenset(literal_members(Tier))
 """Every tier: what an agent reads unless told to read fewer."""

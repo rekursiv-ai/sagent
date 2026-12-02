@@ -23,9 +23,7 @@ if TYPE_CHECKING:
     from sagent.journal.types import SessionRecord
 
 
-__all__ = [
-    "RecordingJournal",
-]
+__all__ = ["RecordingJournal"]
 
 
 class RecordingJournal:

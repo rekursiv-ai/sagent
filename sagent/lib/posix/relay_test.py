@@ -39,13 +39,7 @@ from sagent.lib.posix.terminal import PASTE_START, TERMINAL_RESET, Terminal
 
 
 if TYPE_CHECKING:
-    from collections.abc import (
-        AsyncIterator,
-        Callable,
-        Coroutine,
-        Generator,
-        Sequence,
-    )
+    from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Sequence
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent

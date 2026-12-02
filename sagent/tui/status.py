@@ -18,9 +18,7 @@ from typing import TYPE_CHECKING
 
 import time
 
-from sagent.journal.types import (
-    Succeeded,
-)
+from sagent.journal.types import Succeeded
 from sagent.model.cost import TokenCount
 from sagent.runtime import types
 
@@ -29,11 +27,7 @@ if TYPE_CHECKING:
     from sagent.runtime.runtime import Runtime
 
 
-__all__ = [
-    "Status",
-    "count",
-    "elapsed",
-]
+__all__ = ["Status", "count", "elapsed"]
 
 
 class Status:

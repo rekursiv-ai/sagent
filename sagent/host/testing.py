@@ -43,10 +43,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-__all__ = [
-    "Gate",
-    "LocalHost",
-]
+__all__ = ["Gate", "LocalHost"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

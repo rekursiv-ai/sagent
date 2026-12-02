@@ -256,11 +256,7 @@ def test_a_vendor_whose_pages_cannot_be_read_fails_alone(
         del table, fetch, today
         raise ValueError("zip() argument 2 is longer than argument 1")
 
-    monkeypatch.setattr(
-        cli,
-        "_checks",
-        lambda: {**fakes, "openai": (openai, broken)},
-    )
+    monkeypatch.setattr(cli, "_checks", lambda: {**fakes, "openai": (openai, broken)})
     monkeypatch.setattr(sys, "argv", ["cli.py"])
     assert cli.main() == 1
     assert capsys.readouterr().out.splitlines()[-2:] == [
@@ -288,10 +284,7 @@ def test_fetch_reads_a_pdf_as_its_pages_text_one_line_apart(
 ) -> None:
     _fake_get(monkeypatch, _pdf(b"cutoff was", b"January 2025"))
     text = cli._fetch("https://x/card.pdf", unreachable={})
-    assert [line.strip() for line in text.split("\n")] == [
-        "cutoff was",
-        "January 2025",
-    ]
+    assert [line.strip() for line in text.split("\n")] == ["cutoff was", "January 2025"]
     _fake_get(monkeypatch, b"%PDF-1.1 not a real document")
     with pytest.raises(pdfium.PdfiumError):
         cli._fetch("https://x/card.pdf", unreachable={})

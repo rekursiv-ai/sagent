@@ -41,10 +41,7 @@ if TYPE_CHECKING:
     import httpx2
 
     from sagent.journal.types import Attachment
-    from sagent.model.capability import (
-        ModelCapability,
-        ModelSettings,
-    )
+    from sagent.model.capability import ModelCapability, ModelSettings
     from sagent.model.types import CallChunk, Request, Response, TextChunk
     from sagent.providers.types import ProviderResources, UsageWindow
 else:
@@ -53,12 +50,7 @@ else:
     httpx2 = lazy_import("httpx2")
 
 
-__all__ = [
-    "OpenAICompatible",
-    "OpenAIModel",
-    "Reader",
-    "ResponsesCompatible",
-]
+__all__ = ["OpenAICompatible", "OpenAIModel", "Reader", "ResponsesCompatible"]
 
 
 class Reader(Protocol):
@@ -164,11 +156,7 @@ class OpenAICompatible(HasModels, AsyncResource):
             self._base_url or os.environ.get(self.base_url_variable, "") or self.url
         )
         key = self._api_key or os.environ.get(self.key_variable) or ""
-        return account_key(
-            self.section,
-            model=model,
-            credential=f"{endpoint}\0{key}",
-        )
+        return account_key(self.section, model=model, credential=f"{endpoint}\0{key}")
 
     def __getitem__(self, model: str) -> OpenAIModel:
         table = self.models() if self._models is None else self._models
@@ -217,11 +205,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         del request
         return {}
 
-    def answered(
-        self,
-        sent: Mapping[str, str],
-        received: Mapping[str, str],
-    ) -> None:
+    def answered(self, sent: Mapping[str, str], received: Mapping[str, str]) -> None:
         """Note what the server answered a request ``sent`` with; nothing by default."""
         del sent, received
 
@@ -362,11 +346,7 @@ class OpenAICompatible(HasModels, AsyncResource):
                     "POST",
                     f"{(await self.endpoint()).rstrip('/')}{path}",
                     content=json_dumps(body),
-                    headers={
-                        **sent,
-                        **headers,
-                        "content-type": "application/json",
-                    },
+                    headers={**sent, **headers, "content-type": "application/json"},
                 ) as response:
                     self._usage = wire.rate_limits(response.headers) or self._usage
                     self.answered(headers, response.headers)

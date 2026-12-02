@@ -213,9 +213,7 @@ def test_an_import_after_the_first_definition_counts(
     assert graph == {"mod": {"head", "tail"}}
 
 
-def test_a_definition_spelled_in_a_string_does_not_end_the_head(
-    tmp_path: Path,
-) -> None:
+def test_a_definition_spelled_in_a_string_does_not_end_the_head(tmp_path: Path) -> None:
     """A head cut inside a string fails to parse, so the whole module is read."""
     path = _package(
         tmp_path,
@@ -242,10 +240,7 @@ def test_reads_each_file_once_per_process(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("collecting", [True, False])
-def test_leaves_the_collector_as_it_found_it(
-    collecting: bool,
-    tmp_path: Path,
-) -> None:
+def test_leaves_the_collector_as_it_found_it(collecting: bool, tmp_path: Path) -> None:
     path = _package(tmp_path, {"mod.py": "import json\n"})
     was = gc.isenabled()
     (gc.enable if collecting else gc.disable)()
@@ -322,11 +317,9 @@ def test_each_dot_past_the_first_climbs_one_package() -> None:
 
 
 def test_an_import_after_a_blank_first_line_counts() -> None:
-    assert imported_names(
-        "\nimport os\n",
-        package="",
-        counted=Counted.IMPORT_TIME,
-    ) == {"os"}
+    assert imported_names("\nimport os\n", package="", counted=Counted.IMPORT_TIME) == {
+        "os",
+    }
 
 
 def test_a_callee_that_names_no_function_does_not_end_the_statement() -> None:

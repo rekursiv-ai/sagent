@@ -614,11 +614,7 @@ def json_schema(arguments: type[DataclassInstance]) -> Mapping[str, PlainTree]:
         if isinstance(items, Mapping):
             schema["items"] = {**items, **bounds}
             bounds = {}
-        properties[f.key] = {
-            **schema,
-            "description": f.description,
-            **bounds,
-        }
+        properties[f.key] = {**schema, "description": f.description, **bounds}
         if f.required:
             required.append(f.key)
     return {

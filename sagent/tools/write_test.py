@@ -77,13 +77,11 @@ async def test_a_write_waits_for_another_agents_hold_then_sees_its_change(
     monkeypatch.setattr(write, "file_lock", lock)
     async with (
         asyncio.TaskGroup() as tasks,
-        lock(
-            file_lock_path(tmp_path / "." / "notes.md"),
-        ),
+        lock(file_lock_path(tmp_path / "." / "notes.md")),
     ):
         writing = tasks.create_task(
             settled(
-                Write().call(context, {"file_path": "notes.md", "content": "mine"}),
+                Write().call(context, {"file_path": "notes.md", "content": "mine"})
             ),
         )
         async with asyncio.timeout(1):
@@ -306,11 +304,7 @@ def test_a_write_is_synced_before_it_replaces_the_file(
     assert order == ["fsync", "replace"]
 
 
-async def _write(
-    context: ToolContext,
-    file_path: str,
-    content: str,
-) -> ToolMessage:
+async def _write(context: ToolContext, file_path: str, content: str) -> ToolMessage:
     """Write ``content`` to ``file_path``; the runtime names the call."""
     result = await settled(
         Write().call(context, {"file_path": file_path, "content": content}),

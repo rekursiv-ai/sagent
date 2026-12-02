@@ -218,13 +218,9 @@ async def test_each_request_in_a_window_extends_the_one_before(tmp_path: Path) -
     assert not any(isinstance(r, ToolCall) for r in second[0].records)
 
     calls = [r.name for r in first[-1].records if isinstance(r, ToolCall)]
-    assert calls == [
-        "Read",
-        "Bash",
-        "Bash",
-        "Read",
-        "Note",
-    ], "the cd to where the shell stood is dropped, and its cat read"
+    assert calls == ["Read", "Bash", "Bash", "Read", "Note"], (
+        "the cd to where the shell stood is dropped, and its cat read"
+    )
     ran = [r for r in first[-1].records if isinstance(r, ToolMessage)]
     assert [r.text().strip() for r in ran if r.call_id in ("b1", "b2")] == ["in", "out"]
     added = [str(r) for r in first[-1].records]

@@ -358,10 +358,7 @@ async def test_a_record_with_a_field_this_sagent_lacks_is_kept_as_incomplete(
     with path.open("a") as file:
         file.write(newer + "\n")
     async with JsonlJournal(path) as journal:
-        assert list(journal) == [
-            UserMessage(content="a"),
-            IncompleteRecord(text=newer),
-        ]
+        assert list(journal) == [UserMessage(content="a"), IncompleteRecord(text=newer)]
 
 
 @pytest.mark.asyncio
@@ -403,9 +400,7 @@ def test_reversed_lines_join_chunk_seams_and_preserve_utf8() -> None:
     seeking = Mock(return_value=(1 << 20) + 3)
     stream = Mock(read=reading, seek=seeking)
     entering, leaving = Mock(return_value=stream), Mock(return_value=False)
-    opened = Mock(
-        return_value=MagicMock(__enter__=entering, __exit__=leaving),
-    )
+    opened = Mock(return_value=MagicMock(__enter__=entering, __exit__=leaving))
     path = Mock(spec=Path, open=opened)
 
     assert list(jsonl._reversed_lines(path)) == [b"b", "é".encode(), b"a"]

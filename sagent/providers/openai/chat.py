@@ -29,12 +29,7 @@ from treekle import (
     mutable,
 )
 
-from sagent.journal.types import (
-    AssistantMessage,
-    Thinking,
-    ToolCall,
-    ToolMessage,
-)
+from sagent.journal.types import AssistantMessage, Thinking, ToolCall, ToolMessage
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import DisconnectedError
 from sagent.model.types import Response, TextChunk
@@ -49,10 +44,7 @@ if TYPE_CHECKING:
     from sagent.model.types import Request
 
 
-__all__ = [
-    "StreamReader",
-    "encode",
-]
+__all__ = ["StreamReader", "encode"]
 
 
 def encode(

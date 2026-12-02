@@ -38,10 +38,7 @@ if TYPE_CHECKING:
     from _typeshed import SupportsWrite
 
 
-__all__ = [
-    "ActionParser",
-    "flags",
-]
+__all__ = ["ActionParser", "flags"]
 
 
 class ActionParser(argparse.ArgumentParser):

@@ -15,9 +15,7 @@ from rich.text import Text
 
 import pytest
 
-from sagent.journal.types import (
-    AgentIdle,
-)
+from sagent.journal.types import AgentIdle
 from sagent.lib.userdirs import config_dir
 from sagent.runtime import types
 from sagent.tools.bash import Bash
@@ -351,11 +349,7 @@ def test_a_call_header_is_indented_and_its_input_sits_at_the_output_indent() -> 
         Header(key="1", label="Bash list files\nls -la\ncd /", display=ToolDisplay()),
     )
     raw = screen.raw()
-    assert [_visible(r) for r in raw] == [
-        "  Bash list files",
-        "    ls -la",
-        "    cd /",
-    ]
+    assert [_visible(r) for r in raw] == ["  Bash list files", "    ls -la", "    cd /"]
     assert _codes(raw[0])[0] == "2"
     assert all("2" in _codes(r)[-2].split(";") for r in raw[1:])
 
@@ -400,10 +394,7 @@ def test_a_header_at_the_cap_is_kept_whole() -> None:
 
 
 def test_the_input_rows_follow_the_display_and_its_language() -> None:
-    display = ToolDisplay(
-        command=DisplaySpec(lines=(1, 1)),
-        command_language="bash",
-    )
+    display = ToolDisplay(command=DisplaySpec(lines=(1, 1)), command_language="bash")
     plain = _Pane()
     plain.printer.call(Header(key="1", label="Bash\na\nb\nc", display=display))
     assert plain.rows() == ["  Bash", "    a", "    ⋯ 1 lines ⋯", "    c"]
@@ -1100,13 +1091,7 @@ def test_every_run_of_a_kind_wears_its_style(kind: str, code: str) -> None:
 
 @pytest.mark.parametrize(
     ("kind", "code"),
-    [
-        ("call", "3"),
-        ("thinking", "3"),
-        ("note", "3"),
-        ("error", "4"),
-        ("user", "44"),
-    ],
+    [("call", "3"), ("thinking", "3"), ("note", "3"), ("error", "4"), ("user", "44")],
 )
 def test_every_lead_of_a_kind_wears_its_style_as_its_text_does(
     kind: str,

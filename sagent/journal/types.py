@@ -1496,10 +1496,7 @@ def first_name(name: str) -> str:
         from a class's name before it was renamed still holds.
 
     """
-    return next(
-        (old for old, new in renamed_records().items() if new == name),
-        name,
-    )
+    return next((old for old, new in renamed_records().items() if new == name), name)
 
 
 FORMER_TAPE_KINDS: Final = frozenset(
@@ -1534,10 +1531,7 @@ def former_kind(result: ToolMessage) -> str:
 
     """
     tool_result = result.result
-    if tool_result is not None and not isinstance(
-        tool_result,
-        UncategorizedToolResult,
-    ):
+    if tool_result is not None and not isinstance(tool_result, UncategorizedToolResult):
         return type(tool_result).__name__
     if result.state == "failed":
         return "ToolErrorResult"
@@ -1576,11 +1570,7 @@ def stored_plain(
 
 
 @overload
-def stored_record(
-    plain: object,
-    *,
-    classes: Classes = ...,
-) -> SessionRecord: ...
+def stored_record(plain: object, *, classes: Classes = ...) -> SessionRecord: ...
 
 
 @overload

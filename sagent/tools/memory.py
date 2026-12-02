@@ -51,23 +51,13 @@ if TYPE_CHECKING:
     from sagent.tools.types import ToolContext
 
 
-__all__ = [
-    "Memory",
-]
+__all__ = ["Memory"]
 
 
-type Kind = Literal[
-    "user",
-    "feedback",
-    "project",
-    "reference",
-]
+type Kind = Literal["user", "feedback", "project", "reference"]
 
 
-type Source = Literal[
-    "user",
-    "inferred",
-]
+type Source = Literal["user", "inferred"]
 
 
 @dataclass(slots=True, kw_only=True)
@@ -104,12 +94,7 @@ class Memory:
         encoding="utf-8",
     )
     schema = json_schema(Arguments)
-    kinds: ClassVar[tuple[Kind, ...]] = (
-        "user",
-        "feedback",
-        "project",
-        "reference",
-    )
+    kinds: ClassVar[tuple[Kind, ...]] = ("user", "feedback", "project", "reference")
 
     directory: Path
     max_index_lines: int = 200

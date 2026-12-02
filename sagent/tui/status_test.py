@@ -175,9 +175,7 @@ def test_an_ended_call_shows_the_sums_without_a_spinner(clock: _Clock) -> None:
     assert line.frame() == "[1m 23s 12K↑ 3400↓ 9000↟ 210K↡ (91%↡ 117%↔) $0.42]"
 
 
-def test_the_cache_s_share_and_the_window_s_fill_follow_the_sums(
-    clock: _Clock,
-) -> None:
+def test_the_cache_s_share_and_the_window_s_fill_follow_the_sums(clock: _Clock) -> None:
     """42% of prompt tokens came from cache; the window holds 71K of 200K, 36%."""
     line = _status()
     first = TokenCount(request=10, cache_write=50_000, response=1_000)
@@ -222,10 +220,7 @@ def test_the_window_s_fill_drops_when_it_is_compacted_or_cleared(
 def test_a_context_size_chosen_is_the_window_shown(clock: _Clock) -> None:
     line = _status()
     model = line.runtime.model
-    model.settings = replace(
-        model.settings,
-        context_size=model.capability.prices[1],
-    )
+    model.settings = replace(model.settings, context_size=model.capability.prices[1])
     _call(line, clock, sec=1.0, event=_complete(TokenCount(cache_write=1)))
     assert " 100%↔)" in line.frame()
 
@@ -245,19 +240,12 @@ def test_calls_add_up(clock: _Clock) -> None:
 
 def test_a_cancelled_or_failed_call_adds_its_time_but_no_tokens(clock: _Clock) -> None:
     line = _status()
-    _call(
-        line,
-        clock,
-        sec=4.0,
-        event=types.ModelResponseCompleted(outcome=Cancelled()),
-    )
+    _call(line, clock, sec=4.0, event=types.ModelResponseCompleted(outcome=Cancelled()))
     _call(
         line,
         clock,
         sec=3.0,
-        event=types.ModelResponseCompleted(
-            outcome=Failed(exception=RuntimeError("x")),
-        ),
+        event=types.ModelResponseCompleted(outcome=Failed(exception=RuntimeError("x"))),
     )
     assert line.frame() == "[7s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.00]"
 
@@ -450,9 +438,7 @@ def test_compaction_spins_and_outranks_an_armed_gate(clock: _Clock) -> None:
         types.SessionCompactCompleted(outcome=Cancelled(), tape_len_before=0),
     ],
 )
-def test_compaction_ends_on_any_outcome(
-    end: types.RuntimeEvent,
-) -> None:
+def test_compaction_ends_on_any_outcome(end: types.RuntimeEvent) -> None:
     line = _status()
     line(types.SessionCompactStarted())
     assert line.frame() == "a [0s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.00; compacting.]"

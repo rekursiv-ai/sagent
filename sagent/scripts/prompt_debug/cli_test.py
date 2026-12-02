@@ -142,10 +142,7 @@ def test_experiment_runs_an_arm_of_the_named_module(
         asked.append((arm, n, model))
         return CaseResult(case=case, verdicts=(True, True, False))
 
-    monkeypatch.setattr(
-        "sagent.scripts.prompt_debug.experiments.prune_note.run",
-        run,
-    )
+    monkeypatch.setattr("sagent.scripts.prompt_debug.experiments.prune_note.run", run)
 
     assert _main(monkeypatch, "experiment", module, "note", "3", "--provider", "x") == 0
 

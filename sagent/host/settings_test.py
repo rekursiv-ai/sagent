@@ -16,13 +16,7 @@ import pytest
 from sagent.host import daemon, strings
 from sagent.host.server import DEFAULT_TOOLS
 from sagent.host.settings import HostSettings
-from sagent.host.strings import (
-    ConnectionString,
-    Grant,
-    Listing,
-    ServeDirs,
-    SessionRow,
-)
+from sagent.host.strings import ConnectionString, Grant, Listing, ServeDirs, SessionRow
 from sagent.host.wire import DaemonControl, DaemonStatus
 from sagent.settings.harvest import harvest
 

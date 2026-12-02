@@ -47,12 +47,7 @@ def _render(
         width=width,
         height=height,
     )
-    render_welcome(
-        console,
-        model="test-model",
-        provider="TestProvider",
-        folder=folder,
-    )
+    render_welcome(console, model="test-model", provider="TestProvider", folder=folder)
     # Rich still emits bold/dim when no_color is set; export recorded text in
     # the dedicated NO_COLOR test below instead of assuming ANSI-free output.
     return stream.getvalue()
@@ -163,9 +158,7 @@ def test_redirected_output_retains_only_plain_model_line() -> None:
     assert _render(terminal=False) == "[TestProvider] test-model\n"
 
 
-def test_no_color_keeps_readable_identity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_no_color_keeps_readable_identity(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NO_COLOR", "1")
     stream = io.StringIO()
     console = Console(file=stream, force_terminal=True, record=True)
@@ -182,9 +175,7 @@ def test_no_color_keeps_readable_identity(
     assert "\x1b" not in plain
 
 
-def test_dumb_terminal_uses_text_heading(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_dumb_terminal_uses_text_heading(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TERM", "dumb")
     out = _render()
     assert "SAGENT" in out
@@ -219,12 +210,7 @@ def test_home_abbreviation_respects_path_boundary(
 
 def test_literal_metadata_and_long_paths_fit_terminal() -> None:
     stream = io.StringIO()
-    console = Console(
-        file=stream,
-        force_terminal=True,
-        record=True,
-        width=40,
-    )
+    console = Console(file=stream, force_terminal=True, record=True, width=40)
     folder = Path("/research/[bold]/a-very-long-project-directory/experiments")
     render_welcome(
         console,
@@ -812,9 +798,7 @@ def test_a_many_color_terminal_shows_the_holiday_icon(
     color_system: Literal["256", "truecolor"],
 ) -> None:
     console = _Printed(color_system=color_system)
-    assert "▼" not in "\n".join(
-        _rendered_icon(console),
-    )
+    assert "▼" not in "\n".join(_rendered_icon(console))
 
 
 def _rendered_icon(console: _Printed) -> list[str]:

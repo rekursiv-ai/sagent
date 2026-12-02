@@ -78,10 +78,7 @@ def test_each_verb_says_what_it_does_and_how_it_is_typed(
                 " name commandOrUrl [args ...]"
             ),
         ),
-        (
-            "add an MCP server from its JSON entry",
-            "[-h] [-s {local,user}] name json",
-        ),
+        ("add an MCP server from its JSON entry", "[-h] [-s {local,user}] name json"),
         ("remove an MCP server, and its sign-in", "[-h] [-s {local,user}] name"),
         (
             "sign in to a remote MCP server with OAuth",
@@ -148,9 +145,7 @@ async def test_add_to_the_user_scope_writes_the_users_file(tmp_path: Path) -> No
     said = await _run(tmp_path, "add", "-s user git uvx mcp-server-git")
     assert said.startswith("Added MCP server 'git' to user;")
     user = data_dir() / "rekursiv-ai" / "sagent" / "mcp.json"
-    assert _entries(user) == {
-        "git": {"command": "uvx", "args": ["mcp-server-git"]},
-    }
+    assert _entries(user) == {"git": {"command": "uvx", "args": ["mcp-server-git"]}}
 
 
 @pytest.mark.asyncio

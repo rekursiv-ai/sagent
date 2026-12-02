@@ -11,19 +11,12 @@ from dataclasses import dataclass
 from typing import Literal
 
 
-__all__ = [
-    "ContextSize",
-    "ContextSizeName",
-]
+__all__ = ["ContextSize", "ContextSizeName"]
 
 
 # ``smallcontext`` and ``midcontext`` are the bands a model bills cheaper below; ``fullcontext``
 # is its whole window.
-type ContextSizeName = Literal[
-    "smallcontext",
-    "midcontext",
-    "fullcontext",
-]
+type ContextSizeName = Literal["smallcontext", "midcontext", "fullcontext"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

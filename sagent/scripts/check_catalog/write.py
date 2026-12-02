@@ -42,9 +42,7 @@ if TYPE_CHECKING:
     from sagent.scripts.check_catalog.sources import Finding, NewRow
 
 
-__all__ = [
-    "write",
-]
+__all__ = ["write"]
 
 
 def write(path: Path, findings: Sequence[Finding]) -> list[Finding]:
@@ -267,10 +265,7 @@ def _added(lines: list[str], root: yaml.MappingNode, row: NewRow) -> list[str]:
         ),
         fitting[0] if fitting else ("", document.reference),
     )
-    out = [
-        f"- model_id: {row.model_id}\n",
-        f"  wire_model_id: {row.wire_model_id}\n",
-    ]
+    out = [f"- model_id: {row.model_id}\n", f"  wire_model_id: {row.wire_model_id}\n"]
     if profile:
         out.append(f"  profile: {profile}\n")
     if not fitting:

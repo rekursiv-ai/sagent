@@ -790,11 +790,7 @@ def _object(value: object) -> dict[str, object]:
 # too, and a false match tells the user to abandon a conversation that a
 # corrected request would serve.
 def _blocked(message: str) -> bool:
-    signals = (
-        "content filtering policy",
-        "usage policy",
-        "cyber-related safeguards",
-    )
+    signals = ("content filtering policy", "usage policy", "cyber-related safeguards")
     if any(signal in message for signal in signals):
         return True
     acted = any(act in message for act in ("block", "flag", "reject", "refus"))

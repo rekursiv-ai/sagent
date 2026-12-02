@@ -114,12 +114,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-type Agent = Literal[
-    "sagent",
-    "claude",
-    "codex",
-    "sagent-noskills",
-]
+type Agent = Literal["sagent", "claude", "codex", "sagent-noskills"]
 
 AGENTS: Final[tuple[Agent, ...]] = ("sagent", "claude", "codex", "sagent-noskills")
 DEFAULT_AGENTS: Final[tuple[Agent, ...]] = ("sagent", "claude", "codex")
@@ -777,11 +772,7 @@ def _checkout(task: Task, *, mirror: Path, work: Path, run: Runner) -> Path:
     _must(run(argv, work, "", 600.0, None))
     _must(
         run(
-            ["git", "checkout", "--quiet", task.base_commit],
-            checkout,
-            "",
-            600.0,
-            None,
+            ["git", "checkout", "--quiet", task.base_commit], checkout, "", 600.0, None
         ),
     )
     return checkout

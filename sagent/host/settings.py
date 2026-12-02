@@ -36,9 +36,7 @@ if TYPE_CHECKING:
     from sagent.settings.types import Setting
 
 
-__all__ = [
-    "HostSettings",
-]
+__all__ = ["HostSettings"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

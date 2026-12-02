@@ -439,11 +439,7 @@ async def test_a_level_that_does_not_shrink_in_tokens_raises() -> None:
 
 @pytest.mark.parametrize(
     ("text", "chars_per_token", "limit", "expected"),
-    [
-        ("ab\ncd\n", 4.0, 100, "ab\ncd\n"),
-        ("", 4.0, 1, ""),
-        ("abc\nnext", 1.5, 1, "ab"),
-    ],
+    [("ab\ncd\n", 4.0, 100, "ab\ncd\n"), ("", 4.0, 1, ""), ("abc\nnext", 1.5, 1, "ab")],
 )
 def test_an_edge_preserves_whole_lines_or_cuts_the_first_line(
     text: str,
