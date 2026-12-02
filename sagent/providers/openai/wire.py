@@ -120,45 +120,52 @@ def flatten(records: Iterable[SessionRecord]) -> Iterator[SessionRecord]:
 
 
 def results_first(records: Iterable[SessionRecord]) -> Iterator[SessionRecord]:
-    """Yield ``records`` flattened, each user-side record moved after the results it interrupts.
+    """Yield ``records`` flattened, a turn's results in call order before interruptions.
 
     Args:
       records: A conversation.
 
     Yields:
-      record: Each record; one on the user's side (``user_content``) that falls
-        between a turn's calls and their results comes after the last result.
+      record: Each record; a turn's ``ToolMessage``s in the order of its
+        ``ToolCall``s, and any user-side record (``user_content``) that falls
+        between a turn's calls and their results after the last result.
 
     """
     held: list[SessionRecord] = []
-    waiting: set[str] = set()
-    in_turn = False  # pragma: no mutate[truthiness] -- Only truth is read.
+    pending: list[SessionRecord | None] = []
+    waiting: dict[str, ToolMessage | None] = {}
     for record in flatten(records):
         if isinstance(record, AssistantMessage | Thinking | ToolCall):
-            if not in_turn:
+            if pending or held:
+                yield from _flushed(pending, waiting)
                 yield from held
                 held.clear()
-                waiting.clear()
-                in_turn = True
             if isinstance(record, ToolCall):
-                waiting.add(record.call_id)
+                waiting[record.call_id] = None
             yield record
         elif user_content(record) is not None:
-            in_turn = False  # pragma: no mutate[truthiness] -- Only truth is read.
             # Sent here, it splits a turn's calls from their tool messages, which
             # Chat Completions rejects with a 400: "An assistant message with
             # 'tool_calls' must be followed by tool messages".
-            if waiting:
+            if None in waiting.values():
                 held.append(record)
                 continue
             yield from held
             held.clear()
             yield record
+        elif isinstance(record, ToolMessage) and None in waiting.values():
+            if record.call_id in waiting and waiting[record.call_id] is None:
+                waiting[record.call_id] = record
+                pending.append(None)
+            else:
+                pending.append(record)
+            if None not in waiting.values():
+                yield from _flushed(pending, waiting)
+        elif pending:
+            pending.append(record)
         else:
-            if isinstance(record, ToolMessage):
-                in_turn = False  # pragma: no mutate[truthiness] -- Only truth is read.
-                waiting.discard(record.call_id)
             yield record
+    yield from _flushed(pending, waiting)
     yield from held
 
 
@@ -375,6 +382,18 @@ def rate_limits(headers: Mapping[str, str]) -> tuple[UsageWindow, ...]:
             ),
         )
     return tuple(windows)
+
+
+def _flushed(
+    pending: list[SessionRecord | None],
+    waiting: dict[str, ToolMessage | None],
+) -> list[SessionRecord]:
+    """Return ``pending`` with matched tool results in ``waiting``'s call order, and clear both."""
+    answered = (m for m in waiting.values() if m is not None)
+    out = [next(answered) if item is None else item for item in pending]
+    pending.clear()
+    waiting.clear()
+    return out
 
 
 # Every request resends the whole conversation, so without the cache each image

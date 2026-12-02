@@ -527,21 +527,45 @@ def _contents(
 ) -> list[dict[str, object]]:
     """Return ``records`` as contents, consecutive parts of one role in one content."""
     # A result names the function it answers, which only its call records.
-    names = {call.call_id: call.name for call in _calls(records)}
-    turns: list[tuple[str, list[dict[str, object]]]] = []
-    for record in records:
-        for role, part in _parts(record, names=names, limits=limits):
-            if turns and turns[-1][0] == role:
-                turns[-1][1].append(part)
-            else:
-                turns.append((role, [part]))
-    # A model's calls are answered before anything else the user side says: a note
-    # taped among a turn's results is read after them. Images keep their response.
-    for role, parts in turns:
-        if role == "user" and any("functionResponse" in part for part in parts):
-            answered = _answers(parts)
-            parts[:] = [*answered, *(p for p in parts if not _in(p, answered))]
-        elif role == "model":
+    flat = list(_records(records))
+    names = {r.call_id: r.name for r in flat if isinstance(r, ToolCall)}
+    turns: list[tuple[str, list[tuple[str | None, list[dict[str, object]]]]]] = []
+    for record in flat:
+        pairs = _parts(record, names=names, limits=limits)
+        if not pairs:
+            continue
+        role = pairs[0][0]
+        call_id = record.call_id if isinstance(record, ToolCall | ToolMessage) else None
+        chunk = (call_id, [part for _, part in pairs])
+        if turns and turns[-1][0] == role:
+            turns[-1][1].append(chunk)
+        else:
+            turns.append((role, [chunk]))
+    out: list[dict[str, object]] = []
+    prior_calls: list[str] = []
+    for role, chunks in turns:
+        if role == "user":
+            # A model's calls are answered in their order before anything else the
+            # user side says; each record keeps its own attachments.
+            responses = sorted(
+                ((cid, group) for cid, group in chunks if cid is not None),
+                key=lambda item: (
+                    prior_calls.index(item[0])
+                    if item[0] in prior_calls
+                    else len(prior_calls)
+                ),
+            )
+            parts = [
+                part
+                for _, group in (
+                    *responses,
+                    *((cid, group) for cid, group in chunks if cid is None),
+                )
+                for part in group
+            ]
+        else:
+            prior_calls = [cid for cid, _ in chunks if cid is not None]
+            parts = [part for _, group in chunks for part in group]
             # Gemini 3+ rejects an unsigned function call in the current turn
             # (400), as happens after switching from another provider; parallel
             # calls sign only the first, so only an unsigned first call takes
@@ -553,33 +577,18 @@ def _contents(
                         "skip_thought_signature_validator",
                     )
                     break
-    return [{"role": role, "parts": parts} for role, parts in turns]
+        out.append({"role": role, "parts": parts})
+    return out
 
 
-def _answers(parts: Sequence[dict[str, object]]) -> list[dict[str, object]]:
-    """Return each function response of ``parts`` with the images that follow it."""
-    answered: list[dict[str, object]] = []
-    following = False
-    for part in parts:
-        if "functionResponse" in part:
-            following = True
-        elif "inlineData" not in part:
-            following = False
-        if following:
-            answered.append(part)
-    return answered
-
-
-def _in(part: dict[str, object], parts: Sequence[dict[str, object]]) -> bool:
-    return any(part is each for each in parts)
-
-
-def _calls(records: Sequence[SessionRecord]) -> Iterator[ToolCall]:
+def _records(records: Sequence[SessionRecord]) -> Iterator[SessionRecord]:
     for record in records:
-        if isinstance(record, ToolCall):
+        if isinstance(record, ContextClear):
+            if record.summary is not None:
+                yield UserMessage(content=record.summary)
+            yield from _records(record.history)
+        else:
             yield record
-        elif isinstance(record, ContextClear):
-            yield from _calls(record.history)
 
 
 def _parts(
@@ -610,10 +619,9 @@ def _parts(
         case AssistantMessage(content=str() as text) if text:
             # Trim control-character loops that older replies carried through
             # compaction and back into Gemini requests.
-            if len(text) >= _LOOP_LENGTH and _CONTROL_RUN.fullmatch(
-                text[-_LOOP_LENGTH:],
-            ):
-                clean = text.rstrip(text[-1])
+            tail = text[-_LOOP_LENGTH:]
+            if len(text) >= _LOOP_LENGTH and _CONTROL_RUN.fullmatch(tail):
+                clean = text.rstrip(tail)
                 return [("model", {"text": clean})] if clean else []
             return [("model", _signed({"text": text}, extra=record.extra))]
         case ToolCall(name=name, arguments=arguments):
@@ -635,15 +643,6 @@ def _parts(
             return [
                 ("user", part)
                 for part in (response, *_attached(record.attachments, limits=limits))
-            ]
-        case ContextClear(summary=summary, history=history):
-            head: list[tuple[str, dict[str, object]]] = []
-            if summary is not None:
-                head.append(("user", {"text": summary}))
-            return head + [
-                pair
-                for item in history
-                for pair in _parts(item, names=names, limits=limits)
             ]
         # The reasoning's text is not sent back; Gemini reads only its
         # signature, which the reply's text or call carries.

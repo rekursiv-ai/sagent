@@ -91,6 +91,68 @@ def test_a_turn_s_function_responses_come_before_anything_else_said_by_the_user(
     assert [next(iter(part)) for part in parts] == ["functionResponse", "text"]
 
 
+@pytest.mark.parametrize("compacted", [False, True])
+def test_a_turn_s_function_responses_match_its_calls_order_with_their_attachments(
+    *,
+    compacted: bool,
+) -> None:
+    """Gemini carries no call id on the wire, so responses line up by position."""
+    lead_png, tool_png, user_png = b"lead-image", b"tool-image", b"user-image"
+    history: tuple[SessionRecord, ...] = (
+        ToolCall(
+            call_id="a",
+            name="Read",
+            arguments={"file_path": "a.png"},
+            extra={"thoughtSignature": "sig-a"},
+        ),
+        ToolCall(call_id="b", name="Read", arguments={"file_path": "b.py"}),
+        UserMessage(
+            content="",
+            attachments=(Attachment(mime_descriptor="image/png", data=lead_png),),
+        ),
+        ToolMessage(call_id="orphan", state="done", stdout=("stray",)),
+        ToolMessage(call_id="b", state="done", stdout=("beta",)),
+        SystemMessage(content="later", subtype="nudge"),
+        ToolMessage(
+            call_id="a",
+            state="done",
+            stdout=("alpha", Attachment(mime_descriptor="image/png", data=tool_png)),
+        ),
+        UserMessage(
+            attachments=(Attachment(mime_descriptor="image/png", data=user_png),),
+        ),
+        AssistantMessage(content="ok"),
+        ToolMessage(call_id="b", state="done", stdout=("late-b",)),
+        ToolMessage(call_id="a", state="done", stdout=("late-a",)),
+    )
+    records: tuple[SessionRecord, ...] = (
+        (ContextClear(summary="read all", history=history),)
+        if compacted
+        else (UserMessage(content="read all"), *history)
+    )
+    contents = _contents(*records)
+    assert contents[1]["parts"] == [
+        {
+            "functionCall": {"name": "Read", "args": {"file_path": "a.png"}},
+            "thoughtSignature": "sig-a",
+        },
+        {"functionCall": {"name": "Read", "args": {"file_path": "b.py"}}},
+    ]
+    assert contents[2]["parts"] == [
+        {"functionResponse": {"name": "Read", "response": {"content": "alpha"}}},
+        {"inlineData": {"mimeType": "image/png", "data": _b64(tool_png)}},
+        {"functionResponse": {"name": "Read", "response": {"content": "beta"}}},
+        {"functionResponse": {"name": "orphan", "response": {"content": "stray"}}},
+        {"inlineData": {"mimeType": "image/png", "data": _b64(lead_png)}},
+        {"text": "<system-reminder>\nlater\n</system-reminder>"},
+        {"inlineData": {"mimeType": "image/png", "data": _b64(user_png)}},
+    ]
+    assert contents[4]["parts"] == [
+        {"functionResponse": {"name": "Read", "response": {"content": "late-b"}}},
+        {"functionResponse": {"name": "Read", "response": {"content": "late-a"}}},
+    ]
+
+
 def test_a_user_message_is_one_user_content_and_nothing_else() -> None:
     assert _encode(UserMessage(content="hello")) == {
         "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
@@ -430,11 +492,12 @@ def test_a_saved_looping_tail_is_not_sent_with_the_follow_up(
         extra={"thoughtSignature": "legacy-text-signature"},
     )
     empty = AssistantMessage(content="\r" * 128)
-    history = (UserMessage(content="First"), old, empty)
+    short = AssistantMessage(content="\r")
+    history = (UserMessage(content="First"), old, empty, short)
     prior = (ContextClear(history=history),) if compacted else history
     assert _contents(*prior, UserMessage(content="Next")) == [
         {"role": "user", "parts": [{"text": "First"}]},
-        {"role": "model", "parts": [{"text": "Valid prefix.\n"}]},
+        {"role": "model", "parts": [{"text": "Valid prefix.\n"}, {"text": "\r"}]},
         {"role": "user", "parts": [{"text": "Next"}]},
     ]
 
