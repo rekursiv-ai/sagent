@@ -2820,8 +2820,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.29.dev10+gffc3fbec4"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#ffc3fbec417ec2b43a8e629d4b894a4023e70aec" }
+version = "0.1.29.dev11+gf506d1b39"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#f506d1b39f59d2a2e969efeaa1e42c4f695f212f" }
 
 [[package]]
 name = "requests"
@@ -4053,8 +4053,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.22.dev10+ge1c106447"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#e1c106447d3aa09b3065c93ebc29a601314a4fb4" }
+version = "0.1.22.dev11+gb49f74baf"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#b49f74baf3e3466012aa58fcb6071992a9ef3ca2" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
