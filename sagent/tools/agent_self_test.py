@@ -133,7 +133,7 @@ async def test_peer_participation_is_applied_and_reported(
 
 @pytest.mark.asyncio
 async def test_a_status_is_published(tmp_path: Path) -> None:
-    _, agent, tool = _setup(tmp_path)
+    team, agent, tool = _setup(tmp_path)
     seen: list[RuntimeEvent] = []
     agent.runtime.observers.append(seen.append)
 
@@ -141,6 +141,7 @@ async def test_a_status_is_published(tmp_path: Path) -> None:
         "status: Fixing the parser"
     )
     assert seen == [types.SessionTitleChanged(title="Fixing the parser")]
+    assert team.statuses == {"Agent": "Fixing the parser"}
 
 
 @pytest.mark.asyncio

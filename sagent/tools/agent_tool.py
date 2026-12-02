@@ -21,6 +21,9 @@ def target_agent(
 ) -> Agent:
     """Resolve one local target and enforce the caller's mutation ceiling.
 
+    A caller on another machine, an outside member, reaches only what it spawned
+    here, and their children: it reads no other agent of this machine either.
+
     Args:
       team: The caller's team.
       context: The calling agent's context.
@@ -35,7 +38,8 @@ def target_agent(
       ValueError: The caller, tool, or target is unavailable or unauthorized.
 
     """
-    if context.label not in team:
+    outside = context.label in team.outside
+    if context.label not in team and not outside:
         raise ValueError(f"{name} needs a calling agent in the team.")
     labels = team.resolve(agent, by=context.label) if agent else [context.label]
     if len(labels) != 1:
@@ -43,7 +47,7 @@ def target_agent(
     (label,) = labels
     if (
         label != context.label
-        and not reading
+        and (outside or not reading)
         and label not in team.resolve("descendants", by=context.label)
     ):
         raise ValueError("Mutations require self or a descendant.")

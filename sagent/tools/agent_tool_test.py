@@ -432,6 +432,33 @@ async def test_switching_a_running_descendant_keeps_its_active_request_alive(
     assert team["root"].model is root_model
 
 
+@pytest.mark.parametrize("reading", [False, True])
+def test_an_agent_on_another_machine_reaches_only_its_own_descendants_here(
+    tmp_path: Path,
+    reading: bool,
+) -> None:
+    team, _, _ = _setup(tmp_path)
+    team.reach("far", relay=Mock())
+    team.join(
+        Agent(model=team["root"].model, tool_context=ToolContext(cwd=tmp_path)),
+        label="far_0",
+        parent="far",
+    )
+    far = ToolContext(cwd=tmp_path, label="far")
+
+    reached = target_agent(team, context=far, name="AgentSelf", agent="far_0")
+
+    assert reached is team["far_0"]
+    with pytest.raises(ValueError, match=r"^Mutations require self or a descendant\.$"):
+        target_agent(
+            team,
+            context=far,
+            name="AgentSession",
+            agent="root",
+            reading=reading,
+        )
+
+
 def test_session_target_must_be_local(tmp_path: Path) -> None:
     contains = Mock(side_effect={"root", "child"}.__contains__)
     resolved = Mock(return_value=["far"])

@@ -462,7 +462,7 @@ async def run(
     agent: AgentProtocol,
     *,
     catalog: Catalog,
-    team: Team | None = None,
+    team: Team,
     history: Path | None = None,
     show_thinking: bool = False,
     print_batch_sec: float = 0.2,
@@ -474,7 +474,8 @@ async def run(
     Args:
       agent: An open agent.
       catalog: Where the model's settings find models.
-      team: The agents ``/send``, ``/halt`` and ``/kill`` may reach by label.
+      team: The session's agents, ``agent`` among them: those ``/send``, ``/halt``
+        and ``/kill`` may reach by label.
       history: The input history; the per-user one when omitted.
       show_thinking: Whether reasoning shows; ``/screen.thinking`` flips it.
       print_batch_sec: How long prints above the prompt gather into one repaint;
@@ -516,7 +517,7 @@ async def run(
 
         # Children resumed before the printer existed copied the default; later
         # spawns inherit this from their parent.
-        for member in (agent, *(team.values() if team is not None else ())):
+        for member in team.values():
             member.runtime.tool_context.columns = shown
         entry = Input()
         views = Views(
@@ -632,15 +633,15 @@ async def _tree(views: Views) -> None:
     picked: str | None = None
     try:
         picked = await pick(
-            views.lineage,
+            views.team,
             focused=views.current.label,
-            stop=views.stop,
+            kill=views.kill,
             cancel=views.cancel,
             theme=views.theme.current,
         )
     finally:
         views.release(show=picked is None or picked == views.current.label)
-    if picked is not None and picked in views.lineage:
+    if picked is not None and picked in views.team:
         views.focus(picked)
 
 
@@ -1069,15 +1070,17 @@ async def _agent_action(argv: Sequence[str]) -> int:
     _allow_providers_argument(allow)
     allowed, argv = allow.parse_known_args(argv)
     Logins(AnthropicCLI.default_login_path(), own_directory=True).move_in()
-    async with ModelCatalog() as catalog:
+    async with ModelCatalog() as catalog, Team(catalog=catalog) as team:
         name = _provider_name(catalog, cast(str, allowed.allow_providers))
         agent = Agent(model=catalog.model("default", current=name))
+        _ = team.join(agent)
         commands = Commands(
             agent,
             catalog=catalog,
             print_output=_print_to_shell,
             screen=screen,
             panes=Panes(),
+            team=team,
         )
         settings = harvest(commands.owners())
 

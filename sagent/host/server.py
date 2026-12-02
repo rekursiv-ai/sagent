@@ -388,6 +388,8 @@ class Server(AsyncResource):
                             public_peers=session.public_peers,
                             peer_messaging=session.peer_messaging,
                             labels=session.labels,
+                            statuses=session.statuses,
+                            peer_statuses=session.peer_statuses,
                             seen_notes=session.seen_notes,
                             adopted=session.adopted,
                             fd=descriptor,
@@ -465,6 +467,8 @@ class Server(AsyncResource):
                 public_peers=state.public_peers,
                 peer_messaging=state.peer_messaging,
                 labels=state.labels,
+                statuses=state.statuses,
+                peer_statuses=state.peer_statuses,
                 seen_notes=state.seen_notes,
                 adopted=state.adopted,
             )
@@ -660,20 +664,25 @@ class Server(AsyncResource):
         for session in [only] if only is not None else self._sessions.values():
             if session.writer is None:
                 continue
-            labels = list(session.peers)
+            # Each label as this session names it, then what that agent says it is about.
+            named = [
+                (label, session.peer_statuses.get(label, "")) for label in session.peers
+            ]
             if session.peer_messaging:
                 for other in self._sessions.values():
                     if other is session or not other.peer_messaging:
                         continue
-                    labels.extend(f"{label}#{other.id}" for label in other.labels)
-                    labels.extend(
-                        f"{label}@host#{other.id}" for label in other.public_peers
+                    named.extend(
+                        (f"{label}#{other.id}", other.statuses.get(label, ""))
+                        for label in other.labels
                     )
-            session.writer.write(encoded(Peers(labels=tuple(labels))))
+                    named.extend(
+                        (f"{label}@host#{other.id}", other.peer_statuses.get(label, ""))
+                        for label in other.public_peers
+                    )
+            session.writer.write(encoded(_peers(named)))
             if session.host is not None and not session.reason:
-                session.host.writer.write(
-                    encoded(Peers(labels=tuple(labels[len(session.peers) :]))),
-                )
+                session.host.writer.write(encoded(_peers(named[len(session.peers) :])))
 
     def _route_note(
         self,
@@ -971,6 +980,7 @@ class Server(AsyncResource):
             )
         elif isinstance(message, Peers) and session.peer_messaging:
             session.labels = message.labels
+            session.statuses = message.statuses
             self._publish_peers()
         elif (
             isinstance(message, Note)
@@ -1027,6 +1037,7 @@ class Server(AsyncResource):
                     session.writer.write(encoded(message))
                 elif isinstance(message, Peers):
                     session.peers = message.labels
+                    session.peer_statuses = message.statuses
                     session.public_peers = (
                         message.labels
                         if message.public is None
@@ -1198,6 +1209,12 @@ class _Session:
     labels: tuple[str, ...] = ()
     """Participating agents, retained across disconnects until withdrawal or expiry."""
 
+    statuses: Mapping[str, str] = field(default_factory=dict[str, str])
+    """What each of ``labels`` says it is about."""
+
+    peer_statuses: Mapping[str, str] = field(default_factory=dict[str, str])
+    """What each of ``peers`` says it is about."""
+
     seen_notes: set[str] = field(default_factory=set[str])
     paused: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -1224,6 +1241,9 @@ class _SavedSession:
     public_peers: tuple[str, ...]
     peer_messaging: bool
     labels: tuple[str, ...]
+    # Defaulted: a daemon from before statuses saved none.
+    statuses: Mapping[str, str] = field(default_factory=dict[str, str])
+    peer_statuses: Mapping[str, str] = field(default_factory=dict[str, str])
     seen_notes: set[str]
     adopted: bool = False
     fd: int
@@ -1317,6 +1337,14 @@ def _granted(
         for name in specs
         if (grant.tools is None or name in grant.tools)
         and (asked is None or name in asked)
+    )
+
+
+def _peers(named: Sequence[tuple[str, str]]) -> Peers:
+    """Return ``Peers`` of each label in ``named``, with each status it pairs; ``""`` for none."""
+    return Peers(
+        labels=tuple(label for label, _ in named),
+        statuses={label: status for label, status in named if status},
     )
 
 

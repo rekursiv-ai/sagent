@@ -144,7 +144,7 @@ sagent --ephemeral
 | `--resume-limit N` | Sessions the picker lists. Default: 20. |
 | `--ephemeral` | Keep no journal and no memories. |
 
-A spawned child stands in its parent's journal until it is stopped. When
+A spawned child stands in its parent's journal until it is killed. When
 resuming, Sagent starts each standing child again from its own journal;
 `--no-resume-persistent` leaves them stopped, still standing.
 

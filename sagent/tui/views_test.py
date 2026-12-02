@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -51,6 +50,13 @@ async def _open(stack: AsyncExitStack, *replies: str) -> Agent:
     return await stack.enter_async_context(Agent(model=provider["scripted"]))
 
 
+def _alone(root: Agent) -> Team:
+    """Return a team of ``root`` alone, as a session with no child holds it."""
+    team = Team(catalog=_catalog())
+    _ = team.join(root)
+    return team
+
+
 async def _team(stack: AsyncExitStack) -> Team:
     """Return ``Agent``, and ``kid`` under it, a persistent child the team closes."""
     team = Team(catalog=_catalog())
@@ -92,7 +98,7 @@ async def test_the_root_is_shown_first_its_session_replayed(
     root.session.append(UserMessage(content="earlier"))
     printer = RecordingPrinter()
 
-    views = Views(root, team=None, printer=printer, catalog=_catalog())
+    views = Views(root, team=_alone(root), printer=printer, catalog=_catalog())
 
     assert views.current.agent is root
     assert views.theme.current.name == "default"
@@ -187,29 +193,16 @@ async def test_slash_focus_reaches_the_views(stack: AsyncExitStack) -> None:
 
 @pytest.mark.asyncio
 async def test_an_unknown_label_is_refused(stack: AsyncExitStack) -> None:
+    root = await _open(stack)
     views = Views(
-        await _open(stack),
-        team=None,
+        root,
+        team=_alone(root),
         printer=RecordingPrinter(),
         catalog=_catalog(),
     )
 
     with pytest.raises(KeyError):
         views.focus("nobody")
-    await views.aclose()
-
-
-@pytest.mark.asyncio
-async def test_a_lone_agent_is_its_own_tree(stack: AsyncExitStack) -> None:
-    root = await _open(stack)
-    views = Views(root, team=None, printer=RecordingPrinter(), catalog=_catalog())
-    lineage = views.lineage
-
-    assert (list(lineage), lineage[""], lineage.parent("")) == ([""], root, None)
-    assert isinstance(lineage, Mapping)
-    assert len(lineage) == 1
-    with pytest.raises(KeyError):
-        _ = lineage["kid"]
     await views.aclose()
 
 
@@ -223,7 +216,7 @@ async def test_when_the_shown_agent_leaves_its_parent_is_shown(
     views.focus("kid")
     gone = views.current
 
-    await team.stop("kid")
+    await team.kill("kid")
     views.follow()
 
     assert views.current.label == "Agent"
@@ -314,7 +307,7 @@ async def test_watch_follows_until_cancelled(stack: AsyncExitStack) -> None:
     views.focus("kid")
     watching = asyncio.create_task(views.watch(interval_sec=0))
 
-    await team.stop("kid")
+    await team.kill("kid")
     for _ in range(5):
         await asyncio.sleep(0)
 
@@ -328,9 +321,10 @@ async def test_watch_ticks_each_fifth_of_a_second_by_default(
     stack: AsyncExitStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    root = await _open(stack)
     views = Views(
-        await _open(stack),
-        team=None,
+        root,
+        team=_alone(root),
         printer=RecordingPrinter(),
         catalog=_catalog(),
     )
@@ -358,7 +352,7 @@ async def test_what_happens_while_held_prints_on_release_if_shown(
 ) -> None:
     root = await _open(stack, "said while held")
     printer = RecordingPrinter()
-    views = Views(root, team=None, printer=printer, catalog=_catalog())
+    views = Views(root, team=_alone(root), printer=printer, catalog=_catalog())
 
     views.hold()
     root.runtime.push(UserMessage(content="go"))
@@ -372,7 +366,7 @@ async def test_what_happens_while_held_prints_on_release_if_shown(
 
 
 @pytest.mark.asyncio
-async def test_stop_refuses_the_root_and_a_child_its_spawner_closes(
+async def test_kill_refuses_the_root_and_a_child_its_spawner_closes(
     stack: AsyncExitStack,
 ) -> None:
     team = await _team(stack)
@@ -384,25 +378,30 @@ async def test_stop_refuses_the_root_and_a_child_its_spawner_closes(
         catalog=_catalog(),
     )
 
-    assert views.stop("Agent") == "Agent ends with /quit"
-    assert views.stop("oneshot") == "oneshot is not a persistent agent"
-    assert views.stop("kid") == "stopping kid"
+    assert views.kill("Agent") == "Agent ends with /quit"
+    assert views.kill("oneshot") == "oneshot is not a persistent agent"
+    assert views.kill("kid") == "killing kid"
     await views.aclose()
 
     assert "kid" not in team
 
 
 @pytest.mark.asyncio
-async def test_a_lone_agent_cannot_be_stopped(stack: AsyncExitStack) -> None:
+async def test_a_lone_agent_cannot_be_killed(stack: AsyncExitStack) -> None:
     root = await _open(stack)
-    views = Views(root, team=None, printer=RecordingPrinter(), catalog=_catalog())
+    views = Views(
+        root,
+        team=_alone(root),
+        printer=RecordingPrinter(),
+        catalog=_catalog(),
+    )
 
-    assert views.stop("") == " ends with /quit"
+    assert views.kill("Agent") == "Agent ends with /quit"
     await views.aclose()
 
 
 @pytest.mark.asyncio
-async def test_a_stop_that_fails_prints_why(
+async def test_a_kill_that_fails_prints_why(
     stack: AsyncExitStack,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -411,15 +410,15 @@ async def test_a_stop_that_fails_prints_why(
     views = Views(team["Agent"], team=team, printer=printer, catalog=_catalog())
 
     async def fail(label: str) -> None:
-        raise RuntimeError(f"cannot stop {label}")
+        raise RuntimeError(f"cannot kill {label}")
 
-    monkeypatch.setattr(team, "stop", fail)
-    _ = views.stop("kid")
+    monkeypatch.setattr(team, "kill", fail)
+    _ = views.kill("kid")
     await views.aclose()
 
     # A sentence wraps between words, never inside one.
     assert "RuntimeError:" in printer.text
-    assert "cannot stop kid" in printer.text
+    assert "cannot kill kid" in printer.text
 
 
 @pytest.mark.asyncio
@@ -427,7 +426,12 @@ async def test_cancel_ends_a_job_or_says_it_already_ended(
     stack: AsyncExitStack,
 ) -> None:
     root = await _open(stack)
-    views = Views(root, team=None, printer=RecordingPrinter(), catalog=_catalog())
+    views = Views(
+        root,
+        team=_alone(root),
+        printer=RecordingPrinter(),
+        catalog=_catalog(),
+    )
     cancelled = MagicMock()
     jobs = {"w1": MagicMock(spec=types.Job, cancel=cancelled)}
     with patch.object(
@@ -436,10 +440,10 @@ async def test_cancel_ends_a_job_or_says_it_already_ended(
         new_callable=PropertyMock,
         return_value=jobs,
     ):
-        assert views.cancel("", "w1") == "cancelled w1"
+        assert views.cancel("Agent", "w1") == "cancelled w1"
         cancelled.assert_called_once_with()
         del jobs["w1"]
-        assert views.cancel("", "w1") == "w1 already ended"
+        assert views.cancel("Agent", "w1") == "w1 already ended"
         cancelled.assert_called_once_with()
     await views.aclose()
 
@@ -527,7 +531,7 @@ async def test_closing_drops_what_was_held_and_keeps_the_team_s_other_listener(
 ) -> None:
     root = await _open(stack, "said while held")
     printer = RecordingPrinter()
-    views = Views(root, team=None, printer=printer, catalog=_catalog())
+    views = Views(root, team=_alone(root), printer=printer, catalog=_catalog())
     views.hold()
     root.runtime.push(UserMessage(content="go"))
     await _idle(root)
@@ -598,6 +602,39 @@ async def test_an_agent_gone_and_back_takes_up_its_ancestors_choices_again(
 
 
 @pytest.mark.asyncio
+async def test_an_agent_that_takes_a_gone_one_s_label_takes_none_of_its_screen(
+    stack: AsyncExitStack,
+) -> None:
+    team = await _team(stack)
+    views = Views(
+        team["Agent"],
+        team=team,
+        printer=RecordingPrinter(),
+        catalog=_catalog(),
+    )
+    views.screen("Agent").show_thinking = True
+    await views.current.commands("/send kid /screen.thinking show")
+    assert views.screen("kid").show_thinking is True
+    await team.kill("kid")
+    views.follow()
+    _ = team.join(await _open(stack), label="kid", parent="Agent")
+    views.follow()
+    assert views.screen("kid").show_thinking is False
+    # A shown agent whose label is taken again before the screen next looks.
+    views.focus("kid")
+    await views.current.commands("/screen.thinking show")
+    views.focus("Agent")
+    _ = team.leave("kid")
+    _ = team.join(await _open(stack), label="kid", parent="Agent")
+
+    views.follow()
+    await views.aclose()
+
+    assert views.screen("kid").show_thinking is False
+    assert views.screen("Agent").show_thinking is True
+
+
+@pytest.mark.asyncio
 async def test_each_agent_inherits_once(
     stack: AsyncExitStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -657,7 +694,7 @@ async def test_an_agent_that_leaves_before_it_inherits_is_skipped(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_stop_is_logged_with_its_trace(
+async def test_a_failed_kill_is_logged_with_its_trace(
     stack: AsyncExitStack,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -671,15 +708,15 @@ async def test_a_failed_stop_is_logged_with_its_trace(
     )
 
     async def fail(label: str) -> None:
-        raise RuntimeError(f"cannot stop {label}")
+        raise RuntimeError(f"cannot kill {label}")
 
-    monkeypatch.setattr(team, "stop", fail)
+    monkeypatch.setattr(team, "kill", fail)
     with caplog.at_level(logging.WARNING, logger=views_module.__name__):
-        _ = views.stop("kid")
+        _ = views.kill("kid")
         await views.aclose()
 
     (record,) = caplog.records
-    assert record.getMessage() == "stopping an agent failed"
+    assert record.getMessage() == "a task of the views failed"
     assert isinstance(record.exc_info, tuple)
     assert record.exc_info[0] is RuntimeError
     assert not views._tasks

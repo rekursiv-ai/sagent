@@ -262,8 +262,10 @@ class _Desk:
     printer: RecordingPrinter = field(default_factory=RecordingPrinter)
     panes: Panes = field(default_factory=Panes)
     provider: str = "scripted"
-    team: Team | None = None
     allowed: Allowed | None = None
+    team: Team = field(init=False)
+    """The agent's team, on ``catalog``; the agent has not joined it."""
+
     agent: Agent = field(init=False)
     commands: Commands = field(init=False)
 
@@ -272,6 +274,7 @@ class _Desk:
             model=self.catalog[self.provider][self.provider],
             tools=[_Echo(), _Plain()],
         )
+        self.team = Team(catalog=self.catalog)
         self.commands = Commands(
             self.agent,
             catalog=self.catalog,
@@ -290,9 +293,8 @@ def _teamed(
     *labels: str,
     allowed: Allowed | None = None,
 ) -> tuple[_Desk, dict[str, Agent]]:
-    catalog = ModelCatalog(factories=_per_account)
-    team = Team(catalog=catalog)
-    desk = _Desk(catalog=catalog, team=team, allowed=allowed)
+    desk = _Desk(allowed=allowed)
+    catalog, team = desk.catalog, desk.team
     team.join(desk.agent)
     members: dict[str, Agent] = {}
     for label in labels:
@@ -308,7 +310,6 @@ async def test_delegated_theme_commands_change_the_same_terminal() -> None:
     await desk.commands("/screen.theme light")
     await desk.commands("/send kid /screen.theme dark")
     assert desk.commands.theme.current.name == "dark"
-    assert desk.team is not None
     assert "screen.theme" not in desk.team.choices.get("Agent", {})
     assert "screen.theme" not in desk.team.choices.get("kid", {})
     await desk.commands("/send kid /screen.theme default")
@@ -325,7 +326,6 @@ async def test_theme_edits_are_live_terminal_settings_not_inherited_choices() ->
     assert desk.commands.theme.current.name == "paper"
     assert desk.commands.theme.current.styles["thinking"].bold is True
     assert desk.commands.theme.current.styles["status"].italic is True
-    assert desk.team is not None
     assert desk.team.choices == {}
     await desk.commands("/screen.theme.default.thinking italic magenta")
     assert desk.commands.theme.current.name == "user1"
@@ -339,7 +339,6 @@ async def test_theme_edits_are_live_terminal_settings_not_inherited_choices() ->
 @pytest.mark.asyncio
 async def test_theme_edits_preserve_the_teams_independent_messaging_choice() -> None:
     desk, _ = _teamed("kid")
-    assert desk.team is not None
     await desk.commands("/peer-messaging off")
     await desk.commands("/screen.theme paper")
     await desk.commands("/screen.theme.paper.status bold cyan")
@@ -438,6 +437,7 @@ def action_commands(
         print_output=printed.append,
         screen=_View(),
         panes=Panes(),
+        team=Team(catalog=ModelCatalog(factories={})),
     )
     monkeypatch.setattr(Commands, "owners", Mock(return_value=[((), commands)]))
     return commands, runtime, printed
@@ -570,7 +570,7 @@ def test_each_action_says_how_it_is_typed_and_what_it_does() -> None:
         (("compact",), "[hints]", "compact history"),
         (("recompact",), "[hints]", "compact history"),
         (("halt",), "[AGENTS]", "stop the model call (Ctrl+C), or the agents'"),
-        (("kill",), "ID|LABEL|all", "cancel tool calls, or stop a persistent child"),
+        (("kill",), "ID|LABEL|all", "cancel tool calls, or kill a persistent child"),
         (("send",), "AGENTS TEXT", "message agents, or run a /COMMAND on them"),
         (("focus",), "LABEL", "show another agent; what you type goes to it"),
         (("defer",), "TEXT", "send once the agent idles (Tab)"),
@@ -616,6 +616,7 @@ def test_the_login_action_reads_flags_at_the_prompt_and_the_shell(
         print_output=list[CommandOutput]().append,
         screen=_View(),
         panes=Panes(),
+        team=Team(catalog=catalog),
     )
     settings = commands.settings()
     (login,) = (s for s in settings if s.name == ("login",))
@@ -669,7 +670,6 @@ def test_a_name_too_long_for_the_column_puts_its_words_below() -> None:
 async def test_a_child_keeps_the_choice_it_made_before_its_commands_were() -> None:
     desk, screens = _rolled()
     team = desk.team
-    assert team is not None
     await desk.commands("/screen.thinking hide")
     team.join(
         Agent(model=desk.catalog["scripted"]["scripted"]),
@@ -758,6 +758,7 @@ def help_commands(
         print_output=printed.append,
         screen=_View(),
         panes=Panes(),
+        team=Team(catalog=ModelCatalog(factories={})),
     )
     model = Mock(
         settings=Mock(
@@ -1143,14 +1144,98 @@ async def test_kill_needs_a_target_it_knows(
 
 
 @pytest.mark.asyncio
-async def test_kill_stops_a_persistent_child() -> None:
+async def test_kill_kills_a_persistent_child() -> None:
     desk, members = _teamed("reviewer")
-    assert desk.team is not None
     await desk.commands("/kill reviewer")
     await asyncio.gather(*desk.commands._tasks)
     assert "reviewer" not in desk.team
-    assert desk.printer.printed == [("note", "[/kill] stopping reviewer")]
+    assert desk.printer.printed == [("note", "[/kill] killing reviewer")]
     del members
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("line", "refusal"),
+    [
+        ("/kill Agent", "[/kill] Agent ends with /quit"),
+        ("/kill oneshot", "[/kill] oneshot is not a persistent agent"),
+        ("/send oneshot /quit", "[/send] oneshot is not a persistent agent"),
+    ],
+)
+async def test_a_kill_the_team_refuses_says_why_and_kills_nothing(
+    line: str,
+    refusal: str,
+) -> None:
+    desk, _ = _teamed()
+    desk.team.join(
+        Agent(model=desk.catalog["scripted"]["scripted"]),
+        label="oneshot",
+        parent="Agent",
+    )
+    await desk.commands(line)
+    assert desk.commands._tasks == set()
+    assert list(desk.team) == ["Agent", "oneshot"]
+    assert desk.printer.printed == [("error", refusal)]
+
+
+@pytest.mark.asyncio
+async def test_a_command_reaches_the_agent_a_label_names_now_not_one_that_left() -> (
+    None
+):
+    desk, members = _teamed("a")
+    await desk.commands("/send a /halt")
+    gone = desk.commands._children["a"]
+    await desk.team.kill("a")
+    again = Agent(model=desk.catalog["scripted"]["scripted"])
+    desk.team.join(again, label="a", parent="Agent", closing=AsyncExitStack())
+
+    await desk.commands("/send a /halt")
+
+    assert desk.pushed(members["a"]) == [types.ModelHalt()]
+    assert desk.pushed(again) == [types.ModelHalt()]
+    assert gone._tasks == set()
+
+
+@pytest.mark.asyncio
+async def test_a_quit_refused_leaves_the_agent_s_later_commands_alone() -> None:
+    desk, _ = _teamed()
+    desk.team.join(
+        Agent(model=desk.catalog["scripted"]["scripted"]),
+        label="oneshot",
+        parent="Agent",
+    )
+    await desk.commands("/send oneshot /quit")
+    await desk.commands("/send oneshot /effort")
+    assert desk.printer.printed == [
+        ("error", "[/send] oneshot is not a persistent agent"),
+        ("note", "[/model.thinking.effort] none (default)   (default, none)"),
+    ]
+    assert list(desk.team) == ["Agent", "oneshot"]
+
+
+@pytest.mark.asyncio
+async def test_a_quit_sent_to_many_kills_each_it_may_and_says_why_not_for_the_rest() -> (
+    None
+):
+    desk, _ = _teamed("a")
+    desk.team.join(
+        Agent(model=desk.catalog["scripted"]["scripted"]),
+        label="oneshot",
+        parent="Agent",
+    )
+    _ = desk.team.join(
+        Agent(model=desk.catalog["scripted"]["scripted"]),
+        label="b",
+        parent="Agent",
+        closing=AsyncExitStack(),
+    )
+    await desk.commands("/send all /quit")
+    await asyncio.gather(*desk.commands._tasks)
+    assert list(desk.team) == ["Agent", "oneshot"]
+    assert desk.printer.printed == [
+        ("error", "[/send] oneshot is not a persistent agent"),
+        ("note", "[/send] killing a\nkilling b"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1498,7 +1583,6 @@ async def test_a_command_sent_to_an_agent_can_still_focus() -> None:
 @pytest.mark.asyncio
 async def test_send_to_a_relation_reaches_its_agents_and_is_owed_a_reply() -> None:
     desk, members = _teamed("a", "b")
-    assert desk.team is not None
     _ = desk.team.join(
         Agent(model=desk.catalog["scripted"]["scripted"]),
         label="a1",
@@ -1545,7 +1629,6 @@ async def test_send_parent_from_a_root_starts_its_watcher_once(
     monkeypatch.chdir(tmp_path)
     desk, _ = _teamed()
     team = desk.team
-    assert team is not None
     async with team:
         await desk.commands("/send parent keep it honest")
         await desk.commands("/send parent and brief")
@@ -1596,7 +1679,6 @@ async def test_a_watcher_refuses_a_value_that_is_not_on_or_off(
     monkeypatch.chdir(tmp_path)
     desk, _ = _teamed()
     team = desk.team
-    assert team is not None
     async with team:
         await desk.commands("/send parent hi")
         await desk.commands("/parent.watcher maybe")
@@ -1646,10 +1728,9 @@ class _View:
 
 def _rolled(*labels: tuple[str, str]) -> tuple[_Desk, dict[str, _View]]:
     """Return a desk over a team of ``(label, parent)``, each with its own screen."""
-    catalog = ModelCatalog(factories=_per_account)
-    team = Team(catalog=catalog)
     screens: dict[str, _View] = {}
-    desk = _Desk(catalog=catalog, team=team)
+    desk = _Desk()
+    catalog, team = desk.catalog, desk.team
     team.join(desk.agent)
     for label, parent in labels:
         team.join(
@@ -1687,7 +1768,6 @@ async def test_a_choice_rolls_down_to_each_child_that_made_none(
     monkeypatch.setattr(Commands, "owners", owners)
     desk, screens = _rolled(("a", "Agent"), ("b", "Agent"), ("c", "Agent"), ("a1", "a"))
     team = desk.team
-    assert team is not None
     await desk.commands("/send b /screen.thinking show")
 
     await desk.commands("/screen.thinking hide")
@@ -1725,7 +1805,6 @@ async def test_default_on_a_child_takes_its_parent_s_again(
     monkeypatch.setattr(Commands, "owners", owners)
     desk, screens = _rolled(("a", "Agent"), ("a1", "a"))
     team = desk.team
-    assert team is not None
     # The parent's choice is not a fresh screen's, which hides.
     await desk.commands("/screen.thinking show")
     await desk.commands("/send a /screen.thinking hide")
@@ -1741,7 +1820,6 @@ async def test_default_on_a_child_takes_its_parent_s_again(
 async def test_default_on_a_root_is_a_fresh_one_and_rolls_down() -> None:
     desk, screens = _rolled(("a", "Agent"))
     team = desk.team
-    assert team is not None
     await desk.commands("/screen.thinking show")
 
     await desk.commands("/screen.thinking default")
@@ -1754,7 +1832,6 @@ async def test_default_on_a_root_is_a_fresh_one_and_rolls_down() -> None:
 async def test_a_child_that_joins_later_inherits_once_its_commands_are_made() -> None:
     desk, screens = _rolled()
     team = desk.team
-    assert team is not None
     await desk.commands("/screen.thinking hide")
     team.join(
         Agent(model=desk.catalog["scripted"]["scripted"]),
@@ -1768,7 +1845,7 @@ async def test_a_child_that_joins_later_inherits_once_its_commands_are_made() ->
 
 
 @pytest.mark.asyncio
-async def test_a_choice_can_be_taken_without_a_team_to_roll_it_to(
+async def test_a_choice_can_be_taken_with_no_child_to_roll_it_to(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     applied = AsyncMock(return_value="taken")
@@ -1783,18 +1860,20 @@ async def test_a_choice_can_be_taken_without_a_team_to_roll_it_to(
     owners = Mock(return_value=[((), owner)])
     monkeypatch.setattr(Commands, "owners", owners)
     printed: list[CommandOutput] = []
+    team = Team(catalog=ModelCatalog(factories={}))
     commands = Commands(
-        Mock(spec=Agent),
+        Mock(spec=Agent, runtime=Mock(tool_context=Mock(label="Agent"))),
         catalog=Mock(spec=ModelCatalog),
         print_output=printed.append,
         screen=_View(),
         panes=Panes(),
+        team=team,
     )
 
     await commands.take("choice", "chosen")
 
     applied.assert_awaited_once_with("chosen")
-    assert commands.team is None
+    assert team.choices == {}
     assert printed == []
 
 
@@ -1819,8 +1898,8 @@ async def test_a_choice_a_child_cannot_take_says_why_and_stops_there() -> None:
 @pytest.mark.asyncio
 async def test_effort_rolls_to_the_closest_each_child_offers_and_on_down() -> None:
     catalog = ModelCatalog(factories=_efforts)
-    team = Team(catalog=catalog)
-    desk = _Desk(catalog=catalog, team=team)
+    desk = _Desk(catalog=catalog)
+    team = desk.team
     desk.agent.model = catalog["scripted"]["all"]
     team.join(desk.agent)
     for label, parent, model in (("a", "Agent", "some"), ("a1", "a", "all")):
@@ -1837,14 +1916,18 @@ async def test_effort_rolls_to_the_closest_each_child_offers_and_on_down() -> No
 
 
 @pytest.mark.asyncio
-async def test_send_without_a_team_has_no_one_to_reach(
+async def test_send_with_no_other_agent_has_no_one_to_reach(
     action_commands: tuple[Commands, Mock, list[CommandOutput]],
 ) -> None:
     commands, runtime, said = action_commands
     assert await commands("/send all hi") is False
     assert runtime.mock_calls == []
     assert said == [
-        CommandOutput(tone="error", command="/send", text="there are no other agents"),
+        CommandOutput(
+            tone="error",
+            command="/send",
+            text="no agent 'all'; agents: none",
+        ),
     ]
 
 
@@ -1862,7 +1945,6 @@ async def test_an_agent_outside_the_team_rolls_nothing() -> None:
     await outsider("/screen.thinking hide")
     await outsider("/screen.thinking default")
     await outsider.inherit()
-    assert desk.team is not None
     assert "" not in desk.team.choices
 
 
@@ -1875,13 +1957,12 @@ async def test_send_a_model_switch_changes_only_that_agent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_quit_stops_that_agent() -> None:
+async def test_send_quit_kills_that_agent() -> None:
     desk, members = _teamed("a")
-    assert desk.team is not None
     await desk.commands("/send a /quit")
     await asyncio.gather(*desk.commands._tasks)
     assert "a" not in desk.team
-    assert desk.printer.printed == [("note", "[/send] stopping a")]
+    assert desk.printer.printed == [("note", "[/send] killing a")]
     del members
 
 
@@ -1933,20 +2014,19 @@ async def test_send_to_no_one_says_so(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_stop_prints_under_its_name(
+async def test_a_failed_kill_prints_under_its_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     desk, _ = _teamed("a")
-    assert desk.team is not None
 
     async def broken(label: str) -> None:
         raise RuntimeError(f"stuck {label}")
 
-    monkeypatch.setattr(desk.team, "stop", broken)
+    monkeypatch.setattr(desk.team, "kill", broken)
     await desk.commands("/kill a")
     await asyncio.gather(*desk.commands._tasks, return_exceptions=True)
     assert desk.printer.printed == [
-        ("note", "[/kill] stopping a"),
+        ("note", "[/kill] killing a"),
         ("error", "[/kill a] RuntimeError: stuck a"),
     ]
 
@@ -2133,7 +2213,6 @@ async def test_tool_says_what_it_cannot_change(line: str, error: str) -> None:
 async def test_peer_participation_is_chosen_inherited_and_validated() -> None:
     desk, _ = _teamed("child")
     team = desk.team
-    assert team is not None
     await desk.commands("/peer-messaging off")
     assert not team.peer_messaging("Agent")
     assert team.choices == {"Agent": {"peer-messaging": "off"}}
@@ -2168,7 +2247,6 @@ async def test_peer_messaging_given_at_the_shell_records_its_own_choice() -> Non
     """The shell applies a ``cli`` setting directly, with no prompt to record it."""
     desk, _ = _teamed()
     team = desk.team
-    assert team is not None
     (peer,) = (s for s in desk.commands.settings() if s.name == ("peer-messaging",))
     assert peer.cli
     assert await peer.apply("off") == "off"
@@ -2465,9 +2543,8 @@ async def test_a_model_switch_after_an_account_switch_stays_on_the_account(
 
 @pytest.mark.asyncio
 async def test_an_account_switch_reaches_what_the_team_spawns() -> None:
-    catalog = ModelCatalog(factories=_per_account)
-    team = Team(catalog=catalog)
-    desk = _Desk(catalog=catalog, team=team, provider="signing")
+    desk = _Desk(provider="signing")
+    team = desk.team
     team.join(desk.agent)
 
     await desk.commands("/account work")

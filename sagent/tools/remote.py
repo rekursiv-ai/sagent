@@ -485,7 +485,7 @@ class Endpoint:
             _fail(result, ValueError(f"{self.name} was removed from this session."))
         self._pending.clear()
         self.bye()
-        self._peered(())
+        self._peered(Peers(labels=()))
 
     def bye(self) -> None:
         """Tell the server this session ends, and fail every call still waiting."""
@@ -543,7 +543,7 @@ class Endpoint:
         self._peer_messaging = self._link.peer_messaging or answer.peer_messaging
         # A new session's host has no agents yet.
         if not answer.resumed:
-            self._peered(())
+            self._peered(Peers(labels=()))
         for call_id in [c for c in self._pending if c not in answer.calls]:
             _fail(
                 self._pending.pop(call_id),
@@ -614,7 +614,7 @@ class Endpoint:
                     self._seen_notes.add(message.id)
                 writer.write(encoded(Ack(id=message.id)))
             elif isinstance(message, Peers):
-                self._peered(message.labels)
+                self._peered(message)
                 await self._note()
             elif isinstance(message, Ping):
                 # Only a ping restores contact: a Welcome, and what follows it, come
@@ -698,14 +698,22 @@ class Endpoint:
                 note.recipient,
             )
 
-    def _peered(self, labels: tuple[str, ...]) -> None:
-        """Take ``labels``, as the host names them, for the agents there."""
-        there = tuple(self._there(label) for label in labels)
+    # An agent here keeps its own status, whatever the host says of its label.
+    def _peered(self, peers: Peers) -> None:
+        """Take ``peers``, as the host names them, for the agents there, with their statuses."""
+        there = tuple(self._there(label) for label in peers.labels)
         for label in self._peers:
             if label not in there:
                 self._team.unreach(label)
         self._peers = there
         self._reach(there)
+        for label, name in zip(peers.labels, there, strict=True):
+            if name in self._team:
+                continue
+            if status := peers.statuses.get(label, ""):
+                self._team.statuses[name] = status
+            else:
+                _ = self._team.statuses.pop(name, None)
 
     def _reach(self, labels: Iterable[str]) -> None:
         """Make each agent there an outside member; log one labelled as one here."""
@@ -730,14 +738,17 @@ class Endpoint:
     def publish(self) -> None:
         """Publish participating local agents on the daemon connection."""
         if self._peer_messaging and self._writer is not None:
+            team = self._team
+            labels = [label for label in team if team.peer_messaging(label)]
             self._writer.write(
                 encoded(
                     Peers(
-                        labels=tuple(
-                            self._here(label)
-                            for label in self._team
-                            if self._team.peer_messaging(label)
-                        ),
+                        labels=tuple(self._here(label) for label in labels),
+                        statuses={
+                            self._here(label): status
+                            for label in labels
+                            if (status := team.statuses.get(label, ""))
+                        },
                     ),
                 ),
             )
@@ -797,6 +808,7 @@ class RemoteSession(AsyncResource):
         self._team = (
             team if team is not None else Team(catalog=ModelCatalog(factories={}))
         )
+        self._team.session = self.session_id
         self._client = client or socket.gethostname()
         self._retry_sec = retry_sec
         self._ping_sec = ping_sec

@@ -1,4 +1,4 @@
-Spawn a child agent; return its final assistant text. The child then stays: message it with `AgentSend`, and it owes you a reply. Whenever it stops later, you get `[<label> is idle] <last text>`, unless its last action was messaging you.
+Spawn a child agent; return its final assistant text. The child then stays: message it with `AgentSend`, and it owes you a reply. Whenever it stops later, you get `[<label> is idle] <last text>`, unless its last action was messaging you. When you no longer need it, end it with `kill="<label>"`: it and its own children close, and any reply they owe you arrives as `[<label> killed]`.
 
 Uses: parallel map-reduce, context isolation, reviewer/critic pass.
 
@@ -31,6 +31,7 @@ Recycle before spawning fresh. Every spawn reloads a full system prompt (expensi
 - `max_tool_call_rounds` -- rarely set; cap on the child's rounds (one round = one model response, regardless of parallel tool calls).
 - `max_depth` -- rarely set; cap on the child's sub-spawning (`0` = leaf: the child cannot spawn). Tightened by your own cap.
 - `watch` -- start your watcher instead of a child (see above).
+- `kill` -- a label or relation naming one of your descendants (a child, a child's child, and so on); kills it and its children instead of spawning. Give it alone. You cannot kill yourself, your parent, or an agent you did not spawn, directly or through your children.
 - `label` -- explicit label: 1 to 64 letters, digits, `_` or `-`; must be unique among live agents. Not `parent`, `children`, `ancestors`, `descendants`, `all`, `user`, `model`, `tool`, `runtime`, `screen`, or `sagent`.
 
 Errors (round cap, exceptions) come back as the result. If a file changes under you while children work, a staleness reminder fires -- re-read before editing.

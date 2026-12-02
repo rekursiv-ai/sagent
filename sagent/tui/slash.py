@@ -82,7 +82,7 @@ from sagent.tui.types import CommandOutput
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
     from sagent.agent.team import Team
@@ -121,7 +121,7 @@ class Commands:
       print_output: Where each command says what it did.
       screen: Whether reasoning shows; ``/screen.thinking`` flips it.
       panes: What waits, emptied by ``/kill all``.
-      team: The agents reachable by label; ``None`` for a lone agent.
+      team: The session's agents, reachable by label; a lone agent's holds it alone.
       focus: Shows the agent a label names, for ``/focus``; ``None`` where
         there is no screen to show it.
       screens: Each agent's screen settings, by label; ``None`` shares ``screen``.
@@ -138,7 +138,7 @@ class Commands:
         print_output: Callable[[CommandOutput], None],
         screen: ThinkingView,
         panes: Panes,
-        team: Team | None = None,
+        team: Team,
         focus: Callable[[str], None] | None = None,
         screens: Callable[[str], ThinkingView] | None = None,
         theme: ThemeState | None = None,
@@ -231,7 +231,7 @@ class Commands:
 
     def _peer_messaging(self) -> list[Setting]:
         team, own = self.team, self._label
-        if team is None or own not in team:
+        if own not in team:
             return []
 
         def value() -> str:
@@ -306,7 +306,7 @@ class Commands:
             ),
             Action(
                 name=("kill",),
-                help_short="cancel tool calls, or stop a persistent child",
+                help_short="cancel tool calls, or kill a persistent child",
                 usage="ID|LABEL|all",
                 run=Commands._kill,
             ),
@@ -364,7 +364,7 @@ class Commands:
     def _watching(self) -> list[Setting]:
         """Return ``watcher``, for a watcher: whether it is sent what it watches."""
         team, own = self.team, self.agent.runtime.tool_context.label
-        if team is None or team.watched(own) is None:
+        if team.watched(own) is None:
             return []
 
         def value() -> str:
@@ -405,12 +405,7 @@ class Commands:
             return False
         typed, _, args = text[1:].partition(" ")
         head, dot, rest = typed.partition(".")
-        if (
-            dot
-            and rest
-            and self.team is not None
-            and (head in _RELATIONS or head in self.team)
-        ):
+        if dot and rest and (head in _RELATIONS or head in self.team):
             send = next(s for s in self.settings() if s.name == ("send",))
             await self._run(send, f"{head} /{rest} {args.strip()}".strip())
             return self.done
@@ -452,7 +447,7 @@ class Commands:
         chosen = args if given is None else given
         if not await apply_setting(setting, chosen, print_output=self.print_output):
             return
-        if rolls and self.team is not None and self._label in self.team:
+        if rolls and self._label in self.team:
             self.team.choose(self._label, key, None if args == "default" else args)
             await self._roll(self.team, key, chosen)
 
@@ -462,7 +457,7 @@ class Commands:
 
     def _given(self, key: str) -> str | None:
         """Return what ``key`` is above this agent, if an ancestor chose it."""
-        if self.team is None or self._label not in self.team:
+        if self._label not in self.team:
             return None
         return self.team.inherited(self._label).get(key)
 
@@ -490,13 +485,12 @@ class Commands:
         except ValueError as e:
             self._print_output("error", error_text(e), command=f"{self._label} /{key}")
             return
-        if self.team is not None:
-            await self._roll(self.team, key, args)
+        await self._roll(self.team, key, args)
 
     async def inherit(self) -> None:
         """Take each setting an ancestor chose and this agent has not."""
         team = self.team
-        if team is None or self._label not in team:
+        if self._label not in team:
             return
         mine = team.choices.get(self._label, {})
         for key, args in team.inherited(self._label).items():
@@ -556,8 +550,6 @@ class Commands:
         if not text:
             raise SettingError("needs AGENTS TEXT")
         team = self.team
-        if team is None:
-            raise SettingError("there are no other agents")
         sent: list[str] = []
         said: list[str] = []
         if pattern == "parent":
@@ -566,8 +558,19 @@ class Commands:
             if not text.startswith("/"):
                 team.send("user", label, text)
                 sent.append(label)
-            elif await (await self.child_commands(team, label))(text):
-                said.append(self._stop(team, label))
+                continue
+            commands = await self.child_commands(team, label)
+            if not await commands(text):
+                continue
+            # Its quit asks for its kill. Its commands go, quit held, whether the kill
+            # is refused or not: kept, each later line sent it would ask again.
+            del self._children[label]
+            await commands.aclose()
+            # One refused kills none of the others named.
+            try:
+                said.append(self._kill_agent(team, label))
+            except SettingError as e:
+                self._print_output("error", str(e), command="/send")
         return "\n".join(
             [*said, *([f"user→{', '.join(sent)}: {text}"] if sent else [])],
         )
@@ -575,7 +578,7 @@ class Commands:
     async def _watcher(self) -> list[str]:
         """Start this root's watcher, if it has no parent yet; say so."""
         team, own = self.team, self.agent.runtime.tool_context.label
-        if team is None or team.above(own) is not None:
+        if own not in team or team.above(own) is not None:
             return []
         label = await AgentSpawn(team=team).start_watcher(own)
         return [f"started {label}, watching {own}"]
@@ -591,7 +594,13 @@ class Commands:
           commands: Its commands, which took up its ancestors' choices once made.
 
         """
+        # A label left free is given again (``Team.child_label``): the agent it names
+        # now may not be the one whose commands were made for it.
         commands = self._children.get(label)
+        if commands is not None and commands.agent is not team[label]:
+            del self._children[label]
+            await commands.aclose()
+            commands = None
         if commands is None:
             commands = self._children[label] = Commands(
                 team[label],
@@ -612,7 +621,7 @@ class Commands:
         if self.focus is None:
             raise SettingError("there is no screen to show another agent on")
         label = args.strip()
-        team: Mapping[str, Agent] = self.team if self.team is not None else {}
+        team = self.team
         if label not in team:
             known = ", ".join(sorted(team)) or "none"
             raise SettingError(f"no agent {label!r}; agents: {known}")
@@ -624,13 +633,13 @@ class Commands:
     # ``/regex/``; a regex of two characters or fewer matches everything.
     def _targets(self, pattern: str) -> list[tuple[str, Agent]]:
         """Return the team's agents ``pattern`` names; raise if there are none."""
-        team: Mapping[str, Agent] = self.team if self.team is not None else {}
+        team = self.team
         own = self.agent.runtime.tool_context.label
         labels = [label for label in team if label != own]
         if pattern == "all":
             matched = labels
-        elif pattern in _RELATIONS and self.team is not None:
-            matched = self.team.resolve(pattern, by=own)
+        elif pattern in _RELATIONS:
+            matched = team.resolve(pattern, by=own)
         elif pattern.startswith("{") and pattern.endswith("}"):
             wanted = {part.strip() for part in pattern[1:-1].split(",")}
             matched = [label for label in labels if label in wanted]
@@ -659,14 +668,18 @@ class Commands:
         if args in jobs:
             jobs[args].cancel()
             return f"cancelled {args}"
-        if self.team is not None and args in self.team.persistent():
-            return self._stop(self.team, args)
+        if args in self.team:
+            return self._kill_agent(self.team, args)
         raise SettingError(f"no running call {args!r}; see /tasks")
 
-    def _stop(self, team: Team, label: str) -> str:
-        """Stop the persistent child ``label`` of ``team``, as a task; say so."""
-        self._spawn(f"/kill {label}", team.stop(label))
-        return f"stopping {label}"
+    def _kill_agent(self, team: Team, label: str) -> str:
+        """Kill ``team``'s agent ``label``, as a task; say so, or why it will not."""
+        try:
+            killing = team.kill(label)
+        except ValueError as e:
+            raise SettingError(str(e)) from e
+        self._spawn(f"/kill {label}", killing)
+        return f"killing {label}"
 
     async def _login(self, args: str) -> str:
         parser = _login_parser()
@@ -734,7 +747,7 @@ class Commands:
     async def _jobs(self, args: str) -> str:
         del args
         jobs = self.agent.runtime.jobs
-        children = self.team.persistent() if self.team is not None else []
+        children = self.team.persistent()
         return "\n".join(
             [
                 f"{len(jobs)} running tool call(s), {len(children)} persistent agent(s)",

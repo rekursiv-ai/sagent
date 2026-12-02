@@ -617,17 +617,19 @@ def stubbed(
     indices: Sequence[int],
     *,
     stub: str,
+    shorten_only: bool = True,
 ) -> list[ModelContextEvent]:
     """Return ``context`` with the tool outputs at ``indices`` reading ``stub``.
 
     A detached call's stub, a killed call's, and a wake's news keep their first
-    line, which says which call it is and what became of it. An output the stub
-    would not shorten is left as it is.
+    line, which says which call it is and what became of it.
 
     Args:
       context: The entries.
       indices: Positions in ``context``, each a tool's result or a wake's news.
       stub: What a dropped output reads.
+      shorten_only: Leave an output the stub would not shorten as it is, as a prune
+        does; ``False`` stubs every one, as withholding what a vendor refused does.
 
     Returns:
       stubbed: The entries, those at ``indices`` replaced.
@@ -641,7 +643,7 @@ def stubbed(
         output = out[i]
         if not isinstance(output, ToolMessage):
             raise TypeError(f"Entry {i} is no tool output.")
-        if prunable(output, stub=stub):
+        if not shorten_only or prunable(output, stub=stub):
             out[i] = _pruned(output, stub=stub)
     return out
 

@@ -306,6 +306,13 @@ def _stdin(
     monkeypatch.setattr(sys, "stdin", _Tty(text) if tty else io.StringIO(text))
 
 
+def _alone(agent: Agent) -> Team:
+    """Return a team of ``agent`` alone, as a session with no child holds it."""
+    team = Team(catalog=ModelCatalog(factories={}))
+    _ = team.join(agent)
+    return team
+
+
 def _argv(monkeypatch: pytest.MonkeyPatch, *argv: str) -> None:
     monkeypatch.setattr(sys, "argv", ["sagent", *argv])
 
@@ -525,7 +532,7 @@ class _Shown:
 class _TreeViews:
     """What ``_tree`` asks of the views, and what it did to them."""
 
-    lineage: tuple[str, ...] = ("Agent", "a")
+    team: tuple[str, ...] = ("Agent", "a")
     current: _Shown = field(default_factory=_Shown)
     theme: ThemeState = field(default_factory=ThemeState)
     released: list[bool] = field(default_factory=list[bool])
@@ -535,7 +542,7 @@ class _TreeViews:
     def hold(self) -> None:
         pass
 
-    def stop(self) -> None:
+    def kill(self) -> None:
         pass
 
     def cancel(self) -> None:
@@ -567,7 +574,7 @@ async def test_the_tree_shows_the_agent_picked_or_the_one_before(
     views = _TreeViews()
 
     async def pick(lineage: object, **how: object) -> str | None:
-        assert lineage == views.lineage
+        assert lineage == views.team
         views.asked.append(how)
         return picked
 
@@ -577,7 +584,7 @@ async def test_the_tree_shows_the_agent_picked_or_the_one_before(
     assert views.asked == [
         {
             "focused": "Agent",
-            "stop": views.stop,
+            "kill": views.kill,
             "cancel": views.cancel,
             "theme": views.theme.current,
         },
@@ -778,6 +785,7 @@ def test_a_command_builds_one_set_of_commands_for_its_flags_and_itself(
             print_output: Callable[[CommandOutput], None],
             screen: main._Screen,
             panes: Panes,
+            team: Team,
         ) -> None:
             super().__init__(
                 agent,
@@ -785,6 +793,7 @@ def test_a_command_builds_one_set_of_commands_for_its_flags_and_itself(
                 print_output=print_output,
                 screen=screen,
                 panes=panes,
+                team=team,
             )
             built.append(self)
 
@@ -1664,6 +1673,7 @@ def test_every_shell_command_runs_as_its_prompt_command_does(
         print_output=printed.append,
         screen=main._Screen(),
         panes=Panes(),
+        team=_alone(agent),
     )
     actions = [s for s in harvest(commands.owners()) if s.cli and s.value is None]
     assert [" ".join(s.name) for s in actions] == [
@@ -2389,6 +2399,7 @@ async def test_every_listing_of_the_agent_s_tools_shows_a_given_one(
             print_output=main._dropped,
             screen=o.screen,
             panes=Panes(),
+            team=o.team,
         )
         reachable = commands.reachable()
         assert ("tool", "Echo", "display", "output", "lines") in [
@@ -2680,6 +2691,7 @@ async def _set(*argv: str) -> tuple[main._Screen, Agent]:
         print_output=main._dropped,
         screen=screen,
         panes=Panes(),
+        team=_alone(agent),
     )
     await main._configure(harvest(commands.owners()), catalog=catalog, given=given)
     return screen, agent
@@ -4023,6 +4035,7 @@ async def test_run_logs_what_stalls_the_prompt_for_a_frame(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "history",
                     print_batch_sec=0,
                 ),
@@ -4041,6 +4054,7 @@ async def test_run_redraws_the_session_then_answers_what_is_typed(
     provider = ScriptedProvider(replies=[reply("hi there")])
     screen = io.StringIO()
     async with Agent(model=provider["scripted"], journal=journal) as agent:
+        team = _alone(agent)
         before = list(agent.runtime.observers)
         hook = agent.runtime.before_tool_spawn
         answered = asyncio.Event()
@@ -4058,6 +4072,7 @@ async def test_run_redraws_the_session_then_answers_what_is_typed(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=team,
                     history=tmp_path / "new" / "history",
                     print_batch_sec=0,
                 ),
@@ -4094,7 +4109,12 @@ async def test_run_says_how_to_resume_a_journaled_session(
         ):
             pipe.send_text("\x04")
             await asyncio.wait_for(
-                main.run(agent, catalog=_Script().catalog(), print_batch_sec=0),
+                main.run(
+                    agent,
+                    catalog=_Script().catalog(),
+                    team=_alone(agent),
+                    print_batch_sec=0,
+                ),
                 timeout=5,
             )
     assert capsys.readouterr().err.split("\n")[:2] == [
@@ -4152,6 +4172,7 @@ async def test_a_write_to_stderr_during_a_session_names_the_call_again(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -4195,6 +4216,7 @@ async def test_run_reports_a_failing_command_and_goes_on(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -4218,6 +4240,7 @@ async def test_a_quit_with_words_after_it_still_quits(tmp_path: Path) -> None:
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -4247,6 +4270,7 @@ async def test_run_builds_each_view_s_commands_with_what_it_is_handed(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                     commands=_Heard,
@@ -4814,7 +4838,12 @@ async def test_what_the_shown_agent_did_under_the_tree_prints_once_it_closes(
     provider = ScriptedProvider(replies=[reply("said under the tree")])
     printer = RecordingPrinter()
     async with Agent(model=provider["scripted"]) as agent:
-        views = Views(agent, team=None, printer=printer, catalog=_Script().catalog())
+        views = Views(
+            agent,
+            team=_alone(agent),
+            printer=printer,
+            catalog=_Script().catalog(),
+        )
         idle = asyncio.Event()
         agent.runtime.observers.append(
             lambda e: idle.set() if isinstance(e, AgentIdle) else None,
@@ -4859,6 +4888,7 @@ async def test_run_hides_reasoning_unless_told_to_show_it(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 )
@@ -4866,6 +4896,7 @@ async def test_run_hides_reasoning_unless_told_to_show_it(
                 else main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     show_thinking=show,
                     print_batch_sec=0,
@@ -4912,6 +4943,7 @@ async def test_run_labels_calls_by_their_tool_and_quits_by_command(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -4947,6 +4979,7 @@ async def test_run_says_every_way_to_resume(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -5017,6 +5050,7 @@ async def test_a_long_session_id_pushes_every_resume_comment_out(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -5052,11 +5086,17 @@ async def test_run_prints_above_the_prompt_in_batches_as_long_as_told(
         ):
             pipe.send_text("\x04")
             running = (
-                main.run(agent, catalog=_Script().catalog(), history=tmp_path / "h")
+                main.run(
+                    agent,
+                    catalog=_Script().catalog(),
+                    team=_alone(agent),
+                    history=tmp_path / "h",
+                )
                 if given is None
                 else main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=given,
                 )
@@ -5096,6 +5136,7 @@ async def test_run_logs_a_failing_command_with_its_traceback(
                     main.run(
                         agent,
                         catalog=_Script().catalog(),
+                        team=_alone(agent),
                         history=tmp_path / "h",
                         print_batch_sec=0,
                     ),
@@ -5116,7 +5157,12 @@ async def test_run_keeps_history_in_the_per_user_file_by_default() -> None:
         ):
             pipe.send_text("/help\r\x04")
             await asyncio.wait_for(
-                main.run(agent, catalog=_Script().catalog(), print_batch_sec=0),
+                main.run(
+                    agent,
+                    catalog=_Script().catalog(),
+                    team=_alone(agent),
+                    print_batch_sec=0,
+                ),
                 timeout=5,
             )
     history = state_dir() / "rekursiv-ai" / "sagent" / "repl-history"
@@ -5137,7 +5183,12 @@ async def test_history_an_older_version_left_open_is_made_private() -> None:
         ):
             pipe.send_text("\x04")
             await asyncio.wait_for(
-                main.run(agent, catalog=_Script().catalog(), print_batch_sec=0),
+                main.run(
+                    agent,
+                    catalog=_Script().catalog(),
+                    team=_alone(agent),
+                    print_batch_sec=0,
+                ),
                 timeout=5,
             )
     assert stat.S_IMODE(history.stat().st_mode) == 0o600
@@ -5356,6 +5407,7 @@ async def test_quitting_with_a_message_waiting_says_it_is_discarded(
                 main.run(
                     agent,
                     catalog=_Script().catalog(),
+                    team=_alone(agent),
                     history=tmp_path / "h",
                     print_batch_sec=0,
                 ),
@@ -6119,7 +6171,7 @@ async def test_prompt_styles_follow_slash_changes_without_rebuilding_the_session
     theme = ThemeState()
     views = Views(
         root,
-        team=None,
+        team=_alone(root),
         printer=RecordingPrinter(),
         catalog=_Script().catalog(),
         theme=theme,
@@ -6175,6 +6227,7 @@ async def test_run_shares_the_theme_and_terminal_with_the_printer(
             await main.run(
                 agent,
                 catalog=_Script().catalog(),
+                team=_alone(agent),
                 history=tmp_path / "history",
                 print_batch_sec=0,
                 theme=theme,

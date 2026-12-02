@@ -324,6 +324,7 @@ async def _messages(agent: Agent, count: int) -> list[AgentMessage]:
         ({"prompt": "list   the\nTODOs"}, "AgentSpawn: list the TODOs"),
         ({"prompt": "go", "label": "r"}, "AgentSpawn r: go"),
         ({}, "AgentSpawn"),
+        ({"kill": "kid"}, "AgentSpawn kill kid"),
     ],
 )
 def test_the_summary_says_what_kind_of_child_and_its_task(
@@ -1317,7 +1318,7 @@ async def test_a_label_used_again_keeps_a_journal_of_its_own(tmp_path: Path) -> 
             spawned = {"prompt": "go", "label": "helper"}
             _ = await _spawn(setup, tmp_path, dict(spawned))
             (first,) = setup.team.standing("Agent")
-            await setup.team.stop("helper")
+            await setup.team.kill("helper")
             _ = await _spawn(setup, tmp_path, dict(spawned))
             (second,) = setup.team.standing("Agent")
 
@@ -1326,7 +1327,7 @@ async def test_a_label_used_again_keeps_a_journal_of_its_own(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_a_persistent_child_stands_in_its_parents_journal_until_stopped(
+async def test_a_persistent_child_stands_in_its_parents_journal_until_killed(
     tmp_path: Path,
 ) -> None:
     async with JsonlJournal(tmp_path / "parent" / "journal.jsonl") as journal:
@@ -1352,7 +1353,7 @@ async def test_a_persistent_child_stands_in_its_parents_journal_until_stopped(
                 for r in journal
             )
 
-            await setup.team.stop("helper")
+            await setup.team.kill("helper")
 
             assert setup.team.standing("Agent") == []
     assert spec == ChildSpec(
@@ -1815,7 +1816,7 @@ async def test_parallel_spawns_each_get_a_label_of_their_own(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_stopping_a_parent_mid_spawn_ends_the_spawn(tmp_path: Path) -> None:
+async def test_killing_a_parent_mid_spawn_ends_the_spawn(tmp_path: Path) -> None:
     wait = _Wait(name="Wait")
     setup = _setup(tmp_path, reply("ready"), reply(calls=[call("Wait")]), tools=[wait])
     async with setup.team:
@@ -1825,11 +1826,90 @@ async def test_stopping_a_parent_mid_spawn_ends_the_spawn(tmp_path: Path) -> Non
         )
         await wait.started.wait()
 
-        await setup.team.stop("p")
+        await setup.team.kill("p")
 
         result = await asyncio.wait_for(task, timeout=5)
         assert result.is_error is True
         assert "p" not in setup.team
+
+
+@pytest.mark.asyncio
+async def test_kill_ends_a_descendant_and_its_children(tmp_path: Path) -> None:
+    setup = _setup(tmp_path, reply("ready"), reply("ready"))
+    async with setup.team:
+        _ = await _spawn(setup, tmp_path, {"prompt": "wait", "label": "kid"})
+        _ = await _spawn(
+            setup,
+            tmp_path,
+            {"prompt": "wait", "label": "grand"},
+            label="kid",
+        )
+
+        killed = await _spawn(setup, tmp_path, {"kill": "kid"})
+
+        assert killed == ToolMessage(
+            call_id="",
+            state="done",
+            stdout=("Killed kid.",),
+            result=AgentSpawnResult(
+                agent_id="kid",
+                agent_kind="persistent",
+                state="killed",
+            ),
+        )
+        assert list(setup.team) == ["Agent"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("by", "arguments", "match"),
+    [
+        ("kid", {"kill": "kid"}, r"^An agent cannot kill itself\.$"),
+        ("kid", {"kill": "parent"}, r"^Mutations require self or a descendant\.$"),
+        ("kid", {"kill": "sib"}, r"^Mutations require self or a descendant\.$"),
+        ("Agent", {"kill": "oneshot"}, r"^oneshot is not a persistent agent$"),
+        ("Agent", {"kill": "nobody"}, r"^'nobody' names 0 agents; name one\.$"),
+        (
+            "Agent",
+            {"kill": "kid", "prompt": "go"},
+            r"^Give kill alone, or a prompt to spawn\.$",
+        ),
+        (
+            "Agent",
+            {"kill": "kid", "label": "x"},
+            r"^Give kill alone, or a prompt to spawn\.$",
+        ),
+        (
+            "Agent",
+            {"kill": "kid", "tools": []},
+            r"^Give kill alone, or a prompt to spawn\.$",
+        ),
+        ("Agent", {"prompt": " "}, r"^A spawn needs a prompt\.$"),
+    ],
+)
+async def test_kill_refuses_all_but_a_persistent_descendant(
+    tmp_path: Path,
+    by: str,
+    arguments: dict[str, PlainTree],
+    match: str,
+) -> None:
+    setup = _setup(tmp_path, reply("ready"), reply("ready"))
+    async with setup.team:
+        for label in ("kid", "sib"):
+            _ = await _spawn(setup, tmp_path, {"prompt": "wait", "label": label})
+        _ = setup.team.join(
+            Agent(
+                model=ScriptedProvider()["scripted"],
+                tool_context=ToolContext(cwd=tmp_path),
+            ),
+            label="oneshot",
+            parent="Agent",
+        )
+
+        with pytest.raises(ValueError, match=match):
+            _ = await _spawn(setup, tmp_path, arguments, label=by)
+
+        assert list(setup.team) == ["Agent", "kid", "sib", "oneshot"]
 
 
 @pytest.mark.asyncio
@@ -2119,7 +2199,7 @@ async def test_a_watcher_comes_back_on_resume_and_is_sent_only_what_is_new(
             assert isinstance(told, AgentMessage)
             assert told.content == "[watch]\n> user: after"
 
-            await setup.team.stop("watcher")
+            await setup.team.kill("watcher")
             assert await setup.spawn.resume("Agent") == []
 
 
@@ -2149,14 +2229,14 @@ async def test_a_new_watcher_is_sent_the_window_its_root_sees_not_earlier_ones(
 
 
 @pytest.mark.asyncio
-async def test_a_watcher_stopped_and_started_again_is_sent_each_update_once(
+async def test_a_watcher_killed_and_started_again_is_sent_each_update_once(
     tmp_path: Path,
 ) -> None:
     async with JsonlJournal(tmp_path / "parent" / "journal.jsonl") as journal:
         setup = _setup(tmp_path, journal=journal)
         async with setup.parent, setup.team:
             _ = await setup.spawn.watch("Agent")
-            await setup.team.stop("watcher")
+            await setup.team.kill("watcher")
             assert await setup.spawn.watch("Agent") == "watcher"
             watcher = setup.team["watcher"]
             _ = watcher.runtime.inbox.drain_nowait()
@@ -2409,8 +2489,32 @@ async def test_an_agent_on_another_machine_spawns_a_child_here(tmp_path: Path) -
     assert child.system_prompt == "this machine's prompt"
     assert relay.sent == []
     setup.team.receive(sender="far", recipient="far_0", content="more?", kind="ask")
-    await setup.team.stop("far_0")
-    assert relay.sent == [("far_0", "far", "[far_0 stopped]", "reply")]
+    await setup.team.kill("far_0")
+    assert relay.sent == [("far_0", "far", "[far_0 killed]", "reply")]
+
+
+@pytest.mark.asyncio
+async def test_an_agent_on_another_machine_kills_the_child_it_spawned_here(
+    tmp_path: Path,
+) -> None:
+    setup = _setup(tmp_path, reply(text="done"), reply(text="done"))
+    setup.team.reach("far", relay=_Relayed())
+    setup.team.reach("other", relay=_Relayed())
+    setup.team.stand_in = partial(_here, tmp_path)
+    async with setup.team:
+        _ = await _spawn(setup, tmp_path, {"prompt": "go"}, label="far")
+        _ = await _spawn(setup, tmp_path, {"prompt": "go", "label": "kid"})
+        for by, name in (("other", "far_0"), ("far", "kid")):
+            with pytest.raises(
+                ValueError,
+                match=r"^Mutations require self or a descendant\.$",
+            ):
+                _ = await _spawn(setup, tmp_path, {"kill": name}, label=by)
+
+        killed = await _spawn(setup, tmp_path, {"kill": "far_0"}, label="far")
+
+        assert killed.text() == "Killed far_0."
+        assert list(setup.team) == ["Agent", "kid"]
 
 
 @pytest.mark.asyncio

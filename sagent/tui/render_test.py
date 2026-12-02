@@ -754,8 +754,9 @@ def test_a_spawn_s_result_says_what_its_child_used(
     [
         AgentSpawnResult(prompt="go"),
         AgentSpawnResult(agent_id="watcher", agent_kind="watcher", state="running"),
+        AgentSpawnResult(agent_id="kid", agent_kind="persistent", state="killed"),
     ],
-    ids=["another-harness-logged-it", "a-watcher-just-started"],
+    ids=["another-harness-logged-it", "a-watcher-just-started", "a-child-killed"],
 )
 def test_a_spawn_with_no_finished_child_says_nothing_of_one(
     spawned: AgentSpawnResult,

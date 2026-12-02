@@ -83,6 +83,7 @@ from sagent.journal.types import (
 from sagent.model.exceptions import (
     ContextOverflowError,
     DisconnectedError,
+    RefusedError,
     RetryableError,
 )
 from sagent.model.token_accounting import TokenAccounting, bound, stamped
@@ -1089,6 +1090,40 @@ class Runtime:
         )
         self.tool_context.files.forget()
 
+    # A vendor answers a context it refused with the same refusal. The journal keeps
+    # what goes; a stubbed output leaves its call answered.
+    def _withhold_refused(self) -> None:
+        """Hide what the refused call read since the last answer, and its reply: drop the messages, stub the tool outputs."""
+        before = self.tape.context().messages
+        last = before[-1] if before else None
+        refused = isinstance(last, Response) and last.stop_reason == "refusal"
+        asked = before[:-1] if refused else before
+        at = max(
+            (i for i, e in enumerate(asked) if isinstance(e, Response)),
+            default=-1,
+        )
+        outputs: list[int] = []
+        for i, entry in enumerate(asked[at + 1 :], start=at + 1):
+            if isinstance(entry, ToolMessage):
+                outputs.append(i)
+                _ = self.queued.pop(entry.call_id, None)
+        withheld = stubbed(asked, outputs, stub=self.stubs.withheld, shorten_only=False)
+        kept = [
+            entry
+            for i, entry in enumerate(withheld)
+            if i <= at or not isinstance(entry, UserMessage | AgentMessage)
+        ]
+        if kept == list(before):
+            return
+        _ = self.tape.append_splice(
+            mask=full_tape_mask(self.tape),
+            replacement=tuple(kept),
+            strategy="withhold",
+            paired_externally=unpaired_call_ids(kept),
+            discards_content=True,
+        )
+        self.tool_context.files.forget()
+
     def _holding(self, until: _Until) -> bool:
         """Return whether anything taken in waits for ``until``."""
         return any(e.stage == "held" and e.until == until for e in self._requests)
@@ -1464,6 +1499,8 @@ class Runtime:
         if self._called_model is not self.model:
             _ = await self._release(ModelResponseCompleted)
             return False
+        if isinstance(exc, RefusedError):
+            self._withhold_refused()
         # A request too long for the window is compaction's job: compact, and let
         # the gate call again, under the same breaker. Started here, not queued:
         # the gate would call the model first, for the compaction to cancel.
@@ -1814,8 +1851,16 @@ class Runtime:
         *,
         later: Sequence[RuntimeEvent],
     ) -> bool:
-        """Record the reply and start its calls; return whether ``later`` was put back, as a failure to start them may."""
+        """Record the reply and start its calls; return whether ``later`` was put back, as a refusal or a failure to start them may."""
         reply, refusals = self._take_reply(item)
+        # A vendor refuses in the stream as well as with an error. Taken in, the reply
+        # keeps its spend; ended as a refusal, the turn says why instead of going quiet.
+        if reply.stop_reason == "refusal":
+            refused = RefusedError(
+                "The model refused to answer:"
+                f" {reply.stop_details or 'no reason given'}",
+            )
+            return await self._on_model_response_error(refused, ended=None, later=later)
         try:
             await self._start_what_it_asked(reply, refusals)
         except Exception as exc:  # noqa: BLE001 -- The turn stops on it, as on a failed call.

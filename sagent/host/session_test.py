@@ -366,6 +366,11 @@ async def test_an_agent_here_and_the_caller_message_each_other(tmp_path: Path) -
             "seen",
             "reply",
         )
+        team.set_status("v", "Fixing the parser")
+        assert await _said(reader) == Peers(
+            labels=("w", "v"),
+            statuses={"v": "Fixing the parser"},
+        )
         team.send("v", "b", "hi")
         again = await _said(reader)
         assert isinstance(again, Note)
@@ -627,18 +632,32 @@ async def test_directory_withdrawal_preserves_private_routes_and_acknowledges_no
         assert note.id in relay.pending
         writer.write(
             encoded(Ack(id=note.id))
-            + encoded(Peers(labels=("peer#other",)))
+            + encoded(
+                Peers(labels=("peer#other",), statuses={"peer#other": "Renaming"}),
+            )
             + _call("first", agent="a", window="w", tool="Train"),
         )
         assert (await _result(reader)).id == "first"
         assert note.id not in relay.pending
         assert team.outside == ["caller", "peer#other"]
+        assert team.statuses == {"peer#other": "Renaming"}
+        # A peer that clears its status shows none; the directory never sets the
+        # status of an agent here, even one its label names.
+        team.set_status("kid", "Mine")
+        _ = await _said(reader)
+        writer.write(
+            encoded(Peers(labels=("peer#other", "kid"), statuses={"kid": "Forged"}))
+            + _call("cleared", agent="a", window="w", tool="Train"),
+        )
+        assert (await _result(reader)).id == "cleared"
+        assert team.statuses == {"kid": "Mine"}
         writer.write(
             encoded(Peers(labels=()))
             + _call("second", agent="a", window="w", tool="Train"),
         )
         assert (await _result(reader)).id == "second"
         assert team.outside == ["caller"]
+        assert team.statuses == {"kid": "Mine"}
 
 
 @pytest.mark.asyncio

@@ -142,6 +142,7 @@ _TOKEN = secrets.token_urlsafe(16)
             kind="tell",
         ),
         Peers(labels=("a_0", "a_1")),
+        Peers(labels=("a_0", "a_1"), statuses={"a_0": "Fixing the parser"}),
         Result(
             id="1",
             record=ToolMessage(
@@ -476,6 +477,7 @@ _RECORD: Final = {"py/object": "Ping"}
         (_HELLO, "version", {"py/path": "/1"}),
         (_RESULT, "id", {"py/b64": "AA=="}),
         (Peers(labels=("a",)), "public", {"py/tuple": [_RECORD]}),
+        (Peers(labels=("a",)), "statuses", {"a": _RECORD}),
     ],
 )
 def test_a_field_holding_what_its_type_is_not_is_refused(

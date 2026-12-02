@@ -133,6 +133,7 @@ __all__ = [
     "parsed_timestamp",
     "record_classes",
     "renamed_records",
+    "starts_agent",
     "stated_timestamp",
     "stored_names",
     "stored_plain",
@@ -660,7 +661,8 @@ class AgentSpawnResult:
     prompt: str | None = None
     model: str | None = None
     state: str | None = None
-    """``completed`` or ``failed``; ``running`` for a watcher just started."""
+    """``completed`` or ``failed``; ``running`` for a watcher just started;
+    ``killed`` for a descendant a kill ended."""
 
     tokens: int | None = None
     spend: TokenCost | None = None
@@ -1255,6 +1257,13 @@ def labeled_text(entry: UserMessage | AgentMessage) -> str:
     who = f"user {entry.sender}" if isinstance(entry, UserMessage) else entry.sender
     prefix = f"[from {who}]: "
     return text if text.startswith(prefix) else f"{prefix}{text}"
+
+
+# A kill rides the tool that spawns: ``AgentSpawn(kill=...)`` ends a child instead.
+# Every reader of a journal asks here, as none holds the tool to ask.
+def starts_agent(call: ToolCall) -> bool:
+    """Return whether ``call`` starts an agent: an ``AgentSpawn`` that kills none."""
+    return call.name == "AgentSpawn" and call.arguments.get("kill") in (None, "")
 
 
 def stated_timestamp(record: SessionRecord) -> str | None:

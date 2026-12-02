@@ -99,27 +99,31 @@ class AgentSend:
           context: The calling agent's state.
 
         Returns:
-          text: Such as ``Your agent label is 'Agent'. Active agents you can
-            message: reviewer``, then how to name another session's agent when
-            the team has a default relay; ``""`` outside a team.
+          text: Such as ``You: Agent#6cd7. Peers: reviewer (Fixing the parser)``:
+            the caller as other sessions name it, each agent it can reach with
+            what it says it is about, then how to name another session's agent
+            when the team has a default relay.
 
         """
         me = context.label
-        peers = me not in self.team or self.team.peer_messaging(me)
-        others = sorted(
-            label
-            for label in (*self.team, *self.team.outside)
+        team = self.team
+        peers = me not in team or team.peer_messaging(me)
+        others = [
+            f"{label} ({status})" if (status := team.statuses.get(label, "")) else label
+            for label in sorted((*team, *team.outside))
             if label != me and ("#" not in label or peers)
-        )
-        parent = self.team.above(me) if me in self.team else None
-        owed = self.team.owes(me)
+        ]
+        parent = team.above(me) if me in team else None
+        owed = team.owes(me)
         parts = [
-            f"Your agent label is {me!r}." if me else "",
+            f"You: {me}{f'#{team.session}' if team.session and peers else ''}."
+            if me
+            else "",
             f"Your parent is {parent!r}." if parent is not None else "",
-            f"Active agents you can message: {', '.join(others)}." if others else "",
+            f"Peers: {', '.join(others)}." if others else "",
             "Another session's agent is LABEL#SESSION: its label, then its session,"
             " as Agent#412."
-            if self.team.relay is not None and peers
+            if team.relay is not None and peers
             else "",
             "You owe a reply, by AgentSend, to: "
             + ", ".join(f"{c} ({what!r})" for c, what in owed.items())
@@ -162,7 +166,7 @@ class AgentSend:
         if not a.content.strip():
             raise ValueError("'content' is blank: write the message.")
         sender = context.label or "unknown"
-        to = a.to
+        to = self.team.local(a.to)
         started = ""
         if to == "parent":
             (to,) = self.team.resolve("parent", by=sender) or (None,)
