@@ -5,7 +5,7 @@ compactor, and directory, each overridable, and waits out a long rate limit
 when its parent does. It joins the team under its
 parent, so ``AgentSend`` reaches it and the depth cap holds. It runs its prompt
 to idle, whose last text is the spawn's result, then stays, its inbox open,
-until the team stops it; a message its parent sends it later is owed a reply.
+until the team kills it; a message its parent sends it later is owed a reply.
 
 Its events reach the parent's observers as ``ChildEvent``s, so the parent's
 screen shows its work; the call's ``AgentSpawnResult`` says what it used. What its
@@ -13,9 +13,10 @@ model calls cost is charged to its parent and each agent above, journaled, and
 held to their spend caps; it may spend no more than the least of them has left.
 
 A child of a parent with a journal file stands in that journal until it is
-stopped; ``resume`` starts such children again, each from its own
+killed; ``resume`` starts such children again, each from its own
 journal, when the parent's session is resumed. With ``watch``, the call starts
-the caller's watcher instead, ``prompt`` its first request.
+the caller's watcher instead, ``prompt`` its first request. With ``kill``, it
+kills a persistent descendant of the caller, and its children, as ``/kill`` does.
 
 Typical usage example:
 
@@ -68,6 +69,7 @@ from sagent.runtime import types
 from sagent.runtime.exceptions import describe
 from sagent.tools.agent_send import AgentSend
 from sagent.tools.agent_session import AgentSession
+from sagent.tools.agent_tool import target_agent
 from sagent.tools.display import ToolDisplay
 from sagent.tools.skill import Skill
 from sagent.tools.types import (
@@ -112,7 +114,7 @@ class AgentSpawn:
     class Arguments:
         """What the model passes."""
 
-        prompt: Annotated[str, "Self-contained instruction for the child."]
+        prompt: Annotated[str, "Self-contained instruction for the child."] = ""
         system: Annotated[
             str | None,
             "System prompt for the child; omit to inherit yours.",
@@ -169,6 +171,11 @@ class AgentSpawn:
             "Start your watcher instead of a child: prompt is its policy, its"
             " first request.",
         ] = False
+        kill: Annotated[
+            str,
+            "Kill this child or other descendant, and its children, instead of"
+            " spawning; given alone.",
+        ] = ""
 
     name = "AgentSpawn"
     description = (files(__package__) / "assets" / "agentspawn.md").read_text(
@@ -182,7 +189,19 @@ class AgentSpawn:
     display: ToolDisplay = field(default=ToolDisplay())
 
     def summary(self, arguments: Mapping[str, PlainTree]) -> str:
-        """Return ``AgentSpawn <label>: <first words>``."""
+        """Return how a call reads in the screen's list of calls.
+
+        Args:
+          arguments: What the model passed.
+
+        Returns:
+          summary: ``AgentSpawn <label>: <first words>``, or ``AgentSpawn kill
+            <label>``.
+
+        """
+        kill = str(arguments.get("kill") or "")
+        if kill:
+            return f"AgentSpawn kill {kill}"
         label = str(arguments.get("label") or "")
         prompt = " ".join(str(arguments.get("prompt", "")).split())
         head = f"AgentSpawn{f' {label}' if label else ''}"
@@ -234,7 +253,7 @@ class AgentSpawn:
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
     ) -> ToolStreamingResult[AgentSpawnResult, str, str]:
-        """Build the child, join it to the team, and run or start it.
+        """Build the child, join it to the team, and run or start it; or kill one.
 
         Args:
           context: The calling agent's state; its label names the parent.
@@ -243,14 +262,16 @@ class AgentSpawn:
         Returns:
           streaming_result: The child's last text, or why it failed; with ``watch``, the
             caller's new watcher, sent ``prompt`` as a request after the
-            ``watch`` skill. What the child says, and each call it makes, is
-            written as it works; the model reads only the reply.
+            ``watch`` skill; with ``kill``, the descendant killed. What the
+            child says, and each call it makes, is written as it works; the
+            model reads only the reply.
 
         Raises:
-          ValueError: The caller is in no team or may not spawn, a tool or
-            model is unknown, or the label is malformed, taken or reserved;
-            with ``watch``, the prompt is empty or the caller is no unwatched
-            root.
+          ValueError: The caller is in no team or may not spawn, the prompt is
+            empty, a tool or model is unknown, or the label is malformed, taken
+            or reserved; with ``watch``, the caller is no unwatched root; with
+            ``kill``, anything else is given too, or it names no persistent
+            descendant of the caller, or one already being killed.
 
         """
         stdout = Stream[str]()
@@ -263,6 +284,10 @@ class AgentSpawn:
         stdout: Stream[str],
     ) -> ToolOutput[AgentSpawnResult, str, str]:
         a = parse(arguments, AgentSpawn.Arguments)
+        if a.kill:
+            if a != AgentSpawn.Arguments(kill=a.kill):
+                raise ValueError("Give kill alone, or a prompt to spawn.")
+            return await self._kill(context, a.kill)
         parent_label = context.label
         parent = self._parent(parent_label)
         if a.watch:
@@ -280,6 +305,8 @@ class AgentSpawn:
                     state="running",
                 ),
             )
+        if not a.prompt.strip():
+            raise ValueError("A spawn needs a prompt.")
         if not self.team.can_spawn(parent_label):
             raise ValueError(
                 "Your depth cap is reached: you are a leaf and cannot spawn.",
@@ -332,6 +359,32 @@ class AgentSpawn:
             spec=spec,
         )
         return await self._run(child, label=label, parent=parent, a=a, stdout=stdout)
+
+    # Never the caller: its own kill would cancel this call, as its runtime quits,
+    # before the call could say so.
+    async def _kill(
+        self,
+        context: ToolContext,
+        name: str,
+    ) -> ToolOutput[AgentSpawnResult, str, str]:
+        """Kill the descendant ``name`` names, and its children; say so."""
+        label = target_agent(
+            self.team,
+            context=context,
+            name=self.name,
+            agent=name,
+        ).runtime.tool_context.label
+        if label == context.label:
+            raise ValueError("An agent cannot kill itself.")
+        await self.team.kill(label)
+        return ToolOutput(
+            stdout=(f"Killed {label}.",),
+            result=AgentSpawnResult(
+                agent_id=label,
+                agent_kind="persistent",
+                state="killed",
+            ),
+        )
 
     async def watch(
         self,
@@ -415,7 +468,7 @@ class AgentSpawn:
                 await agent.recall(self.team.catalog)
             await stack.enter_async_context(agent)
         except BaseException:
-            await self.team.stop(label)
+            await self.team.kill(label)
             await model.aclose()
             raise
         self.team.restore(label)
@@ -629,7 +682,7 @@ class AgentSpawn:
             # Its journal's standing records are read as it opens.
             self.team.restore(label)
         except BaseException:
-            await self.team.stop(label)
+            await self.team.kill(label)
             # The child never opened, so it will not close the model it owns.
             await model.aclose()
             raise

@@ -134,6 +134,20 @@ def test_a_busy_agent_lists_its_jobs_but_not_its_spawns() -> None:
     summary.assert_called_once_with({"on": "tests"})
 
 
+def test_a_kill_is_a_job_of_its_agent_s() -> None:
+    team = _team()
+    team.agents = {"Agent": team["Agent"]}
+    team["Agent"].runtime.jobs = {
+        "k1": SimpleNamespace(
+            call=ToolCall(call_id="k1", name="AgentSpawn", arguments={"kill": "kid"}),
+            elapsed_sec=3.0,
+            status="detached",
+        ),
+    }
+    _, job = rows(team, focused="Agent")
+    assert (job.text, job.state, job.call_id) == ("AgentSpawn", "detached", "k1")
+
+
 def test_a_job_whose_tool_is_gone_shows_its_name() -> None:
     team = _team()
     team.agents = {"Agent": team["Agent"]}
@@ -153,13 +167,13 @@ def test_the_cursor_row_is_reversed_and_long_text_is_cut() -> None:
         Row(label="a", branch="", text="a", state="idle", detail="$0.00"),
         Row(label="b", branch="└─ ", text="b" * 100, state="busy", detail="$1.00"),
     ]
-    lines = render(shown, cursor=1, note="stopping b")
+    lines = render(shown, cursor=1, note="killing b")
     styles = [part[0] for part in lines if part[1].strip()]
     texts = [part[1] for part in lines]
     assert styles == ["", "class:tree.selected", "class:tree.help"]
     assert texts[0] == f" {'a':<72}  idle         $0.00 "
     assert texts[2] == f" {'└─ ' + 'b' * 68}…  busy         $1.00 "
-    assert texts[-1].endswith("→ back · stopping b\n")
+    assert texts[-1].endswith("→ back · killing b\n")
 
 
 def test_short_rows_draw_at_least_32_wide_and_a_full_row_is_not_cut() -> None:
@@ -175,7 +189,7 @@ def test_short_rows_draw_at_least_32_wide_and_a_full_row_is_not_cut() -> None:
             ("", "\n"),
             ("", f" {'b' * 33}  idle               "),
             ("", "\n"),
-            ("class:tree.help", "\n ↑↓ move · Enter focus · Del stop · → back\n"),
+            ("class:tree.help", "\n ↑↓ move · Enter focus · Del kill · → back\n"),
         ],
     )
     first, *_ = render(
@@ -187,21 +201,21 @@ def test_short_rows_draw_at_least_32_wide_and_a_full_row_is_not_cut() -> None:
 
 def test_with_no_rows_only_the_keys_are_drawn() -> None:
     assert render([], cursor=0) == FormattedText(
-        [("class:tree.help", "\n ↑↓ move · Enter focus · Del stop · → back\n")],
+        [("class:tree.help", "\n ↑↓ move · Enter focus · Del kill · → back\n")],
     )
 
 
 @dataclass(slots=True, kw_only=True)
 class _FakeControls:
     team: _Team | None = None
-    stopped: list[str] = field(default_factory=list[str])
+    killed: list[str] = field(default_factory=list[str])
     cancelled: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
 
-    def stop(self, label: str) -> str:
-        self.stopped.append(label)
+    def kill(self, label: str) -> str:
+        self.killed.append(label)
         if self.team is not None:
             del self.team.agents[label]
-        return f"stopping {label}"
+        return f"killing {label}"
 
     def cancel(self, label: str, call_id: str) -> str:
         self.cancelled.append((label, call_id))
@@ -239,7 +253,7 @@ def test_the_cursor_starts_on_the_shown_agent_and_enter_picks(
     screen = tree._Screen(
         team=_team(),
         focused="kid",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, *keys).assert_called_once_with(result=picked)
@@ -250,7 +264,7 @@ def test_a_shown_agent_not_in_the_tree_starts_the_cursor_on_the_first_row() -> N
     screen = tree._Screen(
         team=_team(),
         focused="gone",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, "c-m").assert_called_once_with(result="Agent")
@@ -272,7 +286,7 @@ async def test_the_tree_takes_the_full_screen_with_the_cursor_hidden() -> None:
         patch.object(tree, "repaint_on_change", repaint),
     ):
         assert (
-            await pick(team, focused="kid", stop=controls.stop, cancel=controls.cancel)
+            await pick(team, focused="kid", kill=controls.kill, cancel=controls.cancel)
             == "kid"
         )
     options = application.call_args.kwargs
@@ -295,7 +309,7 @@ async def test_the_tree_takes_the_full_screen_with_the_cursor_hidden() -> None:
     )
     (delete,) = keys.get_bindings_for_keys(("delete",))
     delete.handler(MagicMock(spec=KeyPressEvent))
-    assert controls.stopped == ["grand"]
+    assert controls.killed == ["grand"]
     team["grand"].runtime.jobs = {
         "w1": SimpleNamespace(
             call=ToolCall(call_id="w1", name="Wait", arguments={}),
@@ -330,7 +344,7 @@ async def test_custom_theme_colors_reach_the_picker() -> None:
         await pick(
             _team(),
             focused="kid",
-            stop=controls.stop,
+            kill=controls.kill,
             cancel=controls.cancel,
             theme=theme,
         )
@@ -347,7 +361,7 @@ def test_a_tree_that_changes_while_shown_is_redrawn() -> None:
     screen = tree._Screen(
         team=team,
         focused="kid",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     before = screen.text()
@@ -364,14 +378,14 @@ def test_what_delete_did_is_said_and_the_cursor_falls_back_a_row() -> None:
     screen = tree._Screen(
         team=team,
         focused="other",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, "delete")
     drawn = screen.text()
     assert drawn[-3][0] == "class:tree.selected"
     assert "   └─ grand" in drawn[-3][1]
-    assert drawn[-1][1].endswith("→ back · stopping other\n")
+    assert drawn[-1][1].endswith("→ back · killing other\n")
 
 
 def test_a_lone_root_is_drawn_under_the_cursor() -> None:
@@ -381,23 +395,23 @@ def test_a_lone_root_is_drawn_under_the_cursor() -> None:
     screen = tree._Screen(
         team=team,
         focused="Agent",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     first, *_ = screen.text()
     assert first == ("class:tree.selected", f" {'● Agent':<32}  idle         $0.00 ")
 
 
-def test_delete_stops_the_agent_of_its_row() -> None:
+def test_delete_kills_the_agent_of_its_row() -> None:
     controls = _FakeControls()
     screen = tree._Screen(
         team=_team(),
         focused="kid",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, "down", "delete", "right").assert_called_once_with(result=None)
-    assert (controls.stopped, controls.cancelled) == (["grand"], [])
+    assert (controls.killed, controls.cancelled) == (["grand"], [])
 
 
 def test_delete_on_a_job_cancels_it() -> None:
@@ -413,11 +427,11 @@ def test_delete_on_a_job_cancels_it() -> None:
     screen = tree._Screen(
         team=team,
         focused="Agent",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, "down", "delete", "right").assert_called_once_with(result=None)
-    assert (controls.stopped, controls.cancelled) == ([], [("Agent", "w1")])
+    assert (controls.killed, controls.cancelled) == ([], [("Agent", "w1")])
 
 
 def test_when_the_last_row_leaves_the_cursor_falls_back_a_row() -> None:
@@ -426,11 +440,11 @@ def test_when_the_last_row_leaves_the_cursor_falls_back_a_row() -> None:
     screen = tree._Screen(
         team=team,
         focused="other",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, "delete", "c-m").assert_called_once_with(result="grand")
-    assert controls.stopped == ["other"]
+    assert controls.killed == ["other"]
 
 
 def test_with_every_agent_gone_enter_and_delete_do_nothing() -> None:
@@ -440,13 +454,13 @@ def test_with_every_agent_gone_enter_and_delete_do_nothing() -> None:
     screen = tree._Screen(
         team=team,
         focused="Agent",
-        stop=controls.stop,
+        kill=controls.kill,
         cancel=controls.cancel,
     )
     _press(screen, "delete", "delete", "c-m").assert_not_called()
-    assert screen.text() == render([], cursor=0, note="stopping Agent")
+    assert screen.text() == render([], cursor=0, note="killing Agent")
     _press(screen, "right").assert_called_once_with(result=None)
-    assert controls.stopped == ["Agent"]
+    assert controls.killed == ["Agent"]
 
 
 if __name__ == "__main__":

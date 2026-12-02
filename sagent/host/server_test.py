@@ -1642,14 +1642,18 @@ async def test_local_clients_discover_message_and_withdraw_without_tool_hosts(
     starting = AsyncMock()
     monkeypatch.setattr(server, "_start_host", starting)
 
-    server._relay(first, Peers(labels=("Agent",)))
+    fixing = Peers(labels=("Agent#s1",), statuses={"Agent#s1": "Fixing the parser"})
+    server._relay(
+        first,
+        Peers(labels=("Agent",), statuses={"Agent": "Fixing the parser"}),
+    )
     assert sent == [encoded(Peers(labels=()))]
-    assert other_sent == [encoded(Peers(labels=("Agent#s1",)))]
+    assert other_sent == [encoded(fixing)]
     sent.clear()
     other_sent.clear()
     server._relay(second, Peers(labels=("Agent",)))
     assert sent == [encoded(Peers(labels=("Agent#two",)))]
-    assert other_sent == [encoded(Peers(labels=("Agent#s1",)))]
+    assert other_sent == [encoded(fixing)]
     sent.clear()
     other_sent.clear()
     note = Note(
@@ -1674,7 +1678,7 @@ async def test_local_clients_discover_message_and_withdraw_without_tool_hosts(
     other_sent.clear()
     server._relay(second, Peers(labels=()))
     assert sent == [encoded(Peers(labels=()))]
-    assert other_sent == [encoded(Peers(labels=("Agent#s1",)))]
+    assert other_sent == [encoded(fixing)]
     sent.clear()
     server._relay(first, replace(note, id="blocked", content="blocked"))
     assert sent == [
@@ -1935,6 +1939,7 @@ async def test_hosted_notes_use_the_cross_session_router(
         host=other_host,
         writer=cast(asyncio.StreamWriter, Mock(write=other_sent.append)),
         labels=("recipient",),
+        statuses={"recipient": "Answering"},
         unacked={},
         seen_notes=set(),
     )
@@ -1946,8 +1951,11 @@ async def test_hosted_notes_use_the_cross_session_router(
         content="request",
         kind="ask",
     )
+    hosted = {"kid": "Hosting", "private": "Secret"}
     host.reader.feed_data(
-        encoded(Peers(labels=("kid", "private"), public=("kid", "forged")))
+        encoded(
+            Peers(labels=("kid", "private"), public=("kid", "forged"), statuses=hosted),
+        )
         + encoded(note)
         + encoded(Paused()),
     )
@@ -1958,11 +1966,15 @@ async def test_hosted_notes_use_the_cross_session_router(
     assert first.peers == ("kid", "private")
     assert first.public_peers == ("kid",)
     assert first.paused.is_set()
+    # A private agent's status, as its label, reaches only its own caller.
     assert other_sent == [
-        encoded(Peers(labels=("kid@host#s1",))),
+        encoded(Peers(labels=("kid@host#s1",), statuses={"kid@host#s1": "Hosting"})),
         encoded(replace(note, sender="kid@host#s1", recipient="recipient")),
     ]
-    assert await received(host.sent) == Peers(labels=("recipient#s2",))
+    assert await received(host.sent) == Peers(
+        labels=("recipient#s2",),
+        statuses={"recipient#s2": "Answering"},
+    )
     assert await received(host.sent) == Ack(id="n")
     other_sent.clear()
     reply = Note(
@@ -1997,8 +2009,8 @@ async def test_hosted_notes_use_the_cross_session_router(
     ]
     assert sent == [
         encoded(ToolsChanged(tools=first.digests(), peer_messaging=False)),
-        encoded(Peers(labels=("kid", "private"))),
-        encoded(Peers(labels=("kid", "private"))),
+        encoded(Peers(labels=("kid", "private"), statuses=hosted)),
+        encoded(Peers(labels=("kid", "private"), statuses=hosted)),
     ]
 
 
@@ -2177,6 +2189,8 @@ async def test_inherited_worker_socket_restores_calls_and_local_registrations(
     session.unacked["2"] = held
     session.labels = ("caller",)
     session.public_peers = ("kid",)
+    session.statuses = {"caller": "Calling"}
+    session.peer_statuses = {"kid": "Hosting"}
     local = host_server._Session(
         id="local",
         token_id="",
@@ -2329,6 +2343,8 @@ async def test_inherited_worker_socket_restores_calls_and_local_registrations(
     assert inherited.requested == ("Gate",)
     assert inherited.labels == ("caller",)
     assert inherited.public_peers == ("kid",)
+    assert inherited.statuses == {"caller": "Calling"}
+    assert inherited.peer_statuses == {"kid": "Hosting"}
     assert local_again.host is None
     assert local_again.labels == ("local-agent",)
     assert resumed == [encoded(Resume())]

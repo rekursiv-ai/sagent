@@ -128,7 +128,7 @@ Each built-in lives in its own module under `sagent.tools`, such as `sagent.tool
 | `PaperFetch` | Download paper PDFs. | `ids`. |
 | `Memory` | Save or forget a project memory, keeping `MEMORY.md` in step. | `action`, `name`; a save also `type`, `description`, `content`. |
 | `AgentSelf` | Inspect or patch yourself or a descendant. | Flat patch object; optional `agent` label or relation. |
-| `AgentSpawn` | Run child agents. | `prompt`; optional `system`, `provider`, `model`, `account`, reasoning settings, `tools`, `max_tool_call_rounds`, `max_depth`, `label`, `watch`. |
+| `AgentSpawn` | Run child agents, or kill one. | `prompt`; optional `system`, `provider`, `model`, `account`, reasoning settings, `tools`, `max_tool_call_rounds`, `max_depth`, `label`, `watch`. Or `kill` alone. |
 | `AgentSend` | Send to a live named agent inbox. | `to`, `content`; optional `delay`. |
 | `BackgroundTask` | Manage background tool jobs. | `operation=list|cancel|foreground`; optional `id`. |
 | `AgentSession` | List, read, search, queue prunes, compact, or clear an agent's context. | `action`; optional `agent`, `ids`, `records`, `text`, `reason`, `prompt`, `style`. |
@@ -240,11 +240,11 @@ Mutations and estimates reach self or descendants, including grandchildren.
 AgentSession list, read, and search may reach any agent in the team.
 `RemoteTool` remains the router for machine endpoints.
 
-`AgentSpawn` creates child agents. Children inherit the parent's model, settings, tools, system prompt, and directory, or override provider, model, account, effort, tools, max tool-call rounds, and max depth. A child runs its prompt to idle, returns its last text, then stays alive, receiving messages through `AgentSend`, until the team stops it.
+`AgentSpawn` creates child agents. Children inherit the parent's model, settings, tools, system prompt, and directory, or override provider, model, account, effort, tools, max tool-call rounds, and max depth. A child runs its prompt to idle, returns its last text, then stays alive, receiving messages through `AgentSend`, until it is killed: by its parent or another ancestor with `AgentSpawn(kill="<label>")`, or by the user with `/kill <label>`. Both go through `Team.kill`, which refuses a root and a child its spawner closes; a kill closes the child's own children first.
 
 A child with its parent's tools builds its system blocks from its parent's settings, so its first request reads the prefix the parent already cached -- unless what the blocks render changed since the parent last built them (its directory, an `AGENTS.md`, a saved memory). What differs per agent -- its spawn depth, its label, the agents it can message, a persistent child's reply rule -- is told as a reminder with its first turn and retold when it changes, never in the system blocks.
 
-A child of a parent with a journal file stands in that journal, with its own journal path, until it is stopped. Resuming the parent's session starts such children again, each from its own journal. Closing the session, as `Ctrl-D` / `/quit` does, leaves them standing. See [CLI](cli.md) for the slash target grammar.
+A child of a parent with a journal file stands in that journal, with its own journal path, until it is killed. Resuming the parent's session starts such children again, each from its own journal. Closing the session, as `Ctrl-D` / `/quit` does, leaves them standing. See [CLI](cli.md) for the slash target grammar.
 
 `AgentSend` sends text to a live named agent inbox, optionally after a delay.
 Every child, watcher, and resumed child receives it, even with `tools=[]` or

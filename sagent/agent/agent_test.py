@@ -1681,6 +1681,8 @@ async def test_each_turn_is_journaled_with_what_it_cost(tmp_path: Path) -> None:
         "cache_write_1h": 2,
         "cache_read": 1,
         "spend_usd": 0.25,
+        "stop_reason": "end_turn",
+        "stop_details": "",
     }
 
 
@@ -1785,6 +1787,8 @@ def test_appended_turn_restores_usage_and_request_measurement(tmp_path: Path) ->
             "cache_write_1h": 19,
             "cache_read": 23,
             "spend_usd": 0.25,
+            "stop_reason": "refusal",
+            "stop_details": "cyber: Blocked.",
             "agent": "worker",
         },
         measurement=measurement,
@@ -1802,7 +1806,10 @@ def test_appended_turn_restores_usage_and_request_measurement(tmp_path: Path) ->
         cache_read=23,
     )
     assert restored.spend == TokenCost(request=0.25)
-    assert restored.stop_reason == ""
+    assert (restored.stop_reason, restored.stop_details) == (
+        "refusal",
+        "cyber: Blocked.",
+    )
     assert restored.measurement is measurement
 
 

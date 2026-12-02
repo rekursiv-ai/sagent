@@ -6616,6 +6616,145 @@ async def test_a_reply_whose_calls_cannot_start_ends_once_and_stops_the_turn(
     assert "starting a reply's calls raised: no tool can start" in caplog.messages
 
 
+# A vendor refuses in the stream as well as with an error; either stops the turn.
+@pytest.mark.parametrize(
+    ("stop_details", "reason"),
+    [("cyber: Blocked.", "cyber: Blocked."), ("", "no reason given")],
+)
+@pytest.mark.asyncio
+async def test_a_refused_reply_stops_the_turn_saying_why(
+    stop_details: str,
+    reason: str,
+) -> None:
+    refused = reply(
+        "partial",
+        calls=[call("echo", "t1")],
+        stop_reason="refusal",
+        stop_details=stop_details,
+    )
+    async with Harness(refused, reply("after"), tools=[Gated()]) as h:
+        h.push(_user("go"))
+        await h.seen(_stopped)
+        await spin()
+        assert h.runtime.inbox.gate_armed
+        assert not h.runtime.running_tools
+    assert _endings(h.events) == ["started", "Succeeded", "idle:Failed"]
+    (idle,) = [e for e in h.events if isinstance(e, ModelIdle)]
+    assert isinstance(idle.outcome, Failed)
+    assert isinstance(idle.outcome.exception, RefusedError)
+    assert str(idle.outcome.exception) == f"The model refused to answer: {reason}"
+
+
+_REFUSALS = [
+    pytest.param(reply("partial", stop_reason="refusal"), id="in-the-stream"),
+    pytest.param(
+        RefusedError("Output blocked by content filtering policy"),
+        id="error",
+    ),
+]
+
+
+# A vendor answers the context it refused with the same refusal, so what it was asked
+# since the last answer leaves the context; what was answered before stays.
+@pytest.mark.parametrize("refused", _REFUSALS)
+@pytest.mark.asyncio
+async def test_a_refusal_withholds_what_was_asked_since_the_last_answer(
+    refused: Reply,
+) -> None:
+    async with Harness(reply("hi"), refused, reply("ok")) as h:
+        h.push(_user("hello"))
+        await h.seen(_answered)
+        h.push(_user("risky"))
+        await h.seen(_stopped)
+        h.push(_user("fine"))
+        await h.seen(_answered, 2)
+    asked = h.requests()[2].records
+    assert h.user_texts(2) == ["hello", "fine"]
+    assert [r.content for r in asked if isinstance(r, AssistantMessage)] == ["hi"]
+    assert h.texts() == ["hello", "hi", "fine", "ok"]
+    assert [r.strategy for r in h.runtime.tape if isinstance(r, ContextSplice)] == [
+        "withhold",
+    ]
+
+
+# Each refusal withholds its own input; the last one's splice absorbs the first's.
+@pytest.mark.asyncio
+async def test_refusals_in_a_row_each_withhold_what_they_were_asked() -> None:
+    refused = reply(stop_reason="refusal")
+    async with Harness(reply("hi"), refused, refused, reply("ok")) as h:
+        h.push(_user("hello"))
+        await h.seen(_answered)
+        h.push(_user("risky"))
+        await h.seen(_stopped)
+        h.push(_user("riskier"))
+        await h.seen(_stopped, 2)
+        h.push(_user("fine"))
+        await h.seen(_answered, 2)
+    assert h.user_texts(3) == ["hello", "fine"]
+
+
+# The output is shorter than the stub: what a vendor refused goes whatever its size.
+@pytest.mark.parametrize("refused", _REFUSALS)
+@pytest.mark.asyncio
+async def test_a_refusal_after_a_tool_result_withholds_the_result_and_keeps_its_call(
+    refused: Reply,
+) -> None:
+    async with Harness(
+        reply(calls=[call("echo", "t1")]),
+        refused,
+        reply("ok"),
+        tools=[Gated(output="ok")],
+    ) as h:
+        h.push(_user("go"))
+        await h.seen(_stopped)
+        h.push(_user("next"))
+        await h.seen(_answered)
+    assert h.user_texts(2) == ["go", "next"]
+    (result,) = h.results("t1")
+    assert result.text() == h.runtime.stubs.withheld
+    assert [_text(e) for e in h.history() if isinstance(e, Response)] == ["", "ok"]
+
+
+# The prune's splice shows the output pruned; the withhold absorbs it and replaces
+# that output with its own stub.
+@pytest.mark.asyncio
+async def test_a_refusal_withholds_an_output_pruned_while_the_model_was_asked() -> None:
+    h = Harness(tools=[Gated(output="x" * 200)])
+
+    def refuse(request: Request) -> Response:
+        del request
+        (at,) = [i for i, e in enumerate(h.history()) if isinstance(e, ToolMessage)]
+        h.runtime.drop([at])
+        raise RefusedError("Output blocked by content filtering policy")
+
+    h.provider.replies.extend([reply(calls=[call("echo", "t1")]), refuse])
+    async with h:
+        h.push(_user("go"))
+        await h.seen(_stopped)
+    (result,) = h.results("t1")
+    assert result.text() == h.runtime.stubs.withheld
+    assert [r.strategy for r in h.runtime.tape if isinstance(r, ContextSplice)] == [
+        "prune",
+        "withhold",
+    ]
+
+
+# A nudge is the harness's note, never withheld: a call it drove that was refused
+# leaves the context as it was.
+@pytest.mark.asyncio
+async def test_a_refused_call_a_nudge_drove_leaves_the_context_as_it_was() -> None:
+    refused = RefusedError("Output blocked by content filtering policy")
+    async with Harness(reply("hi"), refused) as h:
+        h.push(_user("hello"))
+        await h.seen(_answered)
+        h.push(SystemMessage(content="you owe a reply", subtype="nudge"))
+        await h.seen(_stopped)
+        before = h.history()
+        await spin()
+    assert h.history() == before
+    assert not any(isinstance(r, ContextSplice) for r in h.runtime.tape)
+
+
 @pytest.mark.asyncio
 async def test_what_came_with_a_reply_whose_calls_cannot_start_is_taken_after_it(
     monkeypatch: pytest.MonkeyPatch,

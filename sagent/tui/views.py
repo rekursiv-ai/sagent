@@ -16,9 +16,9 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING
 
 import asyncio
 import logging
@@ -39,7 +39,6 @@ if TYPE_CHECKING:
     from sagent.agent.team import Team
     from sagent.providers.types import ModelCatalog
     from sagent.runtime.types import RuntimeEvent
-    from sagent.tui.tree import Lineage
     from sagent.tui.types import Printer, ThinkingView
 else:
     from wrapt import lazy_import
@@ -77,7 +76,7 @@ class Views:
 
     Args:
       root: The session's agent, shown first; its session replays now.
-      team: The agents it may show; ``None`` for ``root`` alone.
+      team: The agents it may show, ``root`` among them.
       printer: Where the scrollback goes.
       catalog: Where each view's model settings find models.
       commands: Builds each view's commands.
@@ -90,7 +89,7 @@ class Views:
         self,
         root: Agent,
         *,
-        team: Team | None,
+        team: Team,
         printer: Printer,
         catalog: ModelCatalog,
         commands: Callable[..., Commands] = Commands,
@@ -112,20 +111,12 @@ class Views:
         self._thinking = printer.show_thinking
         self._screens: dict[str, _Screen] = {}
         self._joined: set[str] = set()
-        if team is not None:
-            team.to_user = self._to_user
+        team.to_user = self._to_user
         view = self._view(self._root_label, root)
         replay(root, view.scrollback)
         self.current = view
         self._show(view)
         self._adopt()
-
-    @property
-    def lineage(self) -> Lineage:
-        """The agents the tree lists: the team, or the root alone."""
-        return (
-            self.team if self.team is not None else _Alone(self._root_label, self._root)
-        )
 
     def toolbar(self) -> str:
         """Return the shown agent's status line."""
@@ -160,7 +151,7 @@ class Views:
           KeyError: No agent has ``label``.
 
         """
-        agent = self.lineage[label]
+        agent = self.team[label]
         if label == self.current.label and agent is self.current.agent:
             return
         self._hide(self.current)
@@ -176,7 +167,7 @@ class Views:
 
     def follow(self) -> None:
         """Drop the views of agents that left; show a gone agent's parent instead."""
-        lineage = self.lineage
+        lineage = self.team
         gone = [
             v
             for label, v in self._views.items()
@@ -186,6 +177,10 @@ class Views:
             del self._views[view.label]
             del self._screens[view.label]
             self._close(view)
+        # A screen goes with its agent, shown or not: one that takes its label later
+        # starts from its ancestors' choices, not the gone one's.
+        for label in [label for label in self._screens if label not in lineage]:
+            del self._screens[label]
         self._joined &= set(lineage)
         self._adopt()
         if self.current in gone:
@@ -230,24 +225,22 @@ class Views:
                     view.scrollback(event)
         self._show(view)
 
-    def stop(self, label: str) -> str:
-        """Stop the persistent agent ``label`` and its children; say what happened.
+    def kill(self, label: str) -> str:
+        """Kill the persistent agent ``label`` and its children; say what happened.
 
         Args:
           label: An agent of the team.
 
         Returns:
-          said: That it is stopping, or why it is not.
+          said: That it is being killed, or why it is not.
 
         """
-        if self.team is None or label not in self.team.persistent():
-            return (
-                f"{label} ends with /quit"
-                if label == self._root_label
-                else f"{label} is not a persistent agent"
-            )
-        self._track(asyncio.create_task(self.team.stop(label)))
-        return f"stopping {label}"
+        try:
+            killing = self.team.kill(label)
+        except ValueError as e:
+            return str(e)
+        self._track(asyncio.create_task(killing))
+        return f"killing {label}"
 
     def cancel(self, label: str, call_id: str) -> str:
         """Cancel the job ``call_id`` of ``label``; say what happened.
@@ -260,7 +253,7 @@ class Views:
           said: That it is cancelled, or that it already ended.
 
         """
-        job = self.lineage[label].runtime.jobs.get(call_id)
+        job = self.team[label].runtime.jobs.get(call_id)
         if job is None:
             return f"{call_id} already ended"
         job.cancel()
@@ -268,7 +261,7 @@ class Views:
 
     async def aclose(self) -> None:
         """Take every view off its runtime; wait for its commands and the stops."""
-        if self.team is not None and self.team.to_user == self._to_user:
+        if self.team.to_user == self._to_user:
             self.team.to_user = None
         self.release(show=False)  # pragma: no mutate[truthiness] -- Only truth is read.
         self._hide(self.current)
@@ -285,8 +278,6 @@ class Views:
     def _adopt(self) -> None:
         """Have each agent new to the team take up the settings its ancestors chose."""
         team = self.team
-        if team is None:
-            return
         root = self._views[self._root_label].commands
         for label in set(team) - self._joined:
             self._joined.add(label)
@@ -300,7 +291,7 @@ class Views:
     def _track(self, task: asyncio.Task[None]) -> None:
         """Keep ``task`` until it ends; print why, if it fails."""
         self._tasks.add(task)
-        task.add_done_callback(self._stopped)
+        task.add_done_callback(self._ended)
 
     def _view(self, label: str, agent: Agent) -> View:
         """Return a new view of ``agent``, its panes and status line on its runtime."""
@@ -316,7 +307,7 @@ class Views:
         view = View(
             agent=agent,
             label=label,
-            parent=self.team.parent(label) if self.team is not None else None,
+            parent=self.team.parent(label),
             panes=panes,
             deferred=Deferred(runtime, panes),
             status=status,
@@ -360,11 +351,11 @@ class Views:
         if view.status in observers:
             observers.remove(view.status)
 
-    def _stopped(self, task: asyncio.Task[None]) -> None:
-        """Forget a finished stop; print why it failed."""
+    def _ended(self, task: asyncio.Task[None]) -> None:
+        """Forget a finished task; print why it failed."""
         self._tasks.discard(task)
         if not task.cancelled() and (e := task.exception()) is not None:
-            logger.warning("stopping an agent failed", exc_info=e)
+            logger.warning("a task of the views failed", exc_info=e)
             self.printer.error(error_text(e), prose=True)
 
 
@@ -386,30 +377,3 @@ class _Screen:
         self._show = show
         if self._views.current.label == self._label:
             self._views.printer.show_thinking = show
-
-
-class _Alone(Mapping[str, "Agent"]):
-    """A lone agent, as the tree reads a team."""
-
-    def __init__(self, label: str, agent: Agent) -> None:
-        self._label = label
-        self._agent = agent
-
-    @override
-    def __getitem__(self, label: str) -> Agent:
-        if label != self._label:
-            raise KeyError(label)
-        return self._agent
-
-    @override
-    def __iter__(self) -> Iterator[str]:
-        return iter((self._label,))
-
-    @override
-    def __len__(self) -> int:
-        return 1
-
-    def parent(self, label: str) -> str | None:
-        """Return ``None``: a lone agent is a root."""
-        del label
-        return None

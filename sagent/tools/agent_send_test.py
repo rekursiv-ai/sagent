@@ -90,14 +90,52 @@ def test_the_summary_names_the_target_and_the_words(
 def test_the_reminder_names_the_caller_and_who_it_can_reach(tmp_path: Path) -> None:
     send = AgentSend(team=_team(tmp_path, "bob", "alice"))
 
-    assert send.reminder(_context(tmp_path)) == (
-        "Your agent label is 'Agent'. Active agents you can message: alice, bob."
+    assert send.reminder(_context(tmp_path)) == "You: Agent. Peers: alice, bob."
+    assert send.reminder(_context(tmp_path, label="")) == "Peers: Agent, alice, bob."
+    assert AgentSend(team=_team(tmp_path)).reminder(_context(tmp_path)) == "You: Agent."
+
+
+# Other sessions name this one's agents LABEL#SESSION; one that left peer messaging
+# is reached by none of them.
+def test_the_reminder_gives_the_caller_as_other_sessions_name_it(
+    tmp_path: Path,
+) -> None:
+    team = _team(tmp_path, "bob")
+    team.session = "6cd7"
+    send = AgentSend(team=team)
+    assert send.reminder(_context(tmp_path)) == "You: Agent#6cd7. Peers: bob."
+    team.set_peer_messaging("Agent", False)
+    assert send.reminder(_context(tmp_path)) == "You: Agent. Peers: bob."
+
+
+@pytest.mark.asyncio
+async def test_an_agent_named_as_other_sessions_name_it_is_sent_to_here(
+    tmp_path: Path,
+) -> None:
+    team, relay = _team(tmp_path, "bob"), _Relayed()
+    team.relay = relay
+    team.session = "6cd7"
+    result = await settled(
+        AgentSend(team=team).call(
+            _context(tmp_path),
+            {"to": "bob#6cd7", "content": "look at a.py"},
+        ),
     )
-    assert send.reminder(_context(tmp_path, label="")) == (
-        "Active agents you can message: Agent, alice, bob."
-    )
-    assert AgentSend(team=_team(tmp_path)).reminder(_context(tmp_path)) == (
-        "Your agent label is 'Agent'."
+    assert result.text() == "Delivered to bob."
+    assert relay.sent == []
+    assert _inbox(team, "bob") == [
+        AgentMessage(sender="Agent", recipient="bob", content="look at a.py"),
+    ]
+
+
+def test_the_reminder_says_what_each_agent_is_about(tmp_path: Path) -> None:
+    team, relay = _team(tmp_path, "bob"), _Relayed()
+    team.reach("lead#412", relay=relay)
+    team.set_status("bob", "Fixing the parser")
+    team.statuses["lead#412"] = "Renaming stop to kill"
+    team.set_status("Agent", "Reviewing")
+    assert AgentSend(team=team).reminder(_context(tmp_path)) == (
+        "You: Agent. Peers: bob (Fixing the parser), lead#412 (Renaming stop to kill)."
     )
 
 
@@ -127,9 +165,7 @@ async def test_an_agent_on_another_machine_is_listed_and_sent_to(
     team, relay = _team(tmp_path, "bob"), _Relayed()
     team.reach("worker", relay=relay)
     send = AgentSend(team=team)
-    assert send.reminder(_context(tmp_path)) == (
-        "Your agent label is 'Agent'. Active agents you can message: bob, worker."
-    )
+    assert send.reminder(_context(tmp_path)) == ("You: Agent. Peers: bob, worker.")
     said = await settled(
         send.call(_context(tmp_path), {"to": "worker", "content": "go"}),
     )
@@ -144,13 +180,9 @@ def test_another_session_s_linked_agent_is_listed_with_peer_messaging_on(
     team.reach("worker", relay=relay)
     team.reach("lead#412", relay=relay)
     send = AgentSend(team=team)
-    assert send.reminder(_context(tmp_path)) == (
-        "Your agent label is 'Agent'. Active agents you can message: lead#412, worker."
-    )
+    assert send.reminder(_context(tmp_path)) == ("You: Agent. Peers: lead#412, worker.")
     team.set_peer_messaging("Agent", False)
-    assert send.reminder(_context(tmp_path)) == (
-        "Your agent label is 'Agent'. Active agents you can message: worker."
-    )
+    assert send.reminder(_context(tmp_path)) == ("You: Agent. Peers: worker.")
 
 
 @pytest.mark.asyncio
@@ -208,11 +240,11 @@ async def test_another_session_s_agent_is_sent_to_now_or_later_and_never_listed(
     deliver(*args)
     assert now.text() == "Sent to lead#412; you are told if it does not arrive."
     assert send.reminder(_context(tmp_path)) == (
-        "Your agent label is 'Agent'. Another session's agent is LABEL#SESSION: its"
+        "You: Agent. Another session's agent is LABEL#SESSION: its"
         " label, then its session, as Agent#412."
     )
     team.set_peer_messaging("Agent", False)
-    assert send.reminder(_context(tmp_path)) == "Your agent label is 'Agent'."
+    assert send.reminder(_context(tmp_path)) == "You: Agent."
     assert relay.sent == [
         ("Agent", "lead#412", "status?", "ask"),
         ("Agent", "worker#415", "[delayed 1s] yes", "reply"),
@@ -225,9 +257,8 @@ def test_a_child_is_told_its_parent_and_whom_it_owes(tmp_path: Path) -> None:
     team.send("Agent", "helper", "check the parser please")
 
     assert send.reminder(_context(tmp_path, label="helper")) == (
-        "Your agent label is 'helper'. Your parent is 'Agent'. Active agents you"
-        " can message: Agent. You owe a reply, by AgentSend, to: Agent ('check the"
-        " parser please')."
+        "You: helper. Your parent is 'Agent'. Peers: Agent. You owe a reply, by"
+        " AgentSend, to: Agent ('check the parser please')."
     )
     assert "owe" not in send.reminder(_context(tmp_path))
 

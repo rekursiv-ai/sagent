@@ -1271,6 +1271,8 @@ def _journaled(entries: Iterable[types.ModelContextEvent]) -> list[SessionRecord
                     "cache_write_1h": tokens.cache_write_1h,
                     "cache_read": tokens.cache_read,
                     "spend_usd": spend.total,
+                    "stop_reason": entry.stop_reason,
+                    "stop_details": entry.stop_details,
                 },
                 measurement=entry.measurement,
             ),
@@ -1382,7 +1384,8 @@ def _response(
             TokenCount,
         ),
         spend=TokenCost(request=from_plain(info.get("spend_usd"), float, default=0.0)),
-        stop_reason="",
+        stop_reason=from_plain(info.get("stop_reason"), str, default=""),
+        stop_details=from_plain(info.get("stop_details"), str, default=""),
         measurement=usage.measurement if usage is not None else None,
     )
 

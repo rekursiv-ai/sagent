@@ -3,13 +3,13 @@
 ::
 
     Agent                  the root, joined by the front end
-    ├── Agent_0            a child; lives until stopped
+    ├── Agent_0            a child; lives until killed
     └── reviewer           a child named when spawned
         └── reviewer_0     its child
 
 Each agent's label is ``runtime.tool_context.label``, so a tool knows who
 called it. A persistent child is opened by the team and closed with it. One
-given a ``ChildSpec`` stands in its parent's journal until it is stopped, so a
+given a ``ChildSpec`` stands in its parent's journal until it is killed, so a
 resumed parent can start it again; closing the team, as a session ends, leaves
 it standing.
 
@@ -17,7 +17,7 @@ A message one agent sends another is a request, which the receiver owes a
 reply, unless the sender owed the receiver one: then it is that reply. An agent
 that goes idle owing replies is nudged, at every idle, until it replies by
 AgentSend; one with no AgentSend answers with that error. One that fails, is
-halted, cleared, or stopped answers for itself; a watcher it owes, whose feed
+halted, cleared, or killed answers for itself; a watcher it owes, whose feed
 tells it the failure, halt, or clear, is settled without that answer.
 
 A child that stops tells its parent ``[<label> is idle] <last text>``, unless
@@ -90,7 +90,7 @@ from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterator
+    from collections.abc import Callable, Collection, Coroutine, Iterator
 
     from treekle import PlainTree
 
@@ -181,6 +181,14 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Carries a message to ``label#session``, an agent of another session, that
         no member or outside member is labelled; ``None`` refuses one as unknown."""
 
+        self.session = ""
+        """What other sessions call this one: its agents are ``label#session`` there;
+        ``""`` until a link to them names it."""
+
+        self.statuses: dict[str, str] = {}
+        """What each agent says it is about, by label: a member's as ``set_status``
+        took it, an outside member's as its link told."""
+
         self._members: dict[str, _Member] = {}
         self._outside: dict[str, Relay] = {}
         self.changes: set[Callable[[], None]] = set()
@@ -199,6 +207,10 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         self.awaited: set[str] = set()
         """Children whose spawn waits on their run: its result tells the parent,
         so their idle does not."""
+
+        # Each agent a kill has begun to close and not finished: still a member, or
+        # gone but still closing.
+        self._killing: set[str] = set()
 
         # Whether the user has said anything yet; their first message wakes debtors.
         self._woken = False  # pragma: no mutate[truthiness] -- Only `if self._woken:` reads it, as a truth value.
@@ -228,6 +240,11 @@ class Team(Mapping[str, "Agent"], AsyncResource):
     def set_peer_messaging(self, label: str, enabled: bool) -> None:
         """Publish this agent's live participation choice."""
         self.choose(label, "peer-messaging", "on" if enabled else "off")
+
+    def set_status(self, label: str, status: str) -> None:
+        """Publish what the member ``label`` says it is about."""
+        self.statuses[label] = status
+        self._changed()
 
     def _changed(self) -> None:
         for changed in tuple(self.changes):
@@ -495,7 +512,24 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             for child in self.children(by):
                 below.extend([child, *self.resolve("descendants", by=child)])
             return below
+        name = self.local(name)
         return [name] if self._reachable(name) else []
+
+    def local(self, name: str) -> str:
+        """Return the member ``name`` is, as other sessions name it; else ``name``.
+
+        Args:
+          name: A label, or ``label#session`` as AgentSend's reminder gives one.
+
+        Returns:
+          label: The member's label when ``name`` names a member of this session;
+            ``name`` unchanged otherwise.
+
+        """
+        label, mark, session = name.rpartition("#")
+        if mark and self.session and session == self.session and label in self._members:
+            return label
+        return name
 
     def watch(self, watcher: str, watched: str, *, journal: str | None = None) -> None:
         """Make ``watcher`` the ``parent``, by name, of the root ``watched``.
@@ -702,7 +736,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
           label: The parent.
 
         Returns:
-          specs: Each child stood and not stopped, in the order it was stood; a
+          specs: Each child stood and not killed, in the order it was stood; a
             record that no longer reads is skipped.
 
         """
@@ -728,25 +762,48 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Return the labels of the persistent children, in the order they joined."""
         return [label for label, m in self._members.items() if m.closing is not None]
 
-    async def stop(self, label: str) -> None:
-        """Remove a persistent child and close it, its own children first.
+    # Refused as it is called, not as it is awaited: a front end runs the kill as a
+    # task, and says why it will not before it says it is killing.
+    def kill(self, label: str) -> Coroutine[object, object, None]:
+        """Return what removes a persistent child and closes it, its children first.
 
         Each one stood is withdrawn from its parent's journal: a resume does not
         start it again.
 
         Args:
-          label: Who stops.
+          label: Who is killed.
+
+        Returns:
+          killing: The kill, to await.
 
         Raises:
           KeyError: No agent has ``label``.
+          ValueError: ``label`` is a root, which ends with the session, or a
+            child its spawner closes; or it, or one below it, is being killed.
 
         """
-        await self._close(label, withdraw=True)
+        if label in self._killing:
+            raise ValueError(f"{label} is already being killed")
+        member = self._members[label]
+        if member.closing is None:
+            raise ValueError(
+                f"{label} ends with /quit"
+                if member.parent is None
+                else f"{label} is not a persistent agent",
+            )
+        # A second close of one below would close it twice, as the first awaits.
+        below = [label, *self.resolve("descendants", by=label)]
+        killing = next((each for each in below if each in self._killing), None)
+        if killing is not None:
+            raise ValueError(f"{killing} is already being killed")
+        self._killing.update(below)
+        return self._close(label, withdraw=True)
 
     @override
     async def aclose(self) -> None:
+        # One a kill is closing is that kill's to close.
         for label in reversed(self.persistent()):
-            if label in self._members:
+            if label in self._members and label not in self._killing:
                 try:
                     await self._close(label, withdraw=False)
                 except Exception:
@@ -754,21 +811,28 @@ class Team(Mapping[str, "Agent"], AsyncResource):
 
     async def _close(self, label: str, *, withdraw: bool) -> None:
         """Close ``label`` and its children; ``withdraw`` their standing records too."""
-        for child in self.children(label):
-            await self._close(child, withdraw=withdraw)
-        # A session's end leaves debts and watchers standing, for a resume.
-        if withdraw:
-            self.answer(label, f"[{label} stopped]")
-            watched = self.watched(label)
-            if watched is not None:
-                self._members[watched].agent.session.stand(_watch_key(label), None)
-        member = self._members[label]
-        _ = self.leave(label)
-        # An outside parent's journal, on its own machine, stands nothing for it.
-        if withdraw and member.closing is not None and member.parent in self._members:
-            self._members[member.parent].agent.session.stand(_key(label), None)
-        if member.closing is not None:
-            await member.closing.aclose()
+        try:
+            for child in self.children(label):
+                await self._close(child, withdraw=withdraw)
+            # A session's end leaves debts and watchers standing, for a resume.
+            if withdraw:
+                self.answer(label, f"[{label} killed]")
+                watched = self.watched(label)
+                if watched is not None:
+                    self._members[watched].agent.session.stand(_watch_key(label), None)
+            member = self._members[label]
+            _ = self.leave(label)
+            # An outside parent's journal, on its own machine, stands nothing for it.
+            if (
+                withdraw
+                and member.closing is not None
+                and member.parent in self._members
+            ):
+                self._members[member.parent].agent.session.stand(_key(label), None)
+            if member.closing is not None:
+                await member.closing.aclose()
+        finally:
+            self._killing.discard(label)
 
     def _forget(self, label: str) -> None:
         """Drop what ``label`` owed, what was owed it, and whom it watched."""
@@ -780,6 +844,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         }
         self.watching.pop(label, None)
         self.choices.pop(label, None)
+        self.statuses.pop(label, None)
         self.awaited.discard(label)
 
     def _request(self, debtor: str, *, creditor: str, content: str) -> None:

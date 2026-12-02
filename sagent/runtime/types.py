@@ -546,6 +546,7 @@ class Stubs:
     )
     cancelled: str = "[cancelled: tool killed before completion; no result will follow]"
     pruned: str = "[pruned: old tool output removed to keep the context small]"
+    withheld: str = "[withheld: the model's vendor refused to answer after this output]"
     background_prefix: str = "[Running in background: "
 
 

@@ -130,7 +130,7 @@ async def serve(
             elif isinstance(message, Note):
                 wire.receive(message)
             elif isinstance(message, Peers):
-                wire.peered(message.labels)
+                wire.peered(message)
             elif isinstance(message, Pause):
                 output.pause()
             elif isinstance(message, Resume):
@@ -216,12 +216,25 @@ class _Wire:
     _peers: tuple[str, ...] = ()
     pending: dict[str, Note] = field(default_factory=dict[str, Note])
 
-    def peered(self, labels: tuple[str, ...]) -> None:
-        """Replace the directory's cross-session routes, not the caller's own team."""
-        for label in set(self._peers) - set(labels):
+    def peered(self, peers: Peers) -> None:
+        """Replace the directory's cross-session routes and their statuses.
+
+        Args:
+          peers: The directory's agents of other sessions; the caller's own team,
+            and an agent here, keep their routes and statuses.
+
+        """
+        for label in set(self._peers) - set(peers.labels):
             self.team.unreach(label)
-        self._peers = labels
-        self.reach(labels)
+        self._peers = peers.labels
+        self.reach(peers.labels)
+        for label in peers.labels:
+            if label in self.team:
+                continue
+            if status := peers.statuses.get(label, ""):
+                self.team.statuses[label] = status
+            else:
+                _ = self.team.statuses.pop(label, None)
 
     def reach(self, labels: Iterable[str]) -> None:
         """Make each label of another machine's team, not one here, reachable."""
@@ -283,7 +296,15 @@ class _Wire:
         """Write ``Peers`` if the team's labels changed since last written."""
         labels = tuple(self.team)
         public = tuple(label for label in labels if self.team.peer_messaging(label))
-        peers = Peers(labels=labels, public=public if public != labels else None)
+        peers = Peers(
+            labels=labels,
+            public=public if public != labels else None,
+            statuses={
+                label: status
+                for label in labels
+                if (status := self.team.statuses.get(label, ""))
+            },
+        )
         if peers != self._told:
             self._told = peers
             self.writer.write(encoded(peers))

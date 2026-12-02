@@ -125,6 +125,7 @@ def team() -> MagicMock:
         __iter__=Mock(side_effect=lambda: iter(("Agent",))),
         __contains__=Mock(side_effect={"Agent"}.__contains__),
         changes=set(),
+        statuses={},
         peer_messaging=Mock(return_value=True),
     )
 
@@ -814,15 +815,33 @@ async def test_peer_updates_replace_presence_without_stealing_local_labels(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     team.__contains__ = Mock(side_effect={"Agent", "u@gpu1"}.__contains__)
+    held = {"u@gpu1": "Mine"}
+    team.statuses = held
     reach, withdraw = Mock(), Mock()
     team.reach, team.unreach = reach, withdraw
-    monkeypatch.setattr(
-        remote,
-        "received",
-        AsyncMock(side_effect=[Peers(labels=("u", "v")), Peers(labels=("v",)), None]),
+    told = iter(
+        [
+            Peers(labels=("u", "v"), statuses={"u": "Theirs", "v": "Renaming"}),
+            Peers(labels=("v",)),
+            None,
+        ],
     )
+    statuses: list[dict[str, str]] = []
+
+    async def receive(reader: asyncio.StreamReader) -> Peers | None:
+        del reader
+        statuses.append(dict(held))
+        return next(told)
+
+    monkeypatch.setattr(remote, "received", receive)
     with caplog.at_level(logging.WARNING, logger=remote.__name__):
         await endpoint._read(connection.reader, connection.writer)
+    # A local agent's status stands; a peer's goes when its daemon stops telling it.
+    assert statuses == [
+        {"u@gpu1": "Mine"},
+        {"u@gpu1": "Mine", "v@gpu1": "Renaming"},
+        {"u@gpu1": "Mine"},
+    ]
     assert reach.call_args_list == [
         call("v@gpu1", relay=endpoint),
         call("v@gpu1", relay=endpoint),
@@ -975,6 +994,9 @@ def test_sessions_name_each_endpoint_and_the_resumed_conversation(
     assert list(session.endpoints()) == ["gpu1", "gpu1-2", "local"]
     assert session.endpoints()["local"].where == "local"
     assert re.fullmatch(r"[0-9a-f]{32}", RemoteSession([]).session_id)
+    team = Team(catalog=ModelCatalog(factories={}))
+    named = RemoteSession([], journal=tmp_path / "6cd7" / "session.jsonl", team=team)
+    assert team.session == named.session_id == "6cd7"
 
 
 def test_reminders_report_changes_once_per_agent(
@@ -2299,10 +2321,15 @@ def test_peer_messaging_lists_only_the_agents_that_allow_it(
         return label == "a"
 
     team.peer_messaging = Mock(side_effect=allowed)
+    team.statuses = {"a": "Fixing the parser", "b": "Private"}
     endpoint._peer_messaging = True
     endpoint._writer = connection.writer
     endpoint.publish()
-    assert connection.lines == [encoded(Peers(labels=("a@laptop",)))]
+    assert connection.lines == [
+        encoded(
+            Peers(labels=("a@laptop",), statuses={"a@laptop": "Fixing the parser"})
+        ),
+    ]
 
 
 def test_a_session_with_no_client_names_this_machine() -> None:

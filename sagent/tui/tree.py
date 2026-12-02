@@ -9,13 +9,13 @@
      └─ Agent_0                       busy      $0.12
 
 ``●`` marks the agent the screen shows. Up and Down move the cursor, Enter
-picks the agent of its row, Right goes back unchanged, and Delete stops the
+picks the agent of its row, Right goes back unchanged, and Delete kills the
 agent of its row, or cancels its job. A spawn's job is left out: the child it
-started is its row.
+started is its row. A kill's job is its spawner's, as any other.
 
 Typical usage example:
 
-  label = await pick(team, focused="Agent", stop=views.stop)   # None: Right.
+  label = await pick(team, focused="Agent", kill=views.kill)   # None: Right.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 
+from sagent.journal.types import starts_agent
 from sagent.tui.prompt import repaint_on_change
 from sagent.tui.status import elapsed
 from sagent.tui.theme import load_theme
@@ -124,7 +125,7 @@ def render(shown: list[Row], *, cursor: int, note: str = "") -> FormattedText:
         head = head if len(head) <= width else f"{head[: width - 1]}…"
         line = f" {head:<{width}}  {row.state:<9} {row.detail:>8} "
         out.extend([("class:tree.selected" if i == cursor else "", line), ("", "\n")])
-    keys = "↑↓ move · Enter focus · Del stop · → back"
+    keys = "↑↓ move · Enter focus · Del kill · → back"
     out.append(("class:tree.help", f"\n {keys}{f' · {note}' if note else ''}\n"))
     return FormattedText(out)
 
@@ -133,7 +134,7 @@ async def pick(
     team: Lineage,
     *,
     focused: str,
-    stop: Callable[[str], str],
+    kill: Callable[[str], str],
     cancel: Callable[[str, str], str],
     theme: Theme | None = None,
 ) -> str | None:
@@ -144,7 +145,7 @@ async def pick(
     Args:
       team: The agents.
       focused: The agent the screen shows; the cursor starts on it.
-      stop: Called with an agent's label on Delete; returns what to say.
+      kill: Called with an agent's label on Delete; returns what to say.
       cancel: Called with a job's agent and call id on Delete; returns what to say.
       theme: Semantic styles; the original appearance when omitted.
 
@@ -152,7 +153,7 @@ async def pick(
       label: The agent picked with Enter; ``None`` for Right or Ctrl+C.
 
     """
-    screen = _Screen(team=team, focused=focused, stop=stop, cancel=cancel)
+    screen = _Screen(team=team, focused=focused, kill=kill, cancel=cancel)
     app: Application[str | None] = Application(
         layout=Layout(
             Window(FormattedTextControl(screen.text), always_hide_cursor=True),
@@ -174,7 +175,7 @@ class _Screen:
 
     team: Lineage
     focused: str
-    stop: Callable[[str], str]
+    kill: Callable[[str], str]
     cancel: Callable[[str, str], str]
     cursor: int = 0
     note: str = ""
@@ -248,7 +249,7 @@ class _Screen:
         if row is None:
             return
         self.note = (
-            self.cancel(row.label, row.call_id) if row.call_id else self.stop(row.label)
+            self.cancel(row.label, row.call_id) if row.call_id else self.kill(row.label)
         )
 
 
@@ -272,7 +273,7 @@ def _walk(
         jobs = [
             (call_id, job)
             for call_id, job in agent.runtime.jobs.items()
-            if job.call.name != "AgentSpawn"
+            if not starts_agent(job.call)
         ]
         out.append(
             Row(

@@ -86,6 +86,7 @@ from sagent.journal.types import (
     parsed_timestamp,
     record_classes,
     renamed_records,
+    starts_agent,
     stated_timestamp,
     stored_names,
     stored_plain,
@@ -488,6 +489,24 @@ def test_a_message_s_text_is_labeled_with_who_sent_it(
     labeled: str,
 ) -> None:
     assert labeled_text(entry) == labeled
+
+
+@pytest.mark.parametrize(
+    ("call", "starts"),
+    [
+        (ToolCall(call_id="s", name="AgentSpawn", arguments={"prompt": "go"}), True),
+        (ToolCall(call_id="s", name="AgentSpawn"), True),
+        (ToolCall(call_id="s", name="AgentSpawn", arguments={"kill": ""}), True),
+        (ToolCall(call_id="s", name="AgentSpawn", arguments={"kill": "kid"}), False),
+        (ToolCall(call_id="s", name="AgentSend", arguments={"to": "kid"}), False),
+    ],
+    ids=["spawn", "spawn-unread", "kill-empty", "kill", "another-tool"],
+)
+def test_only_an_agent_spawn_call_that_kills_nothing_starts_an_agent(
+    call: ToolCall,
+    starts: bool,
+) -> None:
+    assert starts_agent(call) is starts
 
 
 @pytest.mark.parametrize(

@@ -244,6 +244,9 @@ class Peers:
 
     labels: tuple[str, ...]
     public: tuple[str, ...] | None = None
+    statuses: Mapping[str, str] = field(default_factory=dict[str, str])
+    """What each of ``labels`` says it is about, as ``AgentSelf`` set it; one that
+    set none is not here."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

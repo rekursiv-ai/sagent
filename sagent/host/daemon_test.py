@@ -70,8 +70,10 @@ from sagent.lib.posix.sockets import socket_address
 from sagent.lib.userdirs import config_dir, state_dir
 from sagent.model.scripted import ScriptedProvider
 from sagent.providers.catalog import ModelCatalog
+from sagent.tools.agent_send import AgentSend
 from sagent.tools.read import Read
 from sagent.tools.remote import RemoteSession, SavedRemote, local_link, tls_link
+from sagent.tools.types import ToolContext
 
 
 if TYPE_CHECKING:
@@ -81,7 +83,7 @@ if TYPE_CHECKING:
     from treekle import PlainTree
 
     from sagent.host.server import _Session
-    from sagent.tools.types import ToolContext, ToolStreamingResult
+    from sagent.tools.types import ToolStreamingResult
 
 
 class _ExecError(BaseException):
@@ -572,6 +574,7 @@ async def test_upgrade_preserves_accepted_remote_work_without_replaying_it(
         _ = await control(dirs, DaemonControl(listen=("127.0.0.1:0",), tools=("Gate",)))
         (connection,) = await strings.add(dirs)
         a, b = _local_team("a"), _local_team("b")
+        b.set_status("b", "Fixing the parser")
         async with (
             RemoteSession(
                 [tls_link(SavedRemote(url=connection.url))],
@@ -623,12 +626,26 @@ async def test_upgrade_preserves_accepted_remote_work_without_replaying_it(
                     content="after upgrade",
                 ),
             ]
+            # What each agent says it is about crosses the daemon, and changes live.
+            async with asyncio.timeout(10):
+                await local.until(lambda _: a.statuses.get(peer) == "Fixing the parser")
+            b.set_status("b", "Reviewing")
+            async with asyncio.timeout(10):
+                await local.until(lambda _: a.statuses.get(peer) == "Reviewing")
+            context = ToolContext(cwd=tmp_path, label="a")
+            assert (
+                AgentSend(team=a)
+                .reminder(context)
+                .startswith(f"You: a#{local_a.session_id}. Peers: {peer} (Reviewing).")
+            )
             b.set_peer_messaging("b", False)
             async with asyncio.timeout(10):
                 await local.until(lambda _: peer not in a.outside)
+            assert peer not in a.statuses
             b.set_peer_messaging("b", True)
             async with asyncio.timeout(10):
                 await local.until(lambda _: peer in a.outside)
+            assert a.statuses[peer] == "Reviewing"
     finally:
         with contextlib.suppress(OSError):
             _ = await control(dirs, DaemonControl(stop=True))
@@ -1342,16 +1359,25 @@ class _FrameDecoder[T: Hello | Tools | Peers]:
         return deepcopy(cached) if isinstance(cached, Tools) else replace(cached)
 
 
+# Keyed by its fields: a ``Peers`` holds its statuses as a mapping, so it is no key.
+type _PeersKey = tuple[
+    tuple[str, ...],
+    tuple[str, ...] | None,
+    tuple[tuple[str, str], ...],
+]
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _PeerEncoder:
-    frames: dict[Peers, bytes] = field(default_factory=dict[Peers, bytes])
+    frames: dict[_PeersKey, bytes] = field(default_factory=dict[_PeersKey, bytes])
 
     def __call__(self, message: Message) -> bytes:
         if not isinstance(message, Peers):
             return encoded(message)
-        if message not in self.frames:
-            self.frames[message] = encoded(message)
-        return self.frames[message]
+        key = (message.labels, message.public, tuple(sorted(message.statuses.items())))
+        if key not in self.frames:
+            self.frames[key] = encoded(message)
+        return self.frames[key]
 
 
 @pytest.fixture
@@ -1413,6 +1439,7 @@ async def test_cached_frames_preserve_canonical_values_without_shared_mutation()
     for peers in (
         Peers(labels=("a",)),
         Peers(labels=("a",), public=()),
+        Peers(labels=("a",), statuses={"a": "Fixing the parser"}),
         Peers(labels=("b",)),
     ):
         assert encoder(peers) == encoded(peers)
@@ -1648,8 +1675,8 @@ async def test_reply_debts_survive_a_resumable_disconnect(
             published = asyncio.Event()
             peered = live._peered
 
-            def directory(labels: tuple[str, ...]) -> None:
-                peered(labels)
+            def directory(peers: Peers) -> None:
+                peered(peers)
                 published.set()
 
             monkeypatch.setattr(live, "_peered", directory)

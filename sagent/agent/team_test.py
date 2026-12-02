@@ -233,7 +233,7 @@ def test_a_depth_cap_holds_for_every_descendant(
 
 
 @pytest.mark.asyncio
-async def test_stopping_a_child_closes_its_children_first(tmp_path: Path) -> None:
+async def test_killing_a_child_closes_its_children_first(tmp_path: Path) -> None:
     team = _team()
     closed: list[str] = []
     _ = team.join(_member(tmp_path))
@@ -249,7 +249,7 @@ async def test_stopping_a_child_closes_its_children_first(tmp_path: Path) -> Non
     published: list[tuple[str, ...]] = []
     team.changes.add(lambda: published.append(tuple(team)))
 
-    await team.stop("a")
+    await team.kill("a")
 
     assert closed == ["a1", "a"]
     assert list(team) == ["Agent", "b"]
@@ -259,7 +259,110 @@ async def test_stopping_a_child_closes_its_children_first(tmp_path: Path) -> Non
         ("Agent", "b"),
     ]
     with pytest.raises(KeyError):
-        await team.stop("a")
+        await team.kill("a")
+
+
+@pytest.mark.parametrize(
+    ("label", "refusal"),
+    [
+        ("Agent", "Agent ends with /quit"),
+        ("oneshot", "oneshot is not a persistent agent"),
+    ],
+)
+def test_kill_refuses_the_root_and_a_child_its_spawner_closes_before_awaiting(
+    tmp_path: Path,
+    label: str,
+    refusal: str,
+) -> None:
+    """Refused as it is called, so a caller says why before it runs anything."""
+    team = _team()
+    closed: list[str] = []
+    _ = team.join(_member(tmp_path))
+    _ = team.join(_member(tmp_path), label="oneshot", parent="Agent")
+    _ = team.join(
+        _member(tmp_path),
+        label="kid",
+        parent="oneshot",
+        closing=_closing(closed, "kid"),
+    )
+
+    with pytest.raises(ValueError, match=rf"^{refusal}$"):
+        _ = team.kill(label)
+
+    assert list(team) == ["Agent", "oneshot", "kid"]
+    assert closed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("again", "refusal"),
+    [("a", "a is already being killed"), ("a1", "a1 is already being killed")],
+    ids=["itself", "its-child"],
+)
+async def test_an_agent_being_killed_is_refused_a_second_kill_until_it_is_gone(
+    tmp_path: Path,
+    again: str,
+    refusal: str,
+) -> None:
+    team = _team()
+    closed: list[str] = []
+    held = asyncio.Event()
+    _ = team.join(_member(tmp_path))
+    _ = team.join(
+        _member(tmp_path),
+        label="a",
+        parent="Agent",
+        closing=AsyncExitStack(),
+    )
+    stack = _closing(closed, "a1")
+    stack.push_async_callback(held.wait)
+    _ = team.join(_member(tmp_path), label="a1", parent="a", closing=stack)
+    killing = asyncio.create_task(team.kill("a"))
+    await asyncio.sleep(0)
+
+    with pytest.raises(ValueError, match=rf"^{refusal}$"):
+        _ = team.kill(again)
+
+    held.set()
+    await killing
+    assert (closed, list(team)) == (["a1"], ["Agent"])
+    _ = team.join(
+        _member(tmp_path),
+        label="a",
+        parent="Agent",
+        closing=AsyncExitStack(),
+    )
+    await team.kill("a")
+    assert list(team) == ["Agent"]
+
+
+@pytest.mark.asyncio
+async def test_a_kill_whose_descendant_is_being_killed_is_refused_and_marks_nothing(
+    tmp_path: Path,
+) -> None:
+    team = _team()
+    held = asyncio.Event()
+    _ = team.join(_member(tmp_path))
+    for label, parent in (("a", "Agent"), ("a1", "a")):
+        _ = team.join(
+            _member(tmp_path),
+            label=label,
+            parent=parent,
+            closing=AsyncExitStack(),
+        )
+    stack = AsyncExitStack()
+    stack.push_async_callback(held.wait)
+    _ = team.join(_member(tmp_path), label="a2", parent="a1", closing=stack)
+    killing = asyncio.create_task(team.kill("a1"))
+    await asyncio.sleep(0)
+
+    with pytest.raises(ValueError, match=r"^a1 is already being killed$"):
+        _ = team.kill("a")
+
+    held.set()
+    await killing
+    await team.kill("a")
+    assert list(team) == ["Agent"]
 
 
 @pytest.mark.asyncio
@@ -295,7 +398,7 @@ async def test_closing_the_team_closes_its_persistent_children_newest_first(
 
 
 @pytest.mark.asyncio
-async def test_a_child_stopped_while_the_team_closes_is_closed_once(
+async def test_a_child_killed_while_the_team_closes_is_closed_once(
     tmp_path: Path,
 ) -> None:
     closed: list[str] = []
@@ -307,9 +410,9 @@ async def test_a_child_stopped_while_the_team_closes_is_closed_once(
             parent="Agent",
             closing=_closing(closed, "a"),
         )
-        stopping = AsyncExitStack()
-        stopping.push_async_callback(team.stop, "a")
-        _ = team.join(_member(tmp_path), label="b", parent="Agent", closing=stopping)
+        killing = AsyncExitStack()
+        killing.push_async_callback(team.kill, "a")
+        _ = team.join(_member(tmp_path), label="b", parent="Agent", closing=killing)
 
     assert closed == ["a"]
     assert list(team) == ["Agent"]
@@ -332,7 +435,7 @@ def test_a_spec_is_for_a_persistent_child_only(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_persistent_childs_spec_stands_until_it_is_stopped(
+async def test_a_persistent_childs_spec_stands_until_it_is_killed(
     tmp_path: Path,
 ) -> None:
     team = _team()
@@ -359,7 +462,7 @@ async def test_a_persistent_childs_spec_stands_until_it_is_stopped(
     ]
     assert stand.call_args_list == expected
 
-    await team.stop("a")
+    await team.kill("a")
 
     assert stand.call_args_list == [*expected, mock.call("agent:a", None)]
 
@@ -520,6 +623,19 @@ def test_relations_resolve_from_who_asks(
     assert _family(tmp_path).resolve(name, by=by) == labels
 
 
+# The AgentSend reminder names an agent as other sessions do; every tool that takes
+# a label must take that name too.
+def test_a_member_named_as_other_sessions_name_it_resolves_to_its_label(
+    tmp_path: Path,
+) -> None:
+    team = _family(tmp_path)
+    assert team.resolve("a#s1", by="Agent") == []
+    team.session = "s1"
+    assert team.resolve("a#s1", by="Agent") == ["a"]
+    assert team.resolve("a#s2", by="Agent") == []
+    assert team.resolve("nobody#s1", by="Agent") == []
+
+
 def test_a_watcher_is_its_roots_parent_and_ancestor(tmp_path: Path) -> None:
     team = _family(tmp_path)
     _ = team.join(_agent(tmp_path), label="watcher")
@@ -639,7 +755,7 @@ def test_one_who_rejoins_under_a_leaver_s_label_takes_up_none_of_its_ties(
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_agent_tells_those_it_owes(tmp_path: Path) -> None:
+async def test_a_killed_agent_tells_those_it_owes(tmp_path: Path) -> None:
     team = _team()
     _ = team.join(_agent(tmp_path))
     _ = team.join(_agent(tmp_path), label="a", parent="Agent", closing=AsyncExitStack())
@@ -648,15 +764,15 @@ async def test_a_stopped_agent_tells_those_it_owes(tmp_path: Path) -> None:
     team.send("Agent", "a", "x")
     team.ask("a", "and you?")
 
-    await team.stop("a")
+    await team.kill("a")
 
-    assert shown == [("a", "[a stopped]")]
+    assert shown == [("a", "[a killed]")]
     (told,) = team["Agent"].runtime.inbox.drain_nowait()
-    assert told == AgentMessage(sender="a", recipient="Agent", content="[a stopped]")
+    assert told == AgentMessage(sender="a", recipient="Agent", content="[a killed]")
 
 
 @pytest.mark.asyncio
-async def test_a_child_stopped_with_its_parent_tells_those_it_owes(
+async def test_a_child_killed_with_its_parent_tells_those_it_owes(
     tmp_path: Path,
 ) -> None:
     team = _team()
@@ -670,9 +786,9 @@ async def test_a_child_stopped_with_its_parent_tells_those_it_owes(
         )
     team.send("Agent", "a1", "x")
 
-    await team.stop("a")
+    await team.kill("a")
 
-    assert _told(team["Agent"]) == [("a1", "[a1 stopped]")]
+    assert _told(team["Agent"]) == [("a1", "[a1 killed]")]
 
 
 def test_a_reply_owed_an_unwatched_user_is_dropped(tmp_path: Path) -> None:
@@ -1306,7 +1422,7 @@ def test_debts_stand_and_are_restored(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restricted", [False, True])
-async def test_a_watcher_stands_in_the_journal_it_watches_until_stopped(
+async def test_a_watcher_stands_in_the_journal_it_watches_until_killed(
     tmp_path: Path,
     restricted: bool,
 ) -> None:
@@ -1327,7 +1443,7 @@ async def test_a_watcher_stands_in_the_journal_it_watches_until_stopped(
     )
     stand.assert_called_once_with("watcher:watcher", stood)
 
-    await team.stop("watcher")
+    await team.kill("watcher")
 
     assert stand.call_args_list == [
         mock.call("watcher:watcher", stood),
@@ -2318,6 +2434,18 @@ def test_a_note_for_no_member_is_refused(tmp_path: Path) -> None:
     team, _ = _reaching(tmp_path, "far")
     with pytest.raises(ValueError, match="Unknown agent 'gone'"):
         team.receive(sender="far", recipient="gone", content="hi", kind="ask")
+
+
+# A status is published as peer messaging is: each listener hears of it at once.
+def test_a_status_is_published_and_forgotten_with_its_agent(tmp_path: Path) -> None:
+    team, _ = _reaching(tmp_path, "far#session")
+    changed: list[dict[str, str]] = []
+    team.changes.add(lambda: changed.append(dict(team.statuses)))
+    team.set_status("Agent", "Fixing the parser")
+    team.statuses["far#session"] = "Renaming stop"
+    team.unreach("far#session")
+    assert changed == [{"Agent": "Fixing the parser"}]
+    assert team.statuses == {"Agent": "Fixing the parser"}
 
 
 @pytest.mark.parametrize("kind", ["ask", "reply", "tell"])

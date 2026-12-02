@@ -747,6 +747,9 @@ def test_a_stub_never_lengthens_an_output() -> None:
         "[detached]\n[gone]",
         "ok",
     ]
+    assert _output_texts(
+        context.stubbed(entries, [1, 2], stub="[gone]", shorten_only=False),
+    ) == ["[detached]\n[gone]", "[gone]"]
 
 
 def test_a_stubbed_output_keeps_the_line_that_says_which_call_and_what_became_of_it() -> (

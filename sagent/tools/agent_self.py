@@ -210,6 +210,7 @@ class AgentSelf:
             lines.append(f"peer_messaging: {'on' if a.peer_messaging else 'off'}")
         if a.status is not None:
             agent.runtime.publish(types.SessionTitleChanged(title=a.status))
+            self.team.set_status(label, a.status)
             lines.append(f"status: {a.status}")
         if a.diagnostics:
             lines.extend(_diagnostics(agent, label=label))
