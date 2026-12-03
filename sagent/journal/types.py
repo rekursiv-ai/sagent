@@ -122,6 +122,7 @@ __all__ = [
     "WebSearchHit",
     "WebSearchResult",
     "WriteResult",
+    "apply_standing",
     "as_sent",
     "current_plain",
     "first_name",
@@ -1272,6 +1273,33 @@ def labeled_text(entry: UserMessage | AgentMessage) -> str:
     who = f"user {entry.sender}" if isinstance(entry, UserMessage) else entry.sender
     prefix = f"[from {who}]: "
     return text if text.startswith(prefix) else f"{prefix}{text}"
+
+
+# A standing record carries its key in its payload, as ``standing``; a ``withdrawn``
+# one under the same key ends it. Every reader of what a journal holds in force asks
+# here: the agent that resumes, and a host that restores its children.
+def apply_standing(
+    standing: dict[str, UncategorizedRecord],
+    record: SessionRecord,
+) -> None:
+    """Put ``record`` in force in ``standing`` if it stands, or withdraw its key.
+
+    Applied to a journal's records in order, it leaves what a resume holds in force.
+
+    Args:
+      standing: The records in force, by the key each stands under; changed in place.
+      record: The next record of a journal.
+
+    """
+    if not isinstance(record, UncategorizedRecord):
+        return
+    key = record.payload.get("standing")
+    if not isinstance(key, str):
+        return
+    if record.kind == "withdrawn":
+        standing.pop(key, None)
+    else:
+        standing[key] = record
 
 
 # A kill rides the tool that spawns: ``AgentSpawn(kill=...)`` ends a child instead.

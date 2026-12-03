@@ -50,6 +50,7 @@ from sagent.journal.types import (
     ToolMessage,
     UncategorizedRecord,
     UserMessage,
+    apply_standing,
     now_timestamp,
 )
 from sagent.model.cost import TokenCost, TokenCount
@@ -368,7 +369,7 @@ class Agent(AsyncResource):
         """
         standing: dict[str, UncategorizedRecord] = {}
         for record in self._session.journal:
-            _apply_standing(standing, record)
+            apply_standing(standing, record)
         stood = {
             key: {k: v for k, v in r.payload.items() if k != "standing"}
             for key, r in standing.items()
@@ -792,7 +793,7 @@ class RuntimeSession:
             else UncategorizedRecord(kind="withdrawn", payload={"standing": key})
         )
         self.journal.append(stored)
-        _apply_standing(self._standing, stored)
+        apply_standing(self._standing, stored)
 
     def standing(self) -> list[UncategorizedRecord]:
         """Return the records in force, each as ``stand`` was given it."""
@@ -824,7 +825,7 @@ class RuntimeSession:
                 window,
                 accounting=self._agent.runtime.token_accounting,
             ):
-                _apply_standing(self._standing, record)
+                apply_standing(self._standing, record)
             stood = {r.kind: r.payload for r in self.standing()}
             if "model" in stood:
                 self._memory = from_plain(stood["model"], ModelMemory)
@@ -1471,22 +1472,6 @@ def _counted(records: Iterable[SessionRecord]) -> tuple[int, int]:
         elif isinstance(record, ContextClear) and record.history:
             compactions += 1
     return turns, compactions
-
-
-def _apply_standing(
-    standing: dict[str, UncategorizedRecord],
-    record: SessionRecord,
-) -> None:
-    """Put ``record`` in force in ``standing`` if it stands, or withdraw its key."""
-    if not isinstance(record, UncategorizedRecord):
-        return
-    key = record.payload.get("standing")
-    if not isinstance(key, str):
-        return
-    if record.kind == "withdrawn":
-        standing.pop(key, None)
-    else:
-        standing[key] = record
 
 
 # A resume applies these in order: the results restated, by call and message, then
