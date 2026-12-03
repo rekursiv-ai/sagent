@@ -1,0 +1,23 @@
+services:
+  sagent:
+    build:
+      context: .
+      target: "${SAGENT_BUILD_TARGET:-runtime}"
+    init: true
+    environment:
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
+      MOONSHOT_API_KEY: "${MOONSHOT_API_KEY:-}"
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+      MINIMAX_API_KEY: "${MINIMAX_API_KEY:-}"
+    volumes:
+      - type: bind
+        source: "${SAGENT_WORKSPACE:-.}"
+        target: /workspace
+        bind:
+          create_host_path: false
+      - sagent-data:/var/lib/sagent
+
+volumes:
+  sagent-data:

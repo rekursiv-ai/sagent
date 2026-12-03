@@ -1,0 +1,14 @@
+**
+!.gitignore
+!LICENSE
+!README.md
+!pyproject.toml
+!uv.lock
+!sagent/
+!sagent/**
+**/.env
+**/.env.*
+**/.git
+**/.venv
+**/__pycache__
+**/.pytest_cache
