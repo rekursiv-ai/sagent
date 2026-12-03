@@ -7,8 +7,9 @@ One client session's tools, run as sagent on this machine runs them.
 
 A tool server starts one per client session, as ``python -m`` of this module,
 and speaks to it on a socket the host inherits as ``--fd``: ``Call``,
-``Cancel`` and ``Note`` in; ``Tools``, then each ``Progress``, ``Result``,
-``Note`` and ``Peers``, out. What a tool prints goes to stdout and stderr, never
+``Cancel``, ``Note``, ``Peers``, ``Ack``, ``Refused``, ``Pause`` and ``Resume``
+in; ``Tools``, then each ``Progress``, ``Result``, ``Note``, ``Peers`` and
+``Paused``, out. What a tool prints goes to stdout and stderr, never
 into the lines; each text item a call writes goes out as ``Progress``. Each
 client agent has its own working directory and seen files, as an agent here
 does; a new context window of it starts afresh. The socket's end
@@ -100,7 +101,9 @@ async def serve(
     Returns once ``reader`` ends, every call it left running cancelled.
 
     Args:
-      reader: The server's lines: ``Call``, ``Cancel`` and ``Note``.
+      reader: The server's lines: ``Call``, ``Cancel``, ``Note``, ``Peers`` (the
+        directory's agents, and the suffix it names the agents here by), ``Ack``,
+        ``Refused``, ``Pause`` and ``Resume``.
       writer: Where ``Tools``, then each ``Result``, ``Note`` and ``Peers``, go.
       tools: What is served, by name.
       new_context: A fresh state for the agent of a label: at home, no file seen.
@@ -215,13 +218,17 @@ class _Wire:
 
     _peers: tuple[str, ...] = ()
     pending: dict[str, Note] = field(default_factory=dict[str, Note])
+    suffix: str = ""
+    """What the directory last said it appends to a label here, as it names that
+    agent to other sessions; ``""`` while it names them nothing."""
 
     def peered(self, peers: Peers) -> None:
         """Replace the directory's cross-session routes and their statuses.
 
         Args:
-          peers: The directory's agents of other sessions; the caller's own team,
-            and an agent here, keep their routes and statuses.
+          peers: The directory's agents of other sessions, and how it names the
+            agents here; the caller's own team, and an agent here, keep their
+            routes and statuses.
 
         """
         for label in set(self._peers) - set(peers.labels):
@@ -229,12 +236,9 @@ class _Wire:
         self._peers = peers.labels
         self.reach(peers.labels)
         for label in peers.labels:
-            if label in self.team:
-                continue
-            if status := peers.statuses.get(label, ""):
-                self.team.statuses[label] = status
-            else:
-                _ = self.team.statuses.pop(label, None)
+            if label not in self.team:
+                self.team.set_status(label, peers.statuses.get(label, ""))
+        self.suffix = peers.suffix
 
     def reach(self, labels: Iterable[str]) -> None:
         """Make each label of another machine's team, not one here, reachable."""

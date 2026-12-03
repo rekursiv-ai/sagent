@@ -55,9 +55,10 @@ Typical usage example:
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import MappingProxyType
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, override
 
 import asyncio
@@ -90,7 +91,7 @@ from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Coroutine, Iterator
+    from collections.abc import Callable, Collection, Coroutine, Generator, Iterator
 
     from treekle import PlainTree
 
@@ -140,6 +141,14 @@ or news, owed nothing."""
 class Relay(Protocol):
     """Carries a message to an outside member, or to an agent of another session."""
 
+    @property
+    def suffix(self) -> str:
+        """Return what the far side appends to a member's label, as its agents name it.
+
+        ``""`` when the far side names the members nothing.
+        """
+        ...
+
     def send(
         self,
         *,
@@ -181,13 +190,8 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Carries a message to ``label#session``, an agent of another session, that
         no member or outside member is labelled; ``None`` refuses one as unknown."""
 
-        self.session = ""
-        """What other sessions call this one: its agents are ``label#session`` there;
-        ``""`` until a link to them names it."""
-
-        self.statuses: dict[str, str] = {}
-        """What each agent says it is about, by label: a member's as ``set_status``
-        took it, an outside member's as its link told."""
+        # What each agent says it is about, by label, as ``set_status`` took it.
+        self._statuses: dict[str, str] = {}
 
         self._members: dict[str, _Member] = {}
         self._outside: dict[str, Relay] = {}
@@ -197,16 +201,16 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         self._owed: dict[str, dict[str, str]] = {}
         # Who watches whom: the watched agent, then its watcher.
         self._watchers: dict[str, str] = {}
-        self.watching: dict[str, bool] = {}
-        """Whether each watcher is sent what its agent does, by the watcher's label."""
+        # Whether each watcher is sent what its agent does, by the watcher's label.
+        self._watching: dict[str, bool] = {}
 
         self.choices: dict[str, dict[str, str]] = {}
         """Each agent's own setting choices, as typed: label, setting, then value.
         A setting it has not chosen is its parent's, or the nearest ancestor's."""
 
-        self.awaited: set[str] = set()
-        """Children whose spawn waits on their run: its result tells the parent,
-        so their idle does not."""
+        # Children whose spawn waits on their run: its result tells the parent, so
+        # their idle does not.
+        self._awaited: set[str] = set()
 
         # Each agent a kill has begun to close and not finished: still a member, or
         # gone but still closing.
@@ -241,10 +245,28 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Publish this agent's live participation choice."""
         self.choose(label, "peer-messaging", "on" if enabled else "off")
 
+    @property
+    def statuses(self) -> Mapping[str, str]:
+        """Return what each agent says it is about, by label; one set none is not here."""
+        return MappingProxyType(self._statuses)
+
+    # Every reminder lists the statuses, so one is a single short line; a peer's is
+    # held as its link told it, and only a member's is published.
     def set_status(self, label: str, status: str) -> None:
-        """Publish what the member ``label`` says it is about."""
-        self.statuses[label] = status
-        self._changed()
+        """Hold what ``label`` says it is about, as one line; empty clears it.
+
+        Args:
+          label: A member, or an agent of another session as its link names it.
+          status: What it says; whitespace runs become one space, cut to 80.
+
+        """
+        line = " ".join(status.split())[:80]
+        if line:
+            self._statuses[label] = line
+        else:
+            _ = self._statuses.pop(label, None)
+        if label in self._members:
+            self._changed()
 
     def _changed(self) -> None:
         for changed in tuple(self.changes):
@@ -269,6 +291,11 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Forget the outside member ``label``, and what it owed or was owed."""
         if self._outside.pop(label, None) is not None:
             self._forget(label)
+
+    def unreach_through(self, relay: Relay) -> None:
+        """Forget every outside member ``relay`` reaches, however it was reached."""
+        for label in [x for x, r in self._outside.items() if r is relay]:
+            self.unreach(label)
 
     def receive(
         self,
@@ -519,17 +546,66 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Return the member ``name`` is, as other sessions name it; else ``name``.
 
         Args:
-          name: A label, or ``label#session`` as AgentSend's reminder gives one.
+          name: A label, or one of its ``names``, as AgentSend's reminder gives them.
 
         Returns:
           label: The member's label when ``name`` names a member of this session;
             ``name`` unchanged otherwise.
 
         """
-        label, mark, session = name.rpartition("#")
-        if mark and self.session and session == self.session and label in self._members:
-            return label
-        return name
+        if name in self._members:
+            return name
+        return next(
+            (
+                label
+                for tail in self._suffixes()
+                if name.endswith(tail)
+                and (label := name[: -len(tail)]) in self._members
+            ),
+            name,
+        )
+
+    def names(self, label: str) -> list[str]:
+        """Return what the peers reached call the member ``label``; its label for none."""
+        return sorted({label + tail for tail in self._suffixes()}) or [label]
+
+    # Read from the relays of the outside members reached now, never kept: a relay
+    # whose last peer is gone, or that stopped naming the agents here, names nothing.
+    def _suffixes(self) -> set[str]:
+        """Return what each relay of an outside member appends to a member's label."""
+        return {r.suffix for r in self._outside.values() if r.suffix}
+
+    def watching(self, watcher: str) -> bool:
+        """Return whether ``watcher`` is sent what the agent it watches does."""
+        return self._watching.get(watcher, False)
+
+    def set_watching(self, watcher: str, *, sent: bool) -> None:
+        """Send ``watcher`` what the agent it watches does, or stop.
+
+        Args:
+          watcher: An agent that watches another.
+          sent: Whether it is sent.
+
+        Raises:
+          ValueError: ``watcher`` watches no agent.
+
+        """
+        if watcher not in self._watching:
+            raise ValueError(f"{watcher!r} watches no agent.")
+        self._watching[watcher] = sent
+
+    def awaited(self, label: str) -> bool:
+        """Return whether a spawn waits on ``label``'s run, and so tells its parent."""
+        return label in self._awaited
+
+    @contextmanager
+    def awaiting(self, label: str) -> Generator[None]:
+        """Hold that a spawn waits on ``label``'s run, until the block ends."""
+        self._awaited.add(label)
+        try:
+            yield
+        finally:
+            self._awaited.discard(label)
 
     def watch(self, watcher: str, watched: str, *, journal: str | None = None) -> None:
         """Make ``watcher`` the ``parent``, by name, of the root ``watched``.
@@ -549,7 +625,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         if watched in self._watchers:
             raise ValueError(f"{watched!r} is watched by {self._watchers[watched]!r}.")
         self._watchers[watched] = watcher
-        self.watching[watcher] = True
+        self._watching[watcher] = True
         if journal is not None:
             tools = self[watcher].allowed
             self._members[watched].agent.session.stand(
@@ -842,10 +918,10 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         self._watchers = {
             w: by for w, by in self._watchers.items() if label not in (w, by)
         }
-        self.watching.pop(label, None)
+        self._watching.pop(label, None)
         self.choices.pop(label, None)
-        self.statuses.pop(label, None)
-        self.awaited.discard(label)
+        self._statuses.pop(label, None)
+        self._awaited.discard(label)
 
     def _request(self, debtor: str, *, creditor: str, content: str) -> None:
         """Book that ``debtor`` owes ``creditor`` a reply to ``content``."""
@@ -1049,7 +1125,7 @@ class _Dun:
         """Return the watcher whose feed tells it how this agent stopped; none if unwatched."""
         team = self.team
         watcher = team.above(self.label) if team.parent(self.label) is None else None
-        if watcher is None or not team.watching.get(watcher, False):
+        if watcher is None or not team.watching(watcher):
             return ()
         return (watcher,)
 
@@ -1064,7 +1140,7 @@ class _Dun:
         parent = self.team.parent(self.label)
         if parent is None or parent in owed:
             return
-        if spawn_tells and self.label in self.team.awaited:
+        if spawn_tells and self.team.awaited(self.label):
             return
         self.team.tell(self.label, parent, said)
 

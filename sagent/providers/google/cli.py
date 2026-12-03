@@ -1,9 +1,8 @@
 """Gemini through ``agy`` in headless stream-json mode, billed to the login it holds.
 
-``agy`` is only a way to reach the model; it runs no tool of its own. Each process
-runs a custom main agent whose instructions are our system prompt and which has
-none of ``agy``'s tools, in a home of its own that names our MCP server as its one
-tool server. Each turn is a ``user`` line on stdin; its words arrive as
+Each process runs a custom main agent whose instructions are our system prompt, in
+a home of its own that names our MCP server as its tool server; ``agy`` runs its
+MCP tools. Each turn is a ``user`` line on stdin; its words arrive as
 ``step_update`` lines, and a ``result`` line ends it. A tool call reaches our MCP
 server, which holds the call, and ``stream`` returns it as a ``ToolCall``. The
 next ``stream`` hands the caller's result to the held call and the same turn
@@ -29,7 +28,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, Final, override
 
 import asyncio
 import hashlib
@@ -54,7 +53,12 @@ from sagent.journal.types import (
     labeled_text,
 )
 from sagent.model.cost import TokenCount
-from sagent.model.exceptions import AuthError, DisconnectedError, RateLimitedError
+from sagent.model.exceptions import (
+    AuthError,
+    DisconnectedError,
+    RateLimitedError,
+    RefusedError,
+)
 from sagent.model.types import Response, TextChunk
 from sagent.providers import google
 from sagent.providers.cli_login import cli_sign_in
@@ -130,6 +134,47 @@ class GoogleCLI(HasModels, AsyncResource):
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.models())
+
+    async def available(self) -> frozenset[str]:
+        """Return the id of every model ``agy`` offers the login now, as it names them.
+
+        Asked of ``agy``'s ACP server, as a new session's models; no model is called.
+
+        Returns:
+          names: Each as ``--model`` takes it, the effort suffixed
+            (``gemini-4-neon-high``); agy's own agents and other vendors' models too.
+
+        Raises:
+          ValueError: ``agy`` refused the session, as with no login, or ended first.
+
+        """
+        pool = self.resources.process_pool("agy")
+        process = await pool.acquire(["agy", "acp"], env=os.environ, prestart=False)
+        try:
+            _ = await _acp(
+                process,
+                "initialize",
+                {"protocolVersion": 1, "clientCapabilities": {}},
+                asked=1,
+            )
+            session = await _acp(
+                process,
+                "session/new",
+                {"cwd": str(Path.cwd()), "mcpServers": []},
+                asked=2,
+            )
+        finally:
+            await pool.release(process)
+        offered = from_plain(
+            _object(session.get("models")).get("availableModels"),
+            list[dict[str, object]],
+            default=[],
+        )
+        return frozenset(
+            model_id
+            for model in offered
+            if isinstance(model_id := model.get("modelId"), str)
+        )
 
     async def login(self, *, headless: bool = False) -> None:
         """Sign in through ``agy``'s own sign-in, pasting the code its page shows.
@@ -842,7 +887,43 @@ def _failure(result: Mapping[str, object]) -> Exception:
             retry_after_sec=wire.reset_sec(lowered),
             limit=wire.quota_window(lowered),
         )
+    # `agy` retries a reply Gemini blocks, then ends the turn so; it names no
+    # ``finishReason`` the API path's ``stop_reason`` could read.
+    if "blocked by content safety filters" in lowered:
+        return RefusedError(error)
     return RuntimeError(f"agy: {error}")
+
+
+async def _acp(
+    process: Process,
+    method: str,
+    params: Mapping[str, object],
+    *,
+    asked: int,
+) -> dict[str, object]:
+    """Ask ``agy``'s ACP server ``method`` as request ``asked``; return its result."""
+    stdin, stdout = process.stdin, process.stdout
+    # The pool starts every process with pipes.
+    assert isinstance(stdin, asyncio.StreamWriter)
+    assert isinstance(stdout, asyncio.StreamReader)
+    sent = {"jsonrpc": "2.0", "id": asked, "method": method, "params": params}
+    stdin.write(json_dumps(sent).encode() + b"\n")
+    await stdin.drain()
+    async with asyncio.timeout(_ACP_SEC):
+        # Its notes come between; only the answer to ``asked`` is read.
+        while line := await stdout.readline():
+            message = _object(json_loads(line) if line.strip() else {})
+            if message.get("id") != asked:
+                continue
+            if "error" in message:
+                said = _object(message["error"]).get("message")
+                raise ValueError(f"agy acp {method}: {said}")
+            return _object(message.get("result"))
+    raise ValueError(f"agy acp ended before it answered {method}")
+
+
+_ACP_SEC: Final = 60.0
+"""How long ``agy``'s ACP server may take to answer one request."""
 
 
 def _object(value: object) -> dict[str, object]:

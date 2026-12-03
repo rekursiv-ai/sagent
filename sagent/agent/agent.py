@@ -16,7 +16,6 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path
@@ -29,6 +28,7 @@ import uuid
 from treekle import PlainTree, from_plain
 
 from sagent.agent.agents_md import AgentsMdConfig, Directives
+from sagent.agent.compaction.compactor import summary_parts
 from sagent.agent.environment import environment
 from sagent.journal.recording import RecordingJournal
 from sagent.journal.types import (
@@ -60,7 +60,12 @@ from sagent.runtime import types
 from sagent.runtime.context import resolve_context
 from sagent.runtime.exceptions import BudgetExhaustedError, RoundLimitError
 from sagent.runtime.runtime import Compactor, Pruning, Runtime, Sizing
-from sagent.runtime.tape import ContextSplice, ReferrableTapeEvent, parts_model_turns
+from sagent.runtime.tape import (
+    ContextSplice,
+    ReferrableTapeEvent,
+    SpliceEdits,
+    parts_model_turns,
+)
 from sagent.tools.types import Briefing, Reminding, Skipping, ToolContext
 from sagent.types import AsyncResource
 
@@ -838,7 +843,8 @@ class RuntimeSession:
         """Write what the runtime added since the last write.
 
         A result restated in place, as a prune stubs it, is written as a
-        ``restated`` record a resume applies; any other edit of earlier history,
+        ``restated`` record a resume applies, and the last messages and reply a
+        refusal hides as a ``withheld`` one; any other edit of earlier history,
         such as a compaction, writes the whole context again as a new window.
         Each splice is written against the context it changed, so what it hid
         is on disk before it, even taped in the same pass. A write that fails
@@ -899,27 +905,29 @@ class RuntimeSession:
                 (types.SessionCompactStarted, types.SessionCompactCompleted),
             )
         ]
-        if not any(isinstance(record, ContextSplice) for record in added):
+        splices = [record for record in added if isinstance(record, ContextSplice)]
+        if not splices:
             self.journal.append(*_journaled(entries))
             self._lines.extend(_records(entries))
             return
         current = _records(resolve_context(tape).messages)
-        grown = _grown(self._lines, current)
-        if grown is None:
+        n = len(self._lines)
+        # A splice that says what it changed is written as that. One that says
+        # nothing appends what it added, when everything before stood as it was, as
+        # a note does; otherwise, as a compaction, it starts the window over.
+        said = [splice.edits for splice in splices if splice.edits is not None]
+        if len(said) == len(splices):
+            for edits in said:
+                self.journal.append(*_edited(edits))
+            self.journal.append(*_journaled(entries))
+        elif current[:n] == self._lines:
+            self.journal.append(
+                *current[n:],
+                *(r for r in _journaled(entries) if isinstance(r, TokenUsage)),
+            )
+        else:
             self._start(history=tuple(current))
             return
-        restated, added_records = grown
-        if restated:
-            self.journal.append(
-                UncategorizedRecord(
-                    kind="restated",
-                    payload={"messages": [list(each) for each in restated]},
-                ),
-            )
-        self.journal.append(
-            *added_records,
-            *(r for r in _journaled(entries) if isinstance(r, TokenUsage)),
-        )
         self._lines = current
 
     def _start(self, *, history: tuple[SessionRecord, ...] = ()) -> None:
@@ -1334,7 +1342,10 @@ def _entries(records: Iterable[SessionRecord]) -> list[types.ModelContextEvent]:
         priced = False  # pragma: no mutate[truthiness] -- Only truth is read.
         if isinstance(record, ToolMessage):
             calling.discard(record.call_id)
-        elif isinstance(record, UserMessage | AgentMessage) and not calling:
+        elif (
+            isinstance(record, UserMessage | AgentMessage)
+            or (isinstance(record, ContextCompaction) and parts_model_turns(record))
+        ) and not calling:
             entries.extend(_reply_entries(turn, held, usage=usage))
             turn.clear()
             held.clear()
@@ -1390,15 +1401,53 @@ def _response(
     )
 
 
+# A compaction wrote its window's start as the ``ContextClear``'s history; an old log
+# ``journal.legacy_journal`` upgraded, as the records after one marked converted.
 def _flatten(records: Iterable[SessionRecord]) -> Iterator[SessionRecord]:
     """Yield ``records``, a ``ContextClear`` replaced by its summary and history."""
+    # Whether the next user message opens an upgraded old log's window.
+    opening = False
     for record in records:
         if isinstance(record, ContextClear):
             if record.summary is not None:
-                yield UserMessage(content=record.summary)
-            yield from _flatten(record.history)
+                yield ContextCompaction(summary=record.summary)
+            yield from _summarized(_flatten(record.history))
+            opening = "converted_from" in record.extra
+        elif opening and isinstance(record, UserMessage):
+            opening = False
+            yield from _summarized((record,))
         else:
             yield record
+
+
+# An older sagent wrote its summary as a user message, merged with its neighbors; its
+# attachments were the user's turn's, or the kept head's when there is none.
+def _summarized(history: Iterable[SessionRecord]) -> Iterator[SessionRecord]:
+    """Yield a window's ``history``, the summary an older sagent wrote split out."""
+    found = False
+    for entry in history:
+        parts = (
+            summary_parts(entry.content or "")
+            if isinstance(entry, UserMessage) and not found
+            else None
+        )
+        if parts is None:
+            yield entry
+            continue
+        assert isinstance(entry, UserMessage)
+        found = True
+        before, summary, after = parts
+        tail = bool(after) or (bool(entry.attachments) and not before)
+        if before:
+            yield replace(
+                entry,
+                content=before,
+                attachments=() if tail else entry.attachments,
+                extra={},
+            )
+        yield ContextCompaction(summary=summary, extra=entry.extra)
+        if tail:
+            yield replace(entry, content=after, extra={})
 
 
 def _restored(
@@ -1440,33 +1489,29 @@ def _apply_standing(
         standing[key] = record
 
 
-# A splice that leaves the history before it as it was, such as an empty note, or
-# only restates results in place, as a prune does, appends; anything else rewrites
-# the window.
-# Returns ``None`` when ``current`` changes ``lines`` any other way.
-def _grown(
-    lines: Sequence[SessionRecord],
-    current: Sequence[SessionRecord],
-) -> tuple[list[tuple[str, int, str]], list[SessionRecord]] | None:
-    """Return each result ``current`` restates, by call and message, and what it adds."""
-    n = len(lines)
-    if len(current) < n:
-        return None
-    restated: list[tuple[str, int, str]] = []
-    told = Counter[str]()
-    for old, new in zip(lines, current, strict=False):
-        if isinstance(old, ToolMessage):
-            told[old.call_id] += 1
-        if old == new:
-            continue
-        if not (
-            isinstance(old, ToolMessage)
-            and isinstance(new, ToolMessage)
-            and new == old.restated(new.text())
-        ):
-            return None
-        restated.append((old.call_id, told[old.call_id] - 1, new.text()))
-    return restated, list(current[n:])
+# A resume applies these in order: the results restated, by call and message, then
+# the last user-side messages and reply records hidden, counted from the end.
+def _edited(edits: SpliceEdits) -> list[UncategorizedRecord]:
+    """Return the journal's records of what a splice says it changed."""
+    records: list[UncategorizedRecord] = []
+    if edits.restated:
+        records.append(
+            UncategorizedRecord(
+                kind="restated",
+                payload={"messages": [list(each) for each in edits.restated]},
+            ),
+        )
+    if edits.hidden_messages or edits.hidden_reply:
+        records.append(
+            UncategorizedRecord(
+                kind="withheld",
+                payload={
+                    "messages": edits.hidden_messages,
+                    "reply": edits.hidden_reply,
+                },
+            ),
+        )
+    return records
 
 
 # A journal from before long calls told their news as results held a wake as a note
@@ -1505,6 +1550,21 @@ def _restated(records: Iterable[SessionRecord]) -> list[SessionRecord]:
     # The id each result of ``out`` was written under; ``None`` for any other record.
     written: list[str | None] = []
     for record in _flatten(records):
+        if isinstance(record, UncategorizedRecord) and record.kind == "withheld":
+            for kind, count in (
+                (
+                    UserMessage | AgentMessage,
+                    from_plain(record.payload.get("messages"), int, default=0),
+                ),
+                (
+                    AssistantMessage | Thinking | ToolCall,
+                    from_plain(record.payload.get("reply"), int, default=0),
+                ),
+            ):
+                hidden = [i for i, r in enumerate(out) if isinstance(r, kind)]
+                for i in reversed(hidden[len(hidden) - count :]):
+                    del out[i], written[i]
+            continue
         if not (isinstance(record, UncategorizedRecord) and record.kind == "restated"):
             if (today := _as_today(record)) is not None:
                 out.append(today)

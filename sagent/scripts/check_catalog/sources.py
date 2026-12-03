@@ -12,7 +12,7 @@ Typical usage example:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Literal
@@ -44,6 +44,7 @@ __all__ = [
     "Status",
     "check_anthropic",
     "check_google",
+    "check_google_cli",
     "check_openai",
     "waivers",
 ]
@@ -428,6 +429,57 @@ def check_google(table: ModelTable, *, fetch: Fetch, today: date) -> list[Findin
     )
 
 
+def check_google_cli(table: ModelTable, *, listed: Collection[str]) -> list[Finding]:
+    """Return what ``agy`` offers beside the ``google-cli`` section's roles and rows.
+
+    The section serves every catalogued model, and one ``agy`` does not offer fails
+    with its own error; a role must name one it offers, or the role always fails.
+
+    Args:
+      table: The ``google-cli`` section's rows.
+      listed: What ``agy`` offers now, as ``GoogleCLI.available`` returns it:
+        ``gemini-4-neon-high`` is Neon at high.
+
+    Returns:
+      findings: Each role's model, offered or not; each offered row's effort
+        levels; and each Gemini model offered that the catalog lacks.
+
+    """
+    url = "agy acp"
+    ladder: tuple[ThinkingEffort, ...] = literal_members(ThinkingEffort)
+
+    def offered(row: ModelCapability) -> frozenset[ThinkingEffort]:
+        return frozenset(e for e in ladder if f"{row.wire_model_id}-{e}" in listed)
+
+    findings = [
+        Finding(
+            provider="google-cli",
+            model_id=table[role].model_id,
+            field=f"roles.{role}",
+            catalog="offered",
+            source="offered" if offered(table[role]) else "unoffered",
+            url=url,
+        )
+        for role in sorted(table.roles)
+    ]
+    for row in table.rows:
+        if levels := offered(row):
+            findings += _findings(
+                "google-cli",
+                row,
+                url=url,
+                facts={"thinking_effort": (row.thinking_effort, levels)},
+            )
+    served = {row.wire_model_id for row in table.rows}
+    gemini = {
+        head if last in ladder else name
+        for name in listed
+        if name.startswith("gemini-")
+        for head, _, last in (name.rpartition("-"),)
+    }
+    return findings + _uncatalogued("google-cli", gemini - served, url=url)
+
+
 def waivers() -> Mapping[tuple[str, str, str], str]:
     """Return the facts each catalog departs from on purpose, with the reason.
 
@@ -469,6 +521,17 @@ def waivers() -> Mapping[tuple[str, str, str], str]:
             ("google", "gemini-robotics-er-2-preview", "catalogued"): (
                 "an embodied-reasoning model for robots, not a chat model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
             ),
+            # agy's own agents, each over a Gemini model, not models of their own.
+            **{
+                ("google-cli", agent, "catalogued"): (
+                    "agy's orchestrator agent, not a model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
+                )
+                for agent in (
+                    "gemini-pro-orchestrator",
+                    "gemini-pro-orchestrator-neon",
+                    "gemini-pro-orchestrator-argon",
+                )
+            },
             ("anthropic", "fable-5.2", "thinking_effort_default"): claude_code,
             ("anthropic", "sonnet-5.5", "thinking_effort_default"): claude_code,
             ("anthropic", "opus-4.7", "thinking_effort_default"): claude_code,

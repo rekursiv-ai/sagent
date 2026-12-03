@@ -1000,6 +1000,18 @@ def test_a_leading_note_does_not_merge() -> None:
     assert coalesce_roles((note, _user("a"))) == (note, _user("a"))
 
 
+def test_only_a_nonempty_local_summary_parts_model_turns() -> None:
+    assert tape.parts_model_turns(ContextCompaction(summary="recap"))
+    assert not tape.parts_model_turns(ContextCompaction())
+    assert not tape.parts_model_turns(
+        ContextCompaction(
+            provider="anthropic",
+            summary="recap",
+            block={"content": "recap"},
+        ),
+    )
+
+
 def test_a_tool_result_blocks_a_model_turn_merge() -> None:
     replacement = (
         reply("a"),

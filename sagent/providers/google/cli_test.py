@@ -37,7 +37,12 @@ from sagent.journal.types import (
     UserMessage,
 )
 from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
-from sagent.model.exceptions import AuthError, DisconnectedError, RateLimitedError
+from sagent.model.exceptions import (
+    AuthError,
+    DisconnectedError,
+    RateLimitedError,
+    RefusedError,
+)
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers import cli_login
 from sagent.providers.google import cli
@@ -127,6 +132,62 @@ async def test_a_refused_sign_in_says_what_agy_said_last(
     monkeypatch.setattr(cli_login, "read_login_input", AsyncMock(return_value="c"))
     with pytest.raises(AuthError, match=r"^agy sign-in failed: bad code$"):
         await GoogleCLI(resources=Mock()).login(headless=True)
+
+
+_ACP_HELLO = '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+
+
+# As agy 1.5.22's ACP server answers a new session, past its notes.
+@pytest.mark.asyncio
+async def test_available_is_what_agy_offers_a_new_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    models = (
+        '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","models":{"availableModels":'
+        '[{"modelId":"gemini-4-neon-high","name":"Gemini 4 Neon (High)"},'
+        '{"modelId":"claude-opus-5-5-low","name":"Claude Opus 5.5 (Low)"}]}}}'
+    )
+    note = '{"jsonrpc":"2.0","method":"session/update","params":{}}'
+    agy = tmp_path / "agy"
+    agy.write_text(
+        f"#!/bin/sh\nread a\necho '{_ACP_HELLO}'\nread b\necho '{note}'\n"
+        f"echo '{models}'\nsleep 30\n",
+    )
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    async with GoogleCLI() as provider:
+        assert await provider.available() == {
+            "gemini-4-neon-high",
+            "claude-opus-5-5-low",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "match"),
+    [
+        (
+            '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"sign in"}}',
+            r"^agy acp session/new: sign in$",
+        ),
+        ("", r"^agy acp ended before it answered session/new$"),
+    ],
+    ids=["refused", "gone"],
+)
+async def test_available_says_why_agy_listed_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+    match: str,
+) -> None:
+    agy = tmp_path / "agy"
+    agy.write_text(f"#!/bin/sh\nread a\necho '{_ACP_HELLO}'\nread b\necho '{answer}'\n")
+    agy.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    async with GoogleCLI() as provider:
+        with pytest.raises(ValueError, match=match):
+            await provider.available()
 
 
 @pytest.mark.asyncio
@@ -701,6 +762,24 @@ def test_an_image_is_named_not_sent() -> None:
         ("authentication required", AuthError),
         ("RESOURCE_EXHAUSTED: quota exceeded", RateLimitedError),
         ("model is not recognized", RuntimeError),
+        # As agy 1.5.22 ends a turn whose every reply Gemini blocked: a candidate
+        # that finished SAFETY, then a prompt blocked PROHIBITED_CONTENT.
+        (
+            (
+                "agent executor error: generating and executing: A response attempt was"
+                " blocked by content safety filters\nOutput retries exhausted after 4"
+                " attempts"
+            ),
+            RefusedError,
+        ),
+        (
+            (
+                "agent executor error: generating and executing: A response attempt was"
+                " blocked by content safety filters: PROHIBITED_CONTENT\nOutput retries"
+                " exhausted after 4 attempts"
+            ),
+            RefusedError,
+        ),
     ],
 )
 async def test_a_failed_turn_raises_what_agy_says(
@@ -1272,11 +1351,12 @@ def test_the_provider_serves_every_catalogued_model() -> None:
     assert GoogleCLI(name="work").name == "work"
     assert list(provider) == list(Google.models())
     roles = ("default", "best", "everyday", "utility")
+    # `agy` 1.5.22 offers Gemini 4 Neon, Carbon, and Hydrogen alone.
     assert {role: provider[role].capability.model_id for role in roles} == {
-        "default": "gemini-argon-4.0",
-        "best": "gemini-argon-4.0",
-        "everyday": "gemini-flash-3.8",
-        "utility": "gemini-flash-3.8",
+        "default": "gemini-neon-4.0",
+        "best": "gemini-neon-4.0",
+        "everyday": "gemini-carbon-4.0",
+        "utility": "gemini-hydrogen-4.0",
     }
     neon = provider["neon"]
     assert neon.capability.thinking_effort == frozenset(

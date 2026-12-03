@@ -100,7 +100,7 @@ class AgentSend:
 
         Returns:
           text: Such as ``You: Agent#6cd7. Peers: reviewer (Fixing the parser)``:
-            the caller as other sessions name it, each agent it can reach with
+            the caller as each directory names it, each agent it can reach with
             what it says it is about, then how to name another session's agent
             when the team has a default relay.
 
@@ -116,9 +116,7 @@ class AgentSend:
         parent = team.above(me) if me in team else None
         owed = team.owes(me)
         parts = [
-            f"You: {me}{f'#{team.session}' if team.session and peers else ''}."
-            if me
-            else "",
+            f"You: {', '.join(team.names(me) if peers else [me])}." if me else "",
             f"Your parent is {parent!r}." if parent is not None else "",
             f"Peers: {', '.join(others)}." if others else "",
             "Another session's agent is LABEL#SESSION: its label, then its session,"

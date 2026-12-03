@@ -906,11 +906,13 @@ class ContextState:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ContextCompaction:
-    """A compaction happened; the ``ContextClear`` after it holds the result.
+    """A summary of what a compaction replaced.
 
-    One a vendor's API wrote also stands in the window, in place of what it
-    summarized: its ``provider`` is sent ``block`` back as it came, any other
-    ``summary`` as user text.
+    It stands in the window in place of what it summarized: its ``provider`` is
+    sent ``block`` back as it came, any other ``summary`` as user text. Ours,
+    ``provider`` ``""``, is always user text; a vendor's ``block`` may be the
+    model's side. As a top-level journal record it says a compaction happened,
+    and the ``ContextClear`` after it holds the result.
     """
 
     context_id: int | None = None
@@ -946,7 +948,8 @@ class ContextClear:
 
     system_prompt: str | None = None
     summary: str | None = None
-    """What replaces the cleared history; ``None`` when nothing was kept."""
+    """A summary the window opens with, as an import writes one; sagent writes its
+    own as a ``ContextCompaction`` in ``history``. Read both by ``summaries``."""
 
     history: tuple[SessionRecord, ...] = ()
     """Records the new window starts with."""
@@ -955,6 +958,18 @@ class ContextClear:
 
     def __post_init__(self) -> None:
         _freeze(self, "extra")
+
+    @property
+    def summaries(self) -> tuple[str, ...]:
+        """Return the text of each summary the window holds, ``summary`` first."""
+        return tuple(
+            text
+            for text in (
+                self.summary,
+                *(r.summary for r in self.history if isinstance(r, ContextCompaction)),
+            )
+            if text is not None and text != ""
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

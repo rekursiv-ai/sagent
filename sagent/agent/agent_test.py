@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, override
+from typing import TYPE_CHECKING, Final, Literal, override
 
 import asyncio
 import contextlib
@@ -38,6 +38,7 @@ from sagent.journal.types import (
     Attachment,
     Cancelled,
     ContextClear,
+    ContextCompaction,
     ModelIdle,
     Outcome,
     RequestMeasurement,
@@ -66,7 +67,7 @@ from sagent.providers.catalog import ModelCatalog
 from sagent.providers.table import ModelTable
 from sagent.runtime import runtime, types
 from sagent.runtime.exceptions import BudgetExhaustedError, RoundLimitError
-from sagent.runtime.tape import MaskRange, sent_records
+from sagent.runtime.tape import MaskRange, SpliceEdits, full_tape_mask, sent_records
 from sagent.tools.display import ToolDisplay
 from sagent.tools.skill import Skill
 from sagent.tools.types import (
@@ -1730,8 +1731,8 @@ async def test_a_compaction_starts_a_new_window_in_the_journal(tmp_path: Path) -
         assert seen not in agent.runtime.tool_context.files
     assert isinstance(start, ContextClear)
     lead = start.history[0]
-    assert isinstance(lead, UserMessage)
-    assert "Summary:\nthe gist" in (lead.content or "")
+    assert isinstance(lead, ContextCompaction)
+    assert "Summary:\nthe gist" in (lead.summary or "")
     assert all(type(r).__name__ in record_classes() for r in journal)
 
 
@@ -1834,7 +1835,7 @@ def test_appended_records_are_turns_and_what_no_turn_holds_is_dropped(
     )
 
     assert list(agent.session) == [
-        UserMessage(content="the gist"),
+        ContextCompaction(summary="the gist"),
         UserMessage(content="kept"),
         *turn,
         result,
@@ -3159,12 +3160,12 @@ def test_a_removal_from_earlier_history_writes_a_new_window(tmp_path: Path) -> N
     _, agent = _agent(tmp_path, journal=journal)
     session = _session(agent)
     session.resume()
-    _ = agent.runtime.tape.append_history(UserMessage(content="one"))
-    second = agent.runtime.tape.append_history(UserMessage(content="two"))
+    first = agent.runtime.tape.append_history(UserMessage(content="one"))
+    _ = agent.runtime.tape.append_history(UserMessage(content="two"))
     session.persist()
 
     _ = agent.runtime.tape.append_splice(
-        mask=(MaskRange(session_id="", lo=second.ordinal, hi=second.ordinal),),
+        mask=(MaskRange(session_id="", lo=first.ordinal, hi=first.ordinal),),
         strategy="edit",
         discards_content=True,
     )
@@ -3172,7 +3173,163 @@ def test_a_removal_from_earlier_history_writes_a_new_window(tmp_path: Path) -> N
 
     (window,) = _own(journal)
     assert isinstance(window, ContextClear)
-    assert window.history == (UserMessage(content="one"),)
+    assert window.history == (UserMessage(content="two"),)
+
+
+# What a splice says it changed is written as such, whatever produced it; one that
+# says nothing, as a compaction, hiding the same records, starts a window.
+@pytest.mark.parametrize("said", [True, False], ids=["said", "unsaid"])
+def test_a_splice_that_says_what_it_hid_is_written_as_that(
+    tmp_path: Path,
+    *,
+    said: bool,
+) -> None:
+    journal = RecordingJournal()
+    _, agent = _agent(tmp_path, journal=journal)
+    session = _session(agent)
+    session.resume()
+    _ = agent.runtime.tape.append_history(UserMessage(content="one"))
+    _ = agent.runtime.tape.append_history(UserMessage(content="two"))
+    session.persist()
+
+    _ = agent.runtime.tape.append_splice(
+        mask=full_tape_mask(agent.runtime.tape),
+        replacement=(UserMessage(content="one"),),
+        strategy="edit",
+        edits=SpliceEdits(hidden_messages=1) if said else None,
+        discards_content=True,
+    )
+    session.persist()
+
+    windows = [r for r in journal.history() if isinstance(r, ContextClear)]
+    assert len(windows) == (1 if said else 2)
+    _, resumed = _agent(tmp_path, journal=journal)
+    _session(resumed).resume()
+    assert list(_session(resumed)) == [UserMessage(content="one")]
+
+
+_OLDER_SUMMARY = (
+    "Another language model was working on this task and produced the handoff"
+    " summary below before its context window filled. Use it to build on the work"
+    " already done and avoid duplication. Trust the summary's factual claims about"
+    " prior work but verify any state on disk before acting.\n\nSummary:\nthe gist"
+    "\n\nThe earlier messages appear above in their original form.\nResume work"
+    " immediately without preamble. Do not reference or acknowledge this summary,"
+    ' do not recap prior work, and do not use transition phrases ("I\'ll continue",'
+    ' "picking up where we left off", etc.). Proceed as though no interruption'
+    " occurred."
+)
+"""A summary as sagent last wrote one in a user message, whatever its templates say."""
+
+
+# A sagent before summaries were their own record wrote one as a user message, the
+# kept head before it and the user's unanswered turn after it merged in; a refusal
+# right after resuming must withhold that turn, never the summary.
+@pytest.mark.parametrize("direction", ["from", "up_to"])
+def test_a_summary_an_older_sagent_wrote_resumes_as_a_summary_a_refusal_keeps(
+    tmp_path: Path,
+    direction: Literal["from", "up_to"],
+) -> None:
+    _, agent = _agent(tmp_path)
+    text = _OLDER_SUMMARY
+    head = (
+        (UserMessage(content="kept ask"), AssistantMessage(content="kept answer"))
+        if direction == "up_to"
+        else ()
+    )
+    agent.session.append(
+        ContextClear(history=(*head, UserMessage(content=f"{text}\n\nalso this"))),
+        UserMessage(content="risky"),
+        AssistantMessage(content="partial"),
+        TokenUsage(info={"stop_reason": "refusal"}),
+    )
+    summary = ContextCompaction(summary=text)
+    restored = list(agent.session)
+    assert restored[len(head) :] == [
+        summary,
+        UserMessage(content="also this"),
+        UserMessage(content="risky"),
+        AssistantMessage(content="partial"),
+    ]
+
+    agent.runtime._withhold_refused()
+
+    assert list(agent.session) == [*restored[: len(head)], summary]
+
+
+def test_a_legacy_summary_is_split_from_the_kept_head() -> None:
+    summary = _OLDER_SUMMARY
+    head = UserMessage(content="kept ask")
+    merged = UserMessage(content=f"kept ask\n\n{summary}")
+    assert list(agent_module._summarized((merged,))) == [
+        head,
+        ContextCompaction(summary=summary),
+    ]
+
+
+# ``legacy_journal`` upgrades an experimental sagent's log to a window of the records
+# after a ``ContextClear`` marked converted; its first message held the summary.
+@pytest.mark.parametrize("converted", [True, False], ids=["upgraded", "fresh"])
+def test_an_upgraded_old_log_s_summary_resumes_as_a_summary(
+    tmp_path: Path,
+    *,
+    converted: bool,
+) -> None:
+    _, agent = _agent(tmp_path)
+    text = (
+        "This session resumes a prior conversation whose context window was"
+        " exhausted. The recap below captures what happened during that earlier"
+        " exchange.\n\nthe recap"
+    )
+    agent.session.append(
+        ContextClear(extra={"converted_from": "old.jsonl"} if converted else {}),
+        UserMessage(content=text),
+    )
+    assert list(agent.session) == [
+        ContextCompaction(summary=text) if converted else UserMessage(content=text),
+    ]
+
+
+# A refusal withholds the turn it read, which a ``withheld`` record says: the window
+# goes on, and no resume counts a compaction that did not happen.
+@pytest.mark.asyncio
+async def test_a_withheld_turn_is_journaled_in_its_window_and_resumes_withheld(
+    tmp_path: Path,
+) -> None:
+    journal = RecordingJournal()
+    _, agent = _agent(tmp_path, journal=journal)
+    session = _session(agent)
+    session.resume()
+    for entry in (
+        UserMessage(content="go"),
+        reply(calls=[call("Echo", "c1")]),
+        ToolMessage(
+            call_id="c1",
+            state="done",
+            stdout=("out",),
+            result=UncategorizedToolResult(),
+        ),
+        UserMessage(content="risky"),
+        reply("partial", stop_reason="refusal"),
+    ):
+        _ = agent.runtime.tape.append_history(entry)
+    session.persist()
+
+    agent.runtime._withhold_refused()
+    _ = agent.runtime.tape.append_history(UserMessage(content="fine"))
+    session.persist()
+
+    assert sum(isinstance(r, ContextClear) for r in journal.history()) == 1
+    held = [r for r in session if isinstance(r, UserMessage | ToolMessage)]
+    assert [r.text() if isinstance(r, ToolMessage) else r.content for r in held] == [
+        "go",
+        types.Stubs().withheld,
+        "fine",
+    ]
+    _, resumed = _agent(tmp_path, journal=journal)
+    await _session(resumed).aresume()
+    assert list(_session(resumed)) == list(session)
+    assert resumed.runtime.compactions == 0
 
 
 def test_a_pruned_result_is_journaled_as_itself_and_resumes_pruned(

@@ -1,7 +1,7 @@
 """Claude through the ``claude`` CLI, billed to whatever login it holds.
 
-The CLI is only a way to reach the model; it runs no tool of its own. A tool
-call reaches it through our MCP server, which holds the call, and ``stream``
+The CLI names our MCP server as its tool server and runs its MCP tools. A tool
+call reaches our MCP server, which holds the call, and ``stream``
 returns it as a ``ToolCall``. The next ``stream`` hands the caller's results to
 the held calls and the model continues. Anything else -- a new system prompt,
 new tools, a rewritten history -- starts a fresh ``claude``, which reads the

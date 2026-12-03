@@ -191,6 +191,7 @@ async def test_a_holder_of_a_string_is_welcomed_with_a_new_host(
                 resumed=False,
                 calls=(),
                 tools={name: spec.digest for name, spec in advertised.specs.items()},
+                suffix="#s1",
             ),
         ),
     ]
@@ -391,17 +392,16 @@ async def test_overlapping_admissions_reserve_one_session_owner(
         server._config.tools,
         tmp_path / "state/sessions/s1",
     )
-    assert first_sent == [
-        encoded(
-            Welcome(name="gpu1", resumed=False, calls=(), tools=template.digests()),
-        ),
-    ]
+    welcome = Welcome(
+        name="gpu1",
+        resumed=True,
+        calls=(),
+        tools=template.digests(),
+        suffix="#s1",
+    )
+    assert first_sent == [encoded(replace(welcome, resumed=False))]
     if second == "same-token":
-        assert second_sent == [
-            encoded(
-                Welcome(name="gpu1", resumed=True, calls=(), tools=template.digests()),
-            ),
-        ]
+        assert second_sent == [encoded(welcome)]
     else:
         assert second_sent == [
             encoded(
@@ -417,9 +417,7 @@ async def test_overlapping_admissions_reserve_one_session_owner(
     session = await server._admit(hello, peer="ip", writer=writer, grant=None)
     assert session is not None
     assert session is server._sessions["s1"]
-    assert sent == [
-        encoded(Welcome(name="gpu1", resumed=True, calls=(), tools=template.digests())),
-    ]
+    assert sent == [encoded(welcome)]
     server._relay(session, Describe(id="live", tool="Read"))
     assert sent[-1] == encoded(Described(id="live", spec=template.specs["Read"]))
     assert server._connections == set()
@@ -478,22 +476,20 @@ async def test_different_sessions_start_without_waiting_for_each_other(
             assert responses == [[], []]
         finally:
             release.set()
-    assert (
-        responses
-        == [
-            [
-                encoded(
-                    Welcome(
-                        name="gpu1",
-                        resumed=False,
-                        calls=(),
-                        tools={"Gate": _TOOLS.tools["Gate"].digest},
-                    ),
+    assert responses == [
+        [
+            encoded(
+                Welcome(
+                    name="gpu1",
+                    resumed=False,
+                    calls=(),
+                    tools={"Gate": _TOOLS.tools["Gate"].digest},
+                    suffix=f"#{session_id}",
                 ),
-            ],
+            ),
         ]
-        * 2
-    )
+        for session_id in ("one", "two")
+    ]
     assert set(server._sessions) == {"one", "two"}
     assert server._connections == set()
     for session in server._sessions.values():
@@ -523,6 +519,7 @@ async def test_a_client_gets_only_the_tools_granted_and_asked_for(
                 resumed=True,
                 calls=(),
                 tools={"Read": session.specs["Read"].digest},
+                suffix="#s1",
             ),
         ),
     ]
@@ -560,6 +557,7 @@ async def test_a_client_gets_only_the_tools_granted_and_asked_for(
                 resumed=True,
                 calls=(),
                 tools={"Gate": session.specs["Gate"].digest},
+                suffix="#s1",
             ),
         ),
     ]
@@ -595,12 +593,14 @@ async def test_a_reconnect_gets_what_finished_while_it_was_gone(
         await server._admit(hello, peer="127.0.0.1", writer=writer, grant=None)
         is session
     )
-    assert sent == [
-        encoded(
-            Welcome(name="gpu1", resumed=True, calls=("1",), tools=session.digests()),
-        ),
-        encoded(result),
-    ]
+    welcome = Welcome(
+        name="gpu1",
+        resumed=True,
+        calls=(),
+        tools=session.digests(),
+        suffix="#s1",
+    )
+    assert sent == [encoded(replace(welcome, calls=("1",))), encoded(result)]
     server._relay(session, Ack(id="1"))
     # A client that reconnects may ack the same result again.
     server._relay(session, Ack(id="1"))
@@ -610,9 +610,7 @@ async def test_a_reconnect_gets_what_finished_while_it_was_gone(
         await server._admit(hello, peer="127.0.0.1", writer=writer, grant=None)
         is session
     )
-    assert sent == [
-        encoded(Welcome(name="gpu1", resumed=True, calls=(), tools=session.digests())),
-    ]
+    assert sent == [encoded(welcome)]
     assert session.unacked == {}
     assert session.running == set()
     starting.assert_not_awaited()
@@ -1048,7 +1046,15 @@ async def test_a_reconnect_takes_the_session_from_the_old_connection(
     assert session.writer is writer
     assert session.ip == "new-address"
     assert sent == [
-        encoded(Welcome(name="gpu1", resumed=True, calls=(), tools=session.digests())),
+        encoded(
+            Welcome(
+                name="gpu1",
+                resumed=True,
+                calls=(),
+                tools=session.digests(),
+                suffix="#s1",
+            ),
+        ),
     ]
     closed.assert_called_once_with()
 
@@ -1392,6 +1398,7 @@ async def test_a_hosts_notes_and_peers_reach_the_client_until_acked(
                         resumed=True,
                         calls=("n1",),
                         tools=session.digests(),
+                        suffix="#s1",
                     ),
                 ),
                 encoded(note),
@@ -1411,6 +1418,7 @@ async def test_a_hosts_notes_and_peers_reach_the_client_until_acked(
                         resumed=True,
                         calls=(),
                         tools=session.digests(),
+                        suffix="#s1",
                     ),
                 ),
                 encoded(Peers(labels=session.peers)),
@@ -1975,9 +1983,11 @@ async def test_hosted_notes_use_the_cross_session_router(
         encoded(Peers(labels=("kid@host#s1",), statuses={"kid@host#s1": "Hosting"})),
         encoded(replace(note, sender="kid@host#s1", recipient="recipient")),
     ]
+    # The host is told how the directory names its agents, as its peers see them.
     assert await received(host.sent) == Peers(
         labels=("recipient#s2",),
         statuses={"recipient#s2": "Answering"},
+        suffix="@host#s1",
     )
     assert await received(host.sent) == Ack(id="n")
     other_sent.clear()
@@ -2116,6 +2126,49 @@ async def test_failed_startup_releases_the_startup_lock(
     assert server._opened == []
     descriptor = host_server._locked_pid(dirs.state / "server.pid")
     os.close(descriptor)
+
+
+def test_a_snapshot_a_daemon_saved_before_statuses_restores_none() -> None:
+    session = host_server._SavedSession(
+        id="s1",
+        token_id="",
+        client="here",
+        ip="local",
+        specs={},
+        since=0.0,
+        granted=(),
+        requested=None,
+        running=set(),
+        unacked={},
+        peers=("kid",),
+        public_peers=(),
+        peer_messaging=True,
+        labels=("caller",),
+        statuses={"caller": "Calling"},
+        peer_statuses={"kid": "Hosting"},
+        seen_notes=set(),
+        fd=-1,
+        pid=0,
+    )
+    saved = _SavedServer(
+        config=strings.ServerConfig(listen=(), tools=()),
+        ttl_sec=1.0,
+        sessions=(session,),
+    )
+    plain = json_loads(json_dumps(saved, target=_SavedServer), dict[str, PlainTree])
+    sessions = cast(list[dict[str, PlainTree]], plain["sessions"])
+    older = [
+        {k: v for k, v in s.items() if k not in {"statuses", "peer_statuses"}}
+        for s in sessions
+    ]
+
+    (restored,) = json_loads(
+        json_dumps({**plain, "sessions": older}),
+        _SavedServer,
+    ).sessions
+
+    assert (restored.statuses, restored.peer_statuses) == ({}, {})
+    assert restored.labels == ("caller",)
 
 
 @pytest.mark.asyncio
@@ -2436,7 +2489,9 @@ async def test_local_reconnection_replays_only_unacknowledged_notes(
     assert session.host is None
     assert session.specs == {}
     assert session.peer_messaging
-    assert sent == [encoded(Welcome(name="gpu1", resumed=False, calls=(), tools={}))]
+    assert sent == [
+        encoded(Welcome(name="gpu1", resumed=False, calls=(), tools={}, suffix="#s1")),
+    ]
     other.labels = ("a",)
     note = Note(id="n", sender="a#other", recipient="b", content="held", kind="ask")
     session.unacked[note.id] = encoded(note)
@@ -2447,7 +2502,9 @@ async def test_local_reconnection_replays_only_unacknowledged_notes(
     await server._local_connected(reader, writer)
 
     assert sent == [
-        encoded(Welcome(name="gpu1", resumed=True, calls=("n",), tools={})),
+        encoded(
+            Welcome(name="gpu1", resumed=True, calls=("n",), tools={}, suffix="#s1"),
+        ),
         encoded(note),
         encoded(Peers(labels=("a#other",))),
     ]
@@ -2464,7 +2521,7 @@ async def test_local_reconnection_replays_only_unacknowledged_notes(
     await server._local_connected(reader, writer)
 
     assert sent == [
-        encoded(Welcome(name="gpu1", resumed=True, calls=(), tools={})),
+        encoded(Welcome(name="gpu1", resumed=True, calls=(), tools={}, suffix="#s1")),
         encoded(Peers(labels=("a#other",))),
     ]
     assert session.unacked == {}

@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from types import MethodType
 from typing import Literal, Self, override
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import contextlib
@@ -74,6 +75,7 @@ from sagent.model.exceptions import (
 )
 from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
 from sagent.model.types import Request, Response, TextChunk
+from sagent.providers.anthropic import cli
 from sagent.providers.openai import wire
 from sagent.providers.types import Model
 from sagent.runtime import runtime
@@ -86,6 +88,7 @@ from sagent.runtime.tape import (
     InvalidSpliceError,
     MaskRange,
     ReferrableTapeEvent,
+    SpliceEdits,
     TapeEvent,
     TapeRecord,
     TapeRef,
@@ -308,6 +311,9 @@ class Summarizer:
     cover: bool = True
     """Mask the whole tape; ``False`` leaves the runtime to widen an empty mask."""
 
+    kept: tuple[ModelContextEvent, ...] = ()
+    """What the summary keeps after it, as the user's unanswered turn."""
+
     async def compact(
         self,
         tape: Sequence[TapeRecord],
@@ -328,7 +334,7 @@ class Summarizer:
             ref=mint_ref(),
             mask=full_tape_mask(tape) if self.cover else (),
             insert_after=None,
-            replacement=(UserMessage(content=self.summary),),
+            replacement=(ContextCompaction(summary=self.summary), *self.kept),
             strategy="summary",
             masked_tokens=100,
             replacement_tokens=10,
@@ -352,7 +358,7 @@ class Fallback:
             ref=mint_ref(),
             mask=full_tape_mask(tape),
             insert_after=None,
-            replacement=(UserMessage(content="[summary]"),),
+            replacement=(ContextCompaction(summary="[summary]"),),
             strategy="summary_fallback",
             masked_tokens=90,
             replacement_tokens=9,
@@ -758,6 +764,8 @@ def _text(entry: TapeEvent) -> str:
         return entry.text()
     if isinstance(entry, (UserMessage, AgentMessage, SystemMessage)):
         return entry.content or ""
+    if isinstance(entry, ContextCompaction):
+        return entry.summary or ""
     return ""
 
 
@@ -4299,6 +4307,36 @@ async def test_a_rate_limit_waits_out_the_advised_time_when_persistent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("eof", [False, True], ids=["stdin", "stdout-eof"])
+async def test_persistent_retry_distinguishes_cli_pipe_failures(*, eof: bool) -> None:
+    stdout = asyncio.StreamReader()
+    stdout.feed_eof()
+    stdin = Mock(drain=AsyncMock(side_effect=BrokenPipeError()))
+    process = Mock(stdin=stdin, stdout=stdout, returncode=17)
+    claude = cli._Claude(process, started_with=())
+    operation = anext(claude.read(Mock())) if eof else claude.say([])
+    with pytest.raises(
+        (RuntimeError, DisconnectedError),
+        match="exit status 17",
+    ) as caught:
+        await operation
+
+    async with Harness(caught.value, reply("second attempt")) as h:
+        h.runtime.persistent_retry = True
+        h.push(_user("go"))
+        await h.until(
+            lambda: h.count(_turn_failed) + h.count(ModelResponseSuspended) > 0,
+        )
+        assert h.count(ModelResponseSuspended) == int(eof)
+        if eof:
+            h.runtime.service_suspended_until = time.time() - 1
+            h.push(SessionSaveDue())
+            await h.seen(_answered)
+        await spin()
+        assert len(h.requests()) == (2 if eof else 1)
+
+
+@pytest.mark.asyncio
 async def test_a_rate_limit_is_an_error_unless_persistent() -> None:
     async with Harness(RateLimitedError("slow down", retry_after_sec=30)) as h:
         h.push(_user("go"))
@@ -6677,6 +6715,24 @@ async def test_a_refusal_withholds_what_was_asked_since_the_last_answer(
     ]
 
 
+# A summary is no one's input: a refusal right after a compaction withholds the
+# user's turn the summary kept, never the summary.
+@pytest.mark.parametrize("refused", _REFUSALS)
+@pytest.mark.asyncio
+async def test_a_refusal_right_after_a_compaction_keeps_the_summary(
+    refused: Reply,
+) -> None:
+    summarizer = Summarizer(kept=(_user("risky"),))
+    async with Harness(refused, reply("ok"), compactor=summarizer) as h:
+        h.runtime.tape.append_history(_user("risky"))
+        h.push(SessionCompact())
+        await h.seen(_stopped)
+        h.push(_user("fine"))
+        await h.seen(_answered)
+    assert h.texts() == ["[summary]", "fine", "ok"]
+    assert h.user_texts(1) == ["[summary]\n\nfine"]
+
+
 # Each refusal withholds its own input; the last one's splice absorbs the first's.
 @pytest.mark.asyncio
 async def test_refusals_in_a_row_each_withhold_what_they_were_asked() -> None:
@@ -6715,6 +6771,30 @@ async def test_a_refusal_after_a_tool_result_withholds_the_result_and_keeps_its_
     assert [_text(e) for e in h.history() if isinstance(e, Response)] == ["", "ok"]
 
 
+# A second refusal reads the result the first one already withheld: it restates
+# nothing again, and withholds only what the user said since.
+@pytest.mark.asyncio
+async def test_a_second_refusal_restates_no_result_already_withheld() -> None:
+    blocked = RefusedError("Output blocked by content filtering policy")
+    async with Harness(
+        reply(calls=[call("echo", "t1")]),
+        blocked,
+        blocked,
+        reply("ok"),
+        tools=[Gated(output="ok")],
+    ) as h:
+        h.push(_user("go"))
+        await h.seen(_stopped)
+        h.push(_user("next"))
+        await h.seen(_stopped, 2)
+        h.push(_user("fine"))
+        await h.seen(_answered)
+    first, second = [r for r in h.runtime.tape if isinstance(r, ContextSplice)]
+    assert first.edits == SpliceEdits(restated=(("t1", 0, Stubs().withheld),))
+    assert second.edits == SpliceEdits(hidden_messages=1)
+    assert h.user_texts(3) == ["go", "fine"]
+
+
 # The prune's splice shows the output pruned; the withhold absorbs it and replaces
 # that output with its own stub.
 @pytest.mark.asyncio
@@ -6737,6 +6817,77 @@ async def test_a_refusal_withholds_an_output_pruned_while_the_model_was_asked() 
         "prune",
         "withhold",
     ]
+
+
+# What the user typed as the refused reply streamed was not in what it read: the
+# withhold leaves it, and it is answered next.
+@pytest.mark.asyncio
+async def test_a_message_typed_during_a_refused_reply_is_kept_and_answered() -> None:
+    h = Harness()
+    refused = reply("partial", stop_reason="refusal")
+    h.provider.replies.extend(
+        [reply("hi"), _pushing(h, _user("instead"), answer=refused), reply("ok")],
+    )
+    async with h:
+        h.push(_user("hello"))
+        await h.seen(_answered)
+        h.push(_user("risky"))
+        await h.seen(_answered, 2)
+    assert h.texts() == ["hello", "hi", "instead", "ok"]
+    assert h.count(_stopped) == 1
+
+
+# A vendor asks another model what the first refused: the refusal goes, and the new
+# model is asked the same input.
+@pytest.mark.parametrize("streamed", [True, False], ids=["in-the-stream", "error"])
+@pytest.mark.asyncio
+async def test_a_refusal_by_the_model_switched_away_from_asks_the_new_one_the_same(
+    *,
+    streamed: bool,
+) -> None:
+    h = Harness()
+
+    def refuse(request: Request) -> Response:
+        del request
+        h.runtime.model = h.provider["scripted"]
+        if streamed:
+            return reply("partial", stop_reason="refusal")
+        raise RefusedError("Output blocked by content filtering policy")
+
+    h.provider.replies.extend([reply("hi"), refuse, reply("ok")])
+    async with h:
+        h.push(_user("hello"))
+        await h.seen(_answered)
+        h.push(_user("risky"))
+        await h.seen(_answered, 2)
+    assert h.user_texts(2) == ["hello", "risky"]
+    assert h.texts() == ["hello", "hi", "risky", "ok"]
+    assert h.count(_stopped) == 0
+
+
+# A prune and a withhold each say what they changed of the context before them, so
+# the journal writes that as it is, with nothing to work out.
+def test_a_prune_and_a_withhold_say_what_they_changed() -> None:
+    rt, _ = _bare()
+    for entry in (
+        _user("go"),
+        reply(calls=[call("echo", "t1")]),
+        ToolMessage(call_id="t1", state="done", stdout=("x" * 400,)),
+        _user("risky"),
+        reply("partial", stop_reason="refusal"),
+    ):
+        _ = rt.tape.append_history(entry)
+
+    rt.drop([2])
+    rt._withhold_refused()
+
+    pruned, withheld = [r for r in rt.tape if isinstance(r, ContextSplice)]
+    assert pruned.edits == SpliceEdits(restated=(("t1", 0, Stubs().pruned),))
+    assert withheld.edits == SpliceEdits(
+        restated=(("t1", 0, Stubs().withheld),),
+        hidden_messages=1,
+        hidden_reply=1,
+    )
 
 
 # A nudge is the harness's note, never withheld: a call it drove that was refused

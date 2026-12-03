@@ -459,7 +459,7 @@ def _kind(entry: ModelContextEvent, entries: Sequence[ModelContextEvent]) -> str
     if isinstance(entry, SessionContext):
         return "settings"
     if isinstance(entry, ContextCompaction):
-        return f"summary by {entry.provider}"
+        return f"summary by {entry.provider}" if entry.provider else "summary"
     return (
         "user message" if entry.sender is None else f"user message from {entry.sender}"
     )
@@ -517,6 +517,8 @@ def _record_text(record: SessionRecord) -> str:
     if isinstance(record, (ToolMessage, SessionContext)):
         return record.text()
     if isinstance(record, ContextClear):
+        return "\n\n".join(record.summaries)
+    if isinstance(record, ContextCompaction):
         return record.summary or ""
     if isinstance(
         record,

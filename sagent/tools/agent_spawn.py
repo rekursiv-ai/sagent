@@ -706,16 +706,15 @@ class AgentSpawn:
         waits = _DetachOnWait(parent=parent, task=asyncio.current_task())
         reply_writer = _ReplyWriter(stdout=stdout, tools=child.tools)
         child.runtime.observers.extend((tally, waits, reply_writer))
-        self.team.awaited.add(label)
         try:
-            reply, state = await _answer(child, a.prompt)
+            with self.team.awaiting(label):
+                reply, state = await _answer(child, a.prompt)
         except asyncio.CancelledError:
             # The spawn is cancelled, not the child: it stops its turn and stays.
             child.runtime.halt(sender=parent.runtime.tool_context.label)
             child.runtime.push(types.ToolHalt())
             raise
         finally:
-            self.team.awaited.discard(label)
             for observer in (tally, waits, reply_writer):
                 if observer in child.runtime.observers:
                     child.runtime.observers.remove(observer)

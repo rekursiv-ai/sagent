@@ -121,6 +121,13 @@ def test_the_feed_shows_what_the_user_sees_and_stubs_the_rest() -> None:
             ContextCompaction(summary="gist"),
             ContextClear(summary="gist"),
             ContextClear(),
+            # As sagent writes one: its summary its own record, after a kept head.
+            ContextClear(
+                history=(
+                    UserMessage(content="kept"),
+                    ContextCompaction(summary="gist"),
+                ),
+            ),
             SessionContext(model="opus", effort="high", tools=("Read",), agents_md="x"),
             SystemMessage(content="a note", subtype="reminder"),
             SystemMessage(),
@@ -140,9 +147,10 @@ def test_the_feed_shows_what_the_user_sees_and_stubs_the_rest() -> None:
         "r19 [compact]",
         "r20 [summary]",
         "r21 [clear]",
-        "r22 [settings: model=opus, effort=high, tools=Read, AGENTS.md=changed]",
-        "r23 [reminder] a note",
-        "r24 [system] ",
+        "r22 [summary]",
+        "r23 [settings: model=opus, effort=high, tools=Read, AGENTS.md=changed]",
+        "r24 [reminder] a note",
+        "r25 [system] ",
     ]
 
 
@@ -397,9 +405,9 @@ def test_other_events_and_an_off_or_gone_watcher_send_nothing() -> None:
     agent.session.append(UserMessage(content="go"))
 
     feed(types.ToolCohortStarted())
-    team.watching["watcher"] = False
+    team.set_watching("watcher", sent=False)
     feed(AgentIdle())
-    team.watching["watcher"] = True
+    team.set_watching("watcher", sent=True)
     _ = team.leave("watcher")
     feed(AgentIdle())
 
@@ -412,9 +420,9 @@ def test_a_watcher_never_turned_on_or_a_watched_agent_gone_sends_nothing() -> No
     feed = Feed(team=team, watched="Agent", watcher="watcher")
     agent.session.append(UserMessage(content="go"))
 
-    del team.watching["watcher"]
+    team.set_watching("watcher", sent=False)
     feed(AgentIdle())
-    team.watching["watcher"] = True
+    team.set_watching("watcher", sent=True)
     feed(types.ModelResponseCompleted(outcome=Succeeded(value=reply("ok"))))
     _ = team.leave("Agent")
     feed(AgentIdle())

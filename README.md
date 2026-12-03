@@ -6,7 +6,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Discord](https://img.shields.io/discord/1530237005311639592?logo=discord&logoColor=white&label=Discord&color=5865F2)](https://discord.gg/2GZFPPvCqn)
 
-A coding-agent CLI and strongly-typed Python library -- self-mutating, hot-swapping, multi-provider, with async tool calls and bidirectional recursive spawn.
+A coding-agent TUI, CLI, and strongly-typed Python library -- self-mutating, hot-swapping, multi-provider, with async tool calls and bidirectional recursive spawn.
 
 <p align="center">
   <img alt="sagent reviewing rekursiv-ai/sagent#974" src="https://raw.githubusercontent.com/rekursiv-ai/sagent/main/assets/anti-vibe-workflow.webp" width="880">
@@ -28,7 +28,7 @@ A coding-agent CLI and strongly-typed Python library -- self-mutating, hot-swapp
 
 - 2026-11-30 -- Sagent v0.2 runs Gemini Neon 5.3x faster on SWE-bench Verified: [Making Gemini Neon 5x faster with Sagent](https://rekursiv.ai/blog/neon-5x-faster/).
 - 2026-10-29 -- v0.2 released, a rewrite as an async runtime: tool calls, background jobs, and steering run in parallel.
-- 2026-05-05 -- Introducing Sagent, a typed Python API and CLI for coding agents: [sagent: a Python API for coding agents](https://rekursiv.ai/blog/introducing-sagent/).
+- 2026-05-05 -- Introducing Sagent, a typed Python API and TUI/CLI for coding agents: [sagent: a Python API for coding agents](https://rekursiv.ai/blog/introducing-sagent/).
 
 ## Quick Start
 

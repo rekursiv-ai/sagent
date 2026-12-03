@@ -194,6 +194,10 @@ class Welcome:
     peer_messaging: bool = False
     """Whether the token also grants cross-session messaging."""
 
+    suffix: str = ""
+    """What the server appends to each label this session publishes, as it names
+    that agent to its other sessions; ``""`` from a server that names none."""
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Refused:
@@ -247,6 +251,10 @@ class Peers:
     statuses: Mapping[str, str] = field(default_factory=dict[str, str])
     """What each of ``labels`` says it is about, as ``AgentSelf`` set it; one that
     set none is not here."""
+
+    suffix: str = ""
+    """To a host: what the server appends to each of the host's own labels as it
+    names that agent to other sessions; ``""`` otherwise."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

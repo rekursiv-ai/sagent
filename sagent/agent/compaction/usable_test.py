@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import logging
@@ -11,9 +12,15 @@ import logging
 import pytest
 
 from sagent.agent.compaction.usable import UnusableReplyError, usable
-from sagent.model.exceptions import ContextOverflowError, OverloadedError, RefusedError
+from sagent.model.exceptions import (
+    ContextOverflowError,
+    DisconnectedError,
+    OverloadedError,
+    RefusedError,
+)
 from sagent.model.scripted import reply
 from sagent.model.types import Response
+from sagent.providers.anthropic import cli
 
 
 _GOOD = reply("good")
@@ -55,6 +62,30 @@ async def test_a_failed_attempt_is_asked_again_and_a_later_answer_used(
 
     assert await usable(ask, read=_good, attempts=3, what="summary") == "read"
     assert ask.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("eof", [False, True], ids=["stdin", "stdout-eof"])
+async def test_side_call_retry_distinguishes_cli_pipe_failures(*, eof: bool) -> None:
+    stdout = asyncio.StreamReader()
+    stdout.feed_eof()
+    stdin = Mock(drain=AsyncMock(side_effect=BrokenPipeError()))
+    process = Mock(stdin=stdin, stdout=stdout, returncode=17)
+    claude = cli._Claude(process, started_with=())
+    operation = anext(claude.read(Mock())) if eof else claude.say([])
+    with pytest.raises(
+        (RuntimeError, DisconnectedError),
+        match="exit status 17",
+    ) as caught:
+        await operation
+
+    ask = _Ask(outcomes=(caught.value, _GOOD))
+    if eof:
+        assert await usable(ask, read=_good, attempts=2, what="summary") == "read"
+    else:
+        with pytest.raises(RuntimeError, match="stdin write failed"):
+            _ = await usable(ask, read=_good, attempts=2, what="summary")
+    assert ask.calls == (2 if eof else 1)
 
 
 @pytest.mark.asyncio

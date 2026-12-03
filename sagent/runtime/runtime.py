@@ -38,7 +38,9 @@ waits for the user. A failed model call goes on by itself where it can: on a
 model switched to meanwhile, after compacting a request too long, or after a
 ``ModelResponseSuspended`` wait under ``persistent_retry``. Any other failure
 stops the turn (``ModelIdle`` says how), which waits for the user or a
-``ModelRetry``.
+``ModelRetry``. A refusal, in the stream or as an error, also withholds what the
+call read since the last reply or summary: a vendor refuses that context again.
+A model switched to meanwhile is asked the same, less the refusal.
 
 Providers need user and model turns to alternate, and each call answered before
 the next turn: the request merges adjacent user-side turns, and the model-call
@@ -90,7 +92,7 @@ from sagent.model.token_accounting import TokenAccounting, bound, stamped
 from sagent.model.types import CallChunk, Request, Response, TextChunk
 
 # Engine consumes a subset of the runtime event vocabulary. No re-export shim.
-from sagent.runtime.context import Tape, stubbed, widen_barrier_mask
+from sagent.runtime.context import Tape, prunable, stubbed, widen_barrier_mask
 from sagent.runtime.exceptions import (
     UserFacingError,
     describe,
@@ -100,10 +102,12 @@ from sagent.runtime.exceptions import (
 from sagent.runtime.tape import (
     ContextSplice,
     ReferrableTapeEvent,
+    SpliceEdits,
     TapeRecord,
     TapeRef,
     calls,
     full_tape_mask,
+    parts_model_turns,
     sent_records,
     unpaired_call_ids,
     unreadable,
@@ -1072,34 +1076,47 @@ class Runtime:
           TypeError: An index is no tool output.
 
         """
-        if not indices:
-            return
         before = self.tape.context().messages
+        stub = self.stubs.pruned
+        shrunk: list[int] = []
         for i in indices:
             if isinstance(output := before[i], ToolMessage):
                 _ = self.queued.pop(output.call_id, None)
-        context = stubbed(before, indices, stub=self.stubs.pruned)
-        if context == list(before):
-            return
-        _ = self.tape.append_splice(
-            mask=full_tape_mask(self.tape),
-            replacement=tuple(context),
+            # ``stubbed`` refuses an index that is no output.
+            if not isinstance(output, ToolMessage) or prunable(output, stub=stub):
+                shrunk.append(i)
+        after = stubbed(before, shrunk, stub=stub)
+        self._respliced(
+            after,
             strategy="prune",
-            paired_externally=unpaired_call_ids(context),
-            discards_content=True,
+            edits=SpliceEdits(restated=_restatements(before, after, shrunk)),
         )
-        self.tool_context.files.forget()
 
-    # A vendor answers a context it refused with the same refusal. The journal keeps
-    # what goes; a stubbed output leaves its call answered.
+    # A vendor answers a context it refused with the same refusal, so what the call
+    # read since the last reply or summary goes; a stubbed output leaves its call
+    # answered. Another model is asked the same context, less the refusal. The
+    # journal keeps what goes.
     def _withhold_refused(self) -> None:
-        """Hide what the refused call read since the last answer, and its reply: drop the messages, stub the tool outputs."""
+        """Hide the refused reply and, unless another model asks next, what it read."""
         before = self.tape.context().messages
         last = before[-1] if before else None
         refused = isinstance(last, Response) and last.stop_reason == "refusal"
-        asked = before[:-1] if refused else before
+        # A reply refused before it said anything holds no records to hide.
+        reply = len(last.records) if isinstance(last, Response) and refused else 0
+        asked = list(before[:-1] if refused else before)
+        if self._called_model is not self.model:
+            self._respliced(
+                asked,
+                strategy="withhold",
+                edits=SpliceEdits(hidden_reply=reply),
+            )
+            return
         at = max(
-            (i for i, e in enumerate(asked) if isinstance(e, Response)),
+            (
+                i
+                for i, e in enumerate(asked)
+                if isinstance(e, Response | ContextCompaction)
+            ),
             default=-1,
         )
         outputs: list[int] = []
@@ -1107,20 +1124,39 @@ class Runtime:
             if isinstance(entry, ToolMessage):
                 outputs.append(i)
                 _ = self.queued.pop(entry.call_id, None)
-        withheld = stubbed(asked, outputs, stub=self.stubs.withheld, shorten_only=False)
+        withheld = stubbed(asked, outputs, stub=self.stubs.withheld)
         kept = [
             entry
             for i, entry in enumerate(withheld)
             if i <= at or not isinstance(entry, UserMessage | AgentMessage)
         ]
-        if kept == list(before):
+        self._respliced(
+            kept,
+            strategy="withhold",
+            edits=SpliceEdits(
+                restated=_restatements(asked, withheld, outputs),
+                hidden_messages=len(withheld) - len(kept),
+                hidden_reply=reply,
+            ),
+        )
+
+    def _respliced(
+        self,
+        context: list[ModelContextEvent],
+        *,
+        strategy: str,
+        edits: SpliceEdits,
+    ) -> None:
+        """Show ``context`` as what the model sees, in one splice, if it changed."""
+        if context == list(self.tape.context().messages):
             return
         _ = self.tape.append_splice(
             mask=full_tape_mask(self.tape),
-            replacement=tuple(kept),
-            strategy="withhold",
-            paired_externally=unpaired_call_ids(kept),
+            replacement=tuple(context),
+            strategy=strategy,
+            paired_externally=unpaired_call_ids(context),
             discards_content=True,
+            edits=edits,
         )
         self.tool_context.files.forget()
 
@@ -1494,13 +1530,13 @@ class Runtime:
         self.model_call = None
         if ended is not None:
             self.publish(ended)
+        if isinstance(exc, RefusedError):
+            self._withhold_refused()
         # A failure of a model switched away from says nothing of the one in use:
         # the gate asks it, at once.
         if self._called_model is not self.model:
             _ = await self._release(ModelResponseCompleted)
             return False
-        if isinstance(exc, RefusedError):
-            self._withhold_refused()
         # A request too long for the window is compaction's job: compact, and let
         # the gate call again, under the same breaker. Started here, not queued:
         # the gate would call the model first, for the compaction to cancel.
@@ -2052,9 +2088,12 @@ class Runtime:
         trailing = messages[0 if at is None else at + 1 :]
         if any(isinstance(m, SystemMessage) and m.subtype == "nudge" for m in trailing):
             return True
-        return at is not None and isinstance(
-            messages[at],
-            (UserMessage, AgentMessage, ToolMessage),
+        if at is None:
+            return False
+        last = messages[at]
+        # Our summary is user text, and tells the model how to resume.
+        return isinstance(last, (UserMessage, AgentMessage, ToolMessage)) or (
+            isinstance(last, ContextCompaction) and parts_model_turns(last)
         )
 
     def _note(self, note: SystemMessage) -> None:
@@ -3083,6 +3122,26 @@ def _stamped(response: Response) -> Response:
             for r in response.records
         ),
     )
+
+
+# A call run apart answers in several messages, so an output is named by its call and
+# which of that call's messages it is, as the journal's ``restated`` record names it.
+def _restatements(
+    before: Sequence[ModelContextEvent],
+    after: Sequence[ModelContextEvent],
+    indices: Sequence[int],
+) -> tuple[tuple[str, int, str], ...]:
+    """Return each output at ``indices`` that ``after`` restates, as ``SpliceEdits`` holds it."""
+    restated: list[tuple[str, int, str]] = []
+    for i in sorted(indices):
+        new = after[i]
+        if new == before[i] or not isinstance(new, ToolMessage):
+            continue
+        nth = sum(
+            isinstance(e, ToolMessage) and e.call_id == new.call_id for e in before[:i]
+        )
+        restated.append((new.call_id, nth, new.text()))
+    return tuple(restated)
 
 
 # ``"*"`` is a call whose resources are unknown: it waits for every keyed call before

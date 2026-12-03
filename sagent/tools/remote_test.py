@@ -815,10 +815,8 @@ async def test_peer_updates_replace_presence_without_stealing_local_labels(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     team.__contains__ = Mock(side_effect={"Agent", "u@gpu1"}.__contains__)
-    held = {"u@gpu1": "Mine"}
-    team.statuses = held
-    reach, withdraw = Mock(), Mock()
-    team.reach, team.unreach = reach, withdraw
+    reach, withdraw, status = Mock(), Mock(), Mock()
+    team.reach, team.unreach, team.set_status = reach, withdraw, status
     told = iter(
         [
             Peers(labels=("u", "v"), statuses={"u": "Theirs", "v": "Renaming"}),
@@ -826,22 +824,16 @@ async def test_peer_updates_replace_presence_without_stealing_local_labels(
             None,
         ],
     )
-    statuses: list[dict[str, str]] = []
 
     async def receive(reader: asyncio.StreamReader) -> Peers | None:
         del reader
-        statuses.append(dict(held))
         return next(told)
 
     monkeypatch.setattr(remote, "received", receive)
     with caplog.at_level(logging.WARNING, logger=remote.__name__):
         await endpoint._read(connection.reader, connection.writer)
     # A local agent's status stands; a peer's goes when its daemon stops telling it.
-    assert statuses == [
-        {"u@gpu1": "Mine"},
-        {"u@gpu1": "Mine", "v@gpu1": "Renaming"},
-        {"u@gpu1": "Mine"},
-    ]
+    assert status.call_args_list == [call("v@gpu1", "Renaming"), call("v@gpu1", "")]
     assert reach.call_args_list == [
         call("v@gpu1", relay=endpoint),
         call("v@gpu1", relay=endpoint),
@@ -994,9 +986,102 @@ def test_sessions_name_each_endpoint_and_the_resumed_conversation(
     assert list(session.endpoints()) == ["gpu1", "gpu1-2", "local"]
     assert session.endpoints()["local"].where == "local"
     assert re.fullmatch(r"[0-9a-f]{32}", RemoteSession([]).session_id)
+
+
+# Each server says how it names this session's agents to its other sessions: the
+# daemon appends the tail to the label as it was published, bare; a TLS server, to
+# the label this machine qualified. A server that says none names them nothing.
+@pytest.mark.parametrize(
+    ("local", "suffix", "names"),
+    [
+        (True, "#session", ["Agent#session"]),
+        (False, "#session", ["Agent@laptop#session"]),
+        (True, "", ["Agent"]),
+    ],
+    ids=["daemon", "tls", "older-server"],
+)
+def test_a_welcome_names_this_session_s_agents_as_that_server_does(
+    tmp_path: Path,
+    *,
+    local: bool,
+    suffix: str,
+    names: list[str],
+) -> None:
     team = Team(catalog=ModelCatalog(factories={}))
-    named = RemoteSession([], journal=tmp_path / "6cd7" / "session.jsonl", team=team)
-    assert team.session == named.session_id == "6cd7"
+    link = (
+        local_link(socket_address(tmp_path / "daemon.sock"))
+        if local
+        else tls_link(SavedRemote(url=_URL))
+    )
+    endpoint = _endpoint_on(team, link)
+    endpoint._welcome(replace(_welcome(), peer_messaging=True, suffix=suffix))
+    # Named so only to the peers that server gave this session.
+    assert team.names("Agent") == ["Agent"]
+
+    endpoint._peered(Peers(labels=("peer#other",)))
+
+    assert team.names("Agent") == names
+
+
+# The name holds while the server gives this session a peer, and by what the server
+# last said: removing it, its peers leaving, or a new name for itself ends it.
+@pytest.mark.parametrize("ends", ["removed", "peers-gone", "renamed", "unnamed"])
+def test_a_server_names_this_session_s_agents_only_while_it_holds_their_peers(
+    tmp_path: Path,
+    ends: str,
+) -> None:
+    team = Team(catalog=ModelCatalog(factories={}))
+    endpoint = _endpoint_on(team, local_link(socket_address(tmp_path / "daemon.sock")))
+    endpoint._welcome(replace(_welcome(), suffix="#session"))
+    endpoint._peered(Peers(labels=("peer#other",)))
+    assert team.names("Agent") == ["Agent#session"]
+
+    if ends == "removed":
+        endpoint.remove()
+    elif ends == "peers-gone":
+        endpoint._peered(Peers(labels=()))
+    elif ends == "renamed":
+        endpoint._welcome(replace(_welcome(), name="gpu2", resumed=True, suffix="#s2"))
+    else:
+        endpoint._welcome(replace(_welcome(), resumed=True))
+
+    assert team.names("Agent") == (["Agent#s2"] if ends == "renamed" else ["Agent"])
+    assert team.local("Agent#session") == "Agent#session"
+
+
+# An agent that wrote first is reached by its note alone, never by a ``Peers``: a
+# server removed takes it too, or a message to it would go to a server gone.
+def test_removing_a_server_drops_every_agent_reached_through_it(tmp_path: Path) -> None:
+    team = Team(catalog=ModelCatalog(factories={}))
+    endpoint = _endpoint_on(team, local_link(socket_address(tmp_path / "daemon.sock")))
+    other = _endpoint_on(team, tls_link(SavedRemote(url=_URL)))
+    endpoint._peered(Peers(labels=("peer#s2",)))
+    endpoint._received(
+        Note(id="n", sender="writer#s3", recipient="Agent", content="hi", kind="tell"),
+    )
+    other._peered(Peers(labels=("kid",)))
+    assert team.outside == ["peer#s2", "writer#s3", "kid@gpu1"]
+
+    endpoint.remove()
+
+    assert team.outside == ["kid@gpu1"]
+
+
+# A TLS server lists this session's own hosted agents whatever its grant says; only
+# a grant of peer messaging lets other sessions name the agents here.
+def test_a_server_that_withdraws_peer_messaging_names_this_session_s_agents_nothing() -> (
+    None
+):
+    team = Team(catalog=ModelCatalog(factories={}))
+    endpoint = _endpoint_on(team, tls_link(SavedRemote(url=_URL)))
+    endpoint._welcome(replace(_welcome(), peer_messaging=True, suffix="#session"))
+    endpoint._peered(Peers(labels=("kid",)))
+    assert team.names("Agent") == ["Agent@laptop#session"]
+
+    endpoint._welcome(replace(_welcome(), resumed=True, suffix="#session"))
+
+    assert team.outside == ["kid@gpu1"]
+    assert team.names("Agent") == ["Agent"]
 
 
 def test_reminders_report_changes_once_per_agent(

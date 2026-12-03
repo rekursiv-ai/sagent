@@ -630,10 +630,26 @@ def test_a_member_named_as_other_sessions_name_it_resolves_to_its_label(
 ) -> None:
     team = _family(tmp_path)
     assert team.resolve("a#s1", by="Agent") == []
-    team.session = "s1"
+    assert team.names("a") == ["a"]
+    # A directory names the agents here only to the peers it gave them.
+    local, gpu1 = _Relayed(suffix="#s1"), _Relayed(suffix="@laptop#s1")
+    team.reach("p#s2", relay=local)
+    team.reach("q#s3", relay=gpu1)
+    team.reach("v@gpu1", relay=_Relayed())
+    assert team.names("a") == ["a#s1", "a@laptop#s1"]
     assert team.resolve("a#s1", by="Agent") == ["a"]
+    assert team.resolve("a@laptop#s1", by="Agent") == ["a"]
     assert team.resolve("a#s2", by="Agent") == []
     assert team.resolve("nobody#s1", by="Agent") == []
+    # A directory whose last peer is gone names them nothing.
+    team.unreach("q#s3")
+    assert team.names("a") == ["a#s1"]
+    assert team.resolve("a@laptop#s1", by="Agent") == []
+    team.unreach("p#s2")
+    assert team.names("a") == ["a"]
+    # A member labelled so is named by its own label first.
+    _ = team.join(_agent(tmp_path), label="a#s1")
+    assert team.resolve("a#s1", by="Agent") == ["a#s1"]
 
 
 def test_a_watcher_is_its_roots_parent_and_ancestor(tmp_path: Path) -> None:
@@ -641,7 +657,8 @@ def test_a_watcher_is_its_roots_parent_and_ancestor(tmp_path: Path) -> None:
     _ = team.join(_agent(tmp_path), label="watcher")
     team.watch("watcher", "Agent")
 
-    assert team.watching == {"watcher": True}
+    assert team.watching("watcher")
+    assert not team.watching("Agent")
     assert team.resolve("parent", by="Agent") == ["watcher"]
     assert team.resolve("ancestors", by="a1") == ["a", "Agent", "watcher"]
     assert team.watched("watcher") == "Agent"
@@ -654,7 +671,38 @@ def test_a_watcher_is_its_roots_parent_and_ancestor(tmp_path: Path) -> None:
 
     _ = team.leave("watcher")
     assert team.resolve("parent", by="Agent") == []
-    assert team.watching == {}
+    assert not team.watching("watcher")
+
+
+# Only a watcher has a feed to turn off; the team keeps who is sent one.
+def test_a_watcher_s_feed_is_turned_off_and_on_through_the_team(tmp_path: Path) -> None:
+    team = _family(tmp_path)
+    _ = team.join(_agent(tmp_path), label="watcher")
+    team.watch("watcher", "Agent")
+
+    team.set_watching("watcher", sent=False)
+    assert not team.watching("watcher")
+    team.set_watching("watcher", sent=True)
+    assert team.watching("watcher")
+    with pytest.raises(ValueError, match=r"^'a' watches no agent\.$"):
+        team.set_watching("a", sent=True)
+
+
+# A spawn's result tells the parent of its run, so the child's idle does not; the
+# hold ends with the run, however it ends.
+def test_a_spawn_awaits_its_child_only_while_it_runs(tmp_path: Path) -> None:
+    team = _family(tmp_path)
+    held: list[bool] = []
+
+    def run() -> None:
+        with team.awaiting("a"):
+            held.append(team.awaited("a"))
+            raise RuntimeError("cut")
+
+    with pytest.raises(RuntimeError, match="cut"):
+        run()
+    assert held == [True]
+    assert team.awaited("a") is False
 
 
 def test_a_request_is_owed_and_a_reply_settles_it(tmp_path: Path) -> None:
@@ -743,12 +791,11 @@ def test_one_who_rejoins_under_a_leaver_s_label_takes_up_none_of_its_ties(
     team = _family(tmp_path)
     team.send("Agent", "a", "x")
     team.send("a", "b", "y")
-    team.awaited.add("a")
-
-    _ = team.leave("a1")
-    _ = team.leave("a")
-    _ = team.join(_agent(tmp_path, team), label="a", parent="Agent")
-    _complete_responses_and_idle(team["a"], reply("back"))
+    with team.awaiting("a"):
+        _ = team.leave("a1")
+        _ = team.leave("a")
+        _ = team.join(_agent(tmp_path, team), label="a", parent="Agent")
+        _complete_responses_and_idle(team["a"], reply("back"))
 
     assert (team.owes("a"), team.owes("b")) == ({}, {})
     assert _told(team["Agent"]) == [("a", "[a is idle] back")]
@@ -859,7 +906,7 @@ def test_a_watched_debtor_that_stops_leaves_its_watcher_to_the_feed(
     _ = team.join(_agent(tmp_path, team))
     _ = team.join(_agent(tmp_path, team), label="watcher")
     team.watch("watcher", "Agent")
-    team.watching["watcher"] = watching
+    team.set_watching("watcher", sent=watching)
     team.send("watcher", "Agent", "check x")
 
     team["Agent"].runtime.publish(types.ModelResponseStarted())
@@ -1342,16 +1389,16 @@ def test_a_spawned_child_waiting_out_a_quota_tells_its_parent_too(
 ) -> None:
     """A spawn's result tells of the child's stop, never of its wait."""
     team = _family(tmp_path)
-    team.awaited.add("a")
     a = team["a"].runtime
-    a.publish(
-        types.ModelResponseSuspended(
-            exception=RateLimitedError("spent"),
-            retry_at=datetime.fromtimestamp(_NOON + 5.0, UTC),
-            failures_in_a_row=1,
-        ),
-    )
-    a.publish(ModelIdle(outcome=Failed(exception=ValueError("down"))))
+    with team.awaiting("a"):
+        a.publish(
+            types.ModelResponseSuspended(
+                exception=RateLimitedError("spent"),
+                retry_at=datetime.fromtimestamp(_NOON + 5.0, UTC),
+                failures_in_a_row=1,
+            ),
+        )
+        a.publish(ModelIdle(outcome=Failed(exception=ValueError("down"))))
 
     assert _told(team["Agent"]) == [
         ("a", "[a waiting until Wed Oct 28 12:00:05] RateLimitedError: spent"),
@@ -1385,10 +1432,10 @@ def test_the_users_first_message_spares_the_agent_it_went_to(tmp_path: Path) -> 
 
 def test_a_root_and_a_child_whose_spawn_awaits_it_tell_no_one(tmp_path: Path) -> None:
     team = _family(tmp_path)
-    team.awaited.add("b")
 
     _complete_responses_and_idle(team["Agent"], reply("root done"))
-    _complete_responses_and_idle(team["b"], reply("b done"))
+    with team.awaiting("b"):
+        _complete_responses_and_idle(team["b"], reply("b done"))
 
     assert [_told(team[label]) for label in team] == [[], [], [], []]
 
@@ -2375,6 +2422,7 @@ class _Relayed:
     sent: list[tuple[str, str, str, MessageKind]] = field(
         default_factory=list[tuple[str, str, str, "MessageKind"]],
     )
+    suffix: str = ""
 
     def send(
         self,
@@ -2442,10 +2490,24 @@ def test_a_status_is_published_and_forgotten_with_its_agent(tmp_path: Path) -> N
     changed: list[dict[str, str]] = []
     team.changes.add(lambda: changed.append(dict(team.statuses)))
     team.set_status("Agent", "Fixing the parser")
-    team.statuses["far#session"] = "Renaming stop"
+    team.set_status("far#session", "Renaming stop")
     team.unreach("far#session")
     assert changed == [{"Agent": "Fixing the parser"}]
     assert team.statuses == {"Agent": "Fixing the parser"}
+
+
+# A peer's status, or the model's, is read into every reminder: one short line.
+def test_a_status_is_kept_as_one_short_line_and_cleared_when_empty(
+    tmp_path: Path,
+) -> None:
+    team, _ = _reaching(tmp_path, "far#session")
+    changed: list[dict[str, str]] = []
+    team.changes.add(lambda: changed.append(dict(team.statuses)))
+    team.set_status("Agent", " Fixing\nthe \t parser ")
+    team.set_status("far#session", "x" * 200)
+    team.set_status("Agent", "")
+    assert changed == [{"Agent": "Fixing the parser"}, {"far#session": "x" * 80}]
+    assert team.statuses == {"far#session": "x" * 80}
 
 
 @pytest.mark.parametrize("kind", ["ask", "reply", "tell"])
@@ -2514,6 +2576,19 @@ def test_outside_members_are_reached_by_name_and_never_taken(tmp_path: Path) -> 
     team.unreach("far")
     assert team.outside == ["Agent_0"]
     assert team.resolve("far", by="Agent") == []
+
+
+# A relay gone takes every agent it reached, and what each owed or was owed.
+def test_unreaching_a_relay_forgets_each_agent_it_reached_alone(tmp_path: Path) -> None:
+    team, relay = _reaching(tmp_path, "far", "kin")
+    other = _Relayed()
+    team.reach("near", relay=other)
+    assert team.book("Agent", "far", "look") == "ask"
+
+    team.unreach_through(relay)
+
+    assert team.outside == ["near"]
+    assert team.owes("far") == {}
 
 
 def test_the_user_s_first_word_nudges_no_outside_debtor(tmp_path: Path) -> None:

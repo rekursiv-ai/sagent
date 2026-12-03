@@ -288,6 +288,9 @@ class Endpoint:
         self._session_id = session_id
         self._client = client
         self._team = team
+        self._named = ""
+        """What the server last said it appends to a label this session publishes."""
+
         self._peers: tuple[str, ...] = ()
         self._notes: dict[str, Note] = {}
         self._seen_notes: set[str] = set()
@@ -316,6 +319,22 @@ class Endpoint:
     def up(self) -> bool:
         """Return whether a call made now reaches the server."""
         return self._writer is not None
+
+    # The server lists this session's own hosted agents whatever its grant says, so
+    # only a grant of peer messaging lets other sessions name the agents here.
+    @property
+    def suffix(self) -> str:
+        """Return what other sessions there append to a label here, such as ``#6cd7``.
+
+        Returns:
+          suffix: The server's ``Welcome.suffix`` after the label as this machine
+            publishes it; ``""`` without peer messaging, or from a server that
+            names none.
+
+        """
+        if not (self._named and self._peer_messaging):
+            return ""
+        return self._here("") + self._named
 
     async def until(self, holds: Callable[[Endpoint], bool]) -> None:
         """Return once ``holds`` is true of this endpoint, as it goes up and down."""
@@ -485,7 +504,8 @@ class Endpoint:
             _fail(result, ValueError(f"{self.name} was removed from this session."))
         self._pending.clear()
         self.bye()
-        self._peered(Peers(labels=()))
+        self._peers = ()
+        self._team.unreach_through(self)
 
     def bye(self) -> None:
         """Tell the server this session ends, and fail every call still waiting."""
@@ -541,6 +561,7 @@ class Endpoint:
         self.name, self.error = self._link.name or answer.name, ""
         self._granted(answer.tools)
         self._peer_messaging = self._link.peer_messaging or answer.peer_messaging
+        self._named = answer.suffix
         # A new session's host has no agents yet.
         if not answer.resumed:
             self._peered(Peers(labels=()))
@@ -700,7 +721,7 @@ class Endpoint:
 
     # An agent here keeps its own status, whatever the host says of its label.
     def _peered(self, peers: Peers) -> None:
-        """Take ``peers``, as the host names them, for the agents there, with their statuses."""
+        """Take ``peers``, as the host names them, for the agents there, and statuses."""
         there = tuple(self._there(label) for label in peers.labels)
         for label in self._peers:
             if label not in there:
@@ -708,12 +729,8 @@ class Endpoint:
         self._peers = there
         self._reach(there)
         for label, name in zip(peers.labels, there, strict=True):
-            if name in self._team:
-                continue
-            if status := peers.statuses.get(label, ""):
-                self._team.statuses[name] = status
-            else:
-                _ = self._team.statuses.pop(name, None)
+            if name not in self._team:
+                self._team.set_status(name, peers.statuses.get(label, ""))
 
     def _reach(self, labels: Iterable[str]) -> None:
         """Make each agent there an outside member; log one labelled as one here."""
@@ -808,7 +825,6 @@ class RemoteSession(AsyncResource):
         self._team = (
             team if team is not None else Team(catalog=ModelCatalog(factories={}))
         )
-        self._team.session = self.session_id
         self._client = client or socket.gethostname()
         self._retry_sec = retry_sec
         self._ping_sec = ping_sec
