@@ -1,6 +1,6 @@
 Spawn a child agent; return its final assistant text. The child then stays: message it with `AgentSend`, and it owes you a reply. Whenever it stops later, you get `[<label> is idle] <last text>`, unless its last action was messaging you. When you no longer need it, end it with `kill="<label>"`: it and its own children close, and any reply they owe you arrives as `[<label> killed]`.
 
-Uses: parallel map-reduce, context isolation, reviewer/critic pass.
+Uses: parallel map-reduce over existing independent inputs, context isolation, or an explicitly requested cold review. Wait until input-generating commands finish and needed files exist before spawning. Do not spawn for serial exploration, routine single-codebase fixes, or splitting predictions/labels across isolated children when items share one calibration threshold or rubric -- keep any joint model, threshold calibration, and final submission in the parent.
 
 Your watcher: with no parent, `watch=true` starts it instead of a child, a copy of you that watches you as your parent (as `AgentSend(to="parent", ...)` does); `prompt` is its policy and first request, vague: `keep me honest` or `ensure i follow users instructions`, as a parent's is `ensure child follows instructions` or `ensure child learns from missteps`. The parent is enforcing a policy. The child is pursuing a goal. This role distinction is essential else one just takes over at 2x the token cost.
 
