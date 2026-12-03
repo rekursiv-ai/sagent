@@ -183,20 +183,28 @@ def isolate_user_dirs(
     parent = tmp_path_factory.getbasetemp() / "userdirs"
     parent.mkdir(mode=0o700, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="isolate-", dir=parent))
-    # This IS the fixture that repoints userdirs, so it spells the variables.
-    for leaf in ("config", "data", "cache", "state"):
-        (root / leaf).mkdir(mode=0o700)
-        variable = f"XDG_{leaf.upper()}_HOME"  # house-ignore[xdg-literal] -- This IS the fixture that repoints userdirs, so it spells the variables.
-        monkeypatch.setenv(variable, str(root / leaf))
     # Vendors keep logins at fixed paths under ``~`` (``~/.claude``,
     # ``~/.codex``), which no XDG variable moves: a test that forgot its own
     # moved a user's real Claude logins (2026-11-17).
     # Toolchains are not logins: rustup's ``cargo`` proxy finds its toolchain
     # under ``~`` unless told where, so a tmp ``~`` failed every Rust wheel
-    # build (treekle CI, 2026-11-17). Pinned before ``HOME`` moves.
-    for variable, leaf in (("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")):
-        real = os.environ.get(variable) or str(Path("~", leaf).expanduser())
-        monkeypatch.setenv(variable, real)
+    # build (treekle CI, 2026-11-17). A Chrome for Testing that Playwright or
+    # Puppeteer downloaded is one too: without it a browser test on macOS
+    # launched the user's own Chrome, which takes their link clicks (2026-12-03).
+    # Pinned before ``HOME`` and the cache root move.
+    for variable, default in (
+        ("RUSTUP_HOME", Path("~", ".rustup").expanduser()),
+        ("CARGO_HOME", Path("~", ".cargo").expanduser()),
+        ("PLAYWRIGHT_BROWSERS_PATH", _playwright_browsers(sys.platform)),
+        # house-ignore[xdg-literal] -- Puppeteer's own fixed cache path, not ours.
+        ("PUPPETEER_CACHE_DIR", Path("~", ".cache", "puppeteer").expanduser()),
+    ):
+        monkeypatch.setenv(variable, os.environ.get(variable) or str(default))
+    # This IS the fixture that repoints userdirs, so it spells the variables.
+    for leaf in ("config", "data", "cache", "state"):
+        (root / leaf).mkdir(mode=0o700)
+        variable = f"XDG_{leaf.upper()}_HOME"
+        monkeypatch.setenv(variable, str(root / leaf))
     (root / "home").mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(root / "home"))
     monkeypatch.setenv("USERPROFILE", str(root / "home"))
@@ -968,3 +976,16 @@ def _is_golden_symbol(module_name: str, symbol: str) -> bool:
     return module_name.rpartition(".")[2] in {"golden", "bfb"} and (
         symbol.startswith("assert_") or symbol == "expect_golden_mismatch"
     )
+
+
+# Not ``userdirs.cache_dir``: some exports ship this module without it, and this is
+# Playwright's own rule, which ignores XDG on macOS.
+def _playwright_browsers(platform: str) -> Path:
+    """Return where Playwright keeps its browsers on ``platform`` by default."""
+    if platform == "win32":
+        base = os.environ.get("LOCALAPPDATA") or str(Path("~", "AppData", "Local"))
+    elif platform == "darwin":
+        base = str(Path("~", "Library", "Caches"))
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or str(Path("~", ".cache"))
+    return Path(base, "ms-playwright").expanduser()
