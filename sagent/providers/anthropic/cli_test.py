@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, override
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 import io
@@ -16,6 +16,7 @@ import re
 import stat
 import tempfile
 import time
+import traceback
 
 from PIL import Image
 from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
@@ -626,14 +627,44 @@ async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
 
 
 @pytest.mark.asyncio
-async def test_claude_exiting_mid_turn_is_a_disconnect(
-    claude: _Stub,
-    shared: _Resources,
+async def test_claude_stdout_closure_reports_its_exit_status() -> None:
+    stdout = asyncio.StreamReader()
+    stdout.feed_eof()
+    claude = cli._Claude(Mock(stdout=stdout, returncode=17), started_with=())
+    with pytest.raises(DisconnectedError, match=r"claude.*stdout.*exit status 17"):
+        await anext(claude.read(Mock()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [BrokenPipeError, ConnectionResetError, OSError, asyncio.CancelledError],
+)
+@pytest.mark.parametrize("phase", ["write", "drain"])
+async def test_claude_stdin_failure_is_not_replayed(
+    failure: type[BaseException],
+    phase: str,
 ) -> None:
-    claude.script()  # The stub exits on the first line, as a crash would.
-    model = _model(shared)
-    with pytest.raises(DisconnectedError, match=r"^claude exited before its answer$"):
-        await _stream(model, Request(records=(UserMessage(content="hi"),)))
+    error = failure("private diagnostic")
+    write = Mock(side_effect=error if phase == "write" else None)
+    drain = AsyncMock(side_effect=error if phase == "drain" else None)
+    writer = Mock(write=write, drain=drain)
+    claude = cli._Claude(Mock(stdin=writer, returncode=17), started_with=())
+    if failure in (BrokenPipeError, ConnectionResetError):
+        with pytest.raises(
+            RuntimeError,
+            match=r"claude.*stdin.*exit status 17",
+        ) as caught:
+            await claude.say([])
+        assert "private diagnostic" not in "".join(
+            traceback.format_exception(caught.value),
+        )
+    else:
+        with pytest.raises(failure) as raw:
+            await claude.say([])
+        assert raw.value is error
+    write.assert_called_once()
+    assert drain.await_count == (1 if phase == "drain" else 0)
 
 
 @pytest.mark.parametrize(
@@ -1335,8 +1366,14 @@ class _Unpiped(AsyncResource):
     def __init__(self, *, piped: str) -> None:
         self._piped = piped
 
-    async def acquire(self, argv: Sequence[str], *, env: Mapping[str, str]) -> Process:
-        del argv, env
+    async def acquire(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        prestart: bool = True,
+    ) -> Process:
+        del argv, env, prestart
         stdin = (
             asyncio.subprocess.PIPE
             if self._piped == "stdin"

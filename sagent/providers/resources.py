@@ -38,7 +38,13 @@ else:
     httpx2 = lazy_import("httpx2")
 
 
-__all__ = ["Closable", "SharedResources", "SubprocessPool", "close_all"]
+__all__ = [
+    "Closable",
+    "SharedResources",
+    "SubprocessPool",
+    "cli_exit_message",
+    "close_all",
+]
 
 
 class SubprocessPool(AsyncResource):
@@ -57,12 +63,19 @@ class SubprocessPool(AsyncResource):
             tuple[str, asyncio.Task[Process]],
         ] = {}
 
-    async def acquire(self, argv: Sequence[str], *, env: Mapping[str, str]) -> Process:
-        """Return a process running ``argv`` in ``env``, and start its successor.
+    async def acquire(
+        self,
+        argv: Sequence[str],
+        *,
+        env: Mapping[str, str],
+        prestart: bool = True,
+    ) -> Process:
+        """Return a process running ``argv`` in ``env``.
 
         Args:
           argv: The command line.
           env: The environment.
+          prestart: Reuse and replenish a spare. Disable for unique launches.
 
         Returns:
           process: The spare started earlier for this command line, if it is
@@ -70,6 +83,8 @@ class SubprocessPool(AsyncResource):
             now.
 
         """
+        if not prestart:
+            return await self._spawn(argv, env=env)
         key = (tuple(argv), tuple(sorted(env.items())))
         found = await asyncio.to_thread(
             lambda: shutil.which(argv[0], path=env.get("PATH")),
@@ -128,6 +143,7 @@ class SubprocessPool(AsyncResource):
             group=True,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
+            # Vendor stderr may include the private MCP URL or credentials.
             stderr=asyncio.subprocess.DEVNULL,
             env=env,
             # Claude's stream-json lines carry whole tool inputs and outputs;
@@ -136,6 +152,31 @@ class SubprocessPool(AsyncResource):
         )
         self._live.add(child.process)
         return child.process
+
+
+async def cli_exit_message(
+    message: str,
+    *,
+    process: Process,
+    wait_sec: float = 0.1,
+) -> str:
+    """Describe a CLI pipe failure before cleanup can signal the child.
+
+    Args:
+      message: The pipe failure, without any subprocess text.
+      process: The CLI whose pipe failed.
+      wait_sec: How long to wait for an exit status after a pipe fails.
+
+    Returns:
+      diagnostic: The pipe failure with the exit status when available.
+
+    """
+    try:
+        async with asyncio.timeout(wait_sec):
+            status = await Child(process=process, group=False, grace_sec=0).exited()
+    except TimeoutError:
+        return message
+    return f"{message} (exit status {status})"
 
 
 class SharedResources(AsyncResource):

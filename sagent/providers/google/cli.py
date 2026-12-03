@@ -59,7 +59,7 @@ from sagent.model.types import Response, TextChunk
 from sagent.providers import google
 from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.google import wire
-from sagent.providers.resources import SharedResources
+from sagent.providers.resources import SharedResources, cli_exit_message
 from sagent.providers.retry import account_key, retried
 from sagent.providers.table import HasModels
 from sagent.types import AsyncResource
@@ -331,10 +331,8 @@ class GoogleCLIModel(AsyncResource):
         drop = {"GEMINI_API_KEY", "GOOGLE_API_KEY"}
         env = {key: value for key, value in os.environ.items() if key not in drop}
         env |= {"HOME": str(home), "USERPROFILE": str(home)}
-        process = await self.provider.resources.process_pool("agy").acquire(
-            argv,
-            env=env,
-        )
+        pool = self.provider.resources.process_pool("agy")
+        process = await pool.acquire(argv, env=env, prestart=False)
         self._agy = _Agy(
             process,
             home=home,
@@ -532,9 +530,17 @@ class _Agy:
         stdin = self.process.stdin
         # The pool starts every process with pipes.
         assert isinstance(stdin, asyncio.StreamWriter)
-        line = {"event": "user", "message": {"content": text}}
-        stdin.write(json_dumps(line).encode() + b"\n")
-        await stdin.drain()
+        line = json_dumps({"event": "user", "message": {"content": text}}).encode()
+        try:
+            stdin.write(line + b"\n")
+            await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        else:
+            return
+        # A failed drain cannot tell whether agy received the turn.
+        message = await cli_exit_message("agy stdin write failed", process=self.process)
+        raise RuntimeError(message)
 
     async def read(self, turn: _Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
         """Collect ``turn`` until it ends or the model calls our tools.
@@ -628,7 +634,11 @@ class _Agy:
             return call
         raw, self._line = self._line.result(), None
         if not raw:
-            raise DisconnectedError("agy exited before its answer")
+            message = await cli_exit_message(
+                "agy stdout closed before its answer",
+                process=self.process,
+            )
+            raise DisconnectedError(message)
         # A line that is no JSON, as a warning, says nothing to us.
         try:
             return json_loads(raw, dict[str, object])

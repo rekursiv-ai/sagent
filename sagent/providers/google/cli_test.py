@@ -16,6 +16,7 @@ import os
 import shutil
 import stat
 import tempfile
+import traceback
 
 from treekle import PlainTree, json_dumps, json_loads
 
@@ -71,7 +72,7 @@ async def agy_stream(
 ) -> AsyncIterator[tuple[cli._Agy, asyncio.StreamReader]]:
     stdout = asyncio.StreamReader()
     agy = cli._Agy(
-        Mock(stdout=stdout),
+        Mock(stdout=stdout, returncode=None),
         home=tmp_path,
         started_with=(),
         quiet_sec=GoogleCLIModel.quiet_sec,
@@ -189,6 +190,7 @@ async def test_agy_runs_as_our_agent_in_a_home_of_its_own(
                 "gemini-3.8-flash-high",
             ],
             env=env,
+            prestart=False,
         )
         mounted.assert_awaited_once_with()
         assert pools.call_args_list == [call("agy")]
@@ -440,6 +442,7 @@ async def test_stdout_keeps_streaming_while_a_tool_call_has_not_arrived(
     stdout.feed_data(json_dumps(_result()).encode() + b"\n")
     assert await agy._next(mount) == _result()
     assert agy._call is None
+    assert agy._expecting is False
     received.assert_awaited_once_with()
 
 
@@ -830,9 +833,47 @@ async def test_agy_exiting_before_its_result_is_a_disconnect(
     stream = agy.read(turn, mount=Mock())
     if text:
         assert await anext(stream) == TextChunk(text=text)
-    with pytest.raises(DisconnectedError, match=r"^agy exited before its answer$"):
+    with pytest.raises(
+        DisconnectedError,
+        match=r"^agy stdout closed before its answer$",
+    ):
         await anext(stream)
     assert turn.text == ([text] if text else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [BrokenPipeError, ConnectionResetError, OSError, asyncio.CancelledError],
+)
+@pytest.mark.parametrize("phase", ["write", "drain"])
+async def test_agy_stdin_failure_is_not_replayed(
+    tmp_path: Path,
+    failure: type[BaseException],
+    phase: str,
+) -> None:
+    error = failure("private diagnostic")
+    write = Mock(side_effect=error if phase == "write" else None)
+    drain = AsyncMock(side_effect=error if phase == "drain" else None)
+    writer = Mock(spec=asyncio.StreamWriter, write=write, drain=drain)
+    agy = cli._Agy(
+        Mock(stdin=writer, returncode=17),
+        home=tmp_path,
+        started_with=(),
+        quiet_sec=GoogleCLIModel.quiet_sec,
+    )
+    if failure in (BrokenPipeError, ConnectionResetError):
+        with pytest.raises(RuntimeError, match=r"agy.*stdin.*exit status 17") as caught:
+            await agy.prompt("hi")
+        assert "private diagnostic" not in "".join(
+            traceback.format_exception(caught.value),
+        )
+    else:
+        with pytest.raises(failure) as raw:
+            await agy.prompt("hi")
+        assert raw.value is error
+    write.assert_called_once()
+    assert drain.await_count == (1 if phase == "drain" else 0)
 
 
 @pytest.mark.asyncio
