@@ -1636,14 +1636,14 @@ async def test_send_parent_from_a_root_starts_its_watcher_once(
         await desk.commands("/send parent and brief")
         await desk.commands("/parent.watcher on")
         await desk.commands("/parent.watcher")
-        assert team.watching == {"watcher": True}
+        assert team.watching("watcher")
         await desk.commands("/parent.watcher off")
         await desk.commands("/parent.watcher")
         await desk.commands("/parent.help watcher")
 
         watcher = team["watcher"]
         assert team.resolve("parent", by="Agent") == ["watcher"]
-        assert team.watching == {"watcher": False}
+        assert not team.watching("watcher")
         inbox = [
             m.content or ""
             for m in watcher.runtime.inbox.drain_nowait()

@@ -645,6 +645,7 @@ class Server(AsyncResource):
                             resumed=resumed,
                             calls=tuple(session.unacked),
                             tools={},
+                            suffix=session.suffix,
                         ),
                     ),
                 )
@@ -673,16 +674,28 @@ class Server(AsyncResource):
                     if other is session or not other.peer_messaging:
                         continue
                     named.extend(
-                        (f"{label}#{other.id}", other.statuses.get(label, ""))
+                        (f"{label}{other.suffix}", other.statuses.get(label, ""))
                         for label in other.labels
                     )
                     named.extend(
-                        (f"{label}@host#{other.id}", other.peer_statuses.get(label, ""))
+                        (
+                            f"{label}{other.hosted_suffix}",
+                            other.peer_statuses.get(label, ""),
+                        )
                         for label in other.public_peers
                     )
             session.writer.write(encoded(_peers(named)))
             if session.host is not None and not session.reason:
-                session.host.writer.write(encoded(_peers(named[len(session.peers) :])))
+                session.host.writer.write(
+                    encoded(
+                        replace(
+                            _peers(named[len(session.peers) :]),
+                            suffix=session.hosted_suffix
+                            if session.peer_messaging
+                            else "",
+                        ),
+                    ),
+                )
 
     def _route_note(
         self,
@@ -724,7 +737,8 @@ class Server(AsyncResource):
             )
             return
         if note.id not in session.seen_notes:
-            sender = f"{note.sender}{'@host' if hosted else ''}#{session.id}"
+            tail = session.hosted_suffix if hosted else session.suffix
+            sender = f"{note.sender}{tail}"
             delivered = replace(note, sender=sender, recipient=label)
             if to_host and target.host is not None:
                 target.host.writer.write(encoded(delivered))
@@ -851,6 +865,7 @@ class Server(AsyncResource):
                     calls=(*session.running, *session.unacked),
                     tools=session.digests(),
                     peer_messaging=session.peer_messaging,
+                    suffix=session.suffix,
                 ),
             ),
         )
@@ -1222,6 +1237,16 @@ class _Session:
         """Return each tool granted, by name, as its ``ToolSpec.digest``."""
         return {name: self.specs[name].digest for name in self.granted}
 
+    @property
+    def suffix(self) -> str:
+        """Return what its labels end with as the other sessions are told them."""
+        return f"#{self.id}"
+
+    @property
+    def hosted_suffix(self) -> str:
+        """Return what its host's labels end with as the other sessions are told them."""
+        return f"@host{self.suffix}"
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _SavedSession:
@@ -1341,7 +1366,7 @@ def _granted(
 
 
 def _peers(named: Sequence[tuple[str, str]]) -> Peers:
-    """Return ``Peers`` of each label in ``named``, with each status it pairs; ``""`` for none."""
+    """Return ``Peers`` of each label in ``named``, and each status not ``""``."""
     return Peers(
         labels=tuple(label for label, _ in named),
         statuses={label: status for label, status in named if status},

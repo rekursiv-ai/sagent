@@ -130,8 +130,8 @@ def lines(
             case ContextCompaction():
                 out.append(f"r{n} [compact]")
             # Record 0 opens every session; it changes nothing.
-            case ContextClear(summary=summary) if n > 0:
-                out.append(f"r{n} [{'clear' if summary is None else 'summary'}]")
+            case ContextClear() if n > 0:
+                out.append(f"r{n} [{'summary' if record.summaries else 'clear'}]")
             case SessionContext():
                 out.append(f"r{n} [settings: {_settings(record)}]")
             case SystemMessage(subtype=subtype, content=content):
@@ -231,7 +231,7 @@ class Feed:
         """
         team = self.team
         if (
-            not team.watching.get(self.watcher, False)
+            not team.watching(self.watcher)
             or self.watcher not in team
             or self.watched not in team
         ):

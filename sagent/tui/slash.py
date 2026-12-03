@@ -368,12 +368,12 @@ class Commands:
             return []
 
         def value() -> str:
-            return "on" if team.watching[own] else "off"
+            return "on" if team.watching(own) else "off"
 
         async def apply(args: str) -> str:
             if args not in ("on", "off"):
                 raise SettingError(f"{args!r} is not one of: on, off")
-            team.watching[own] = args == "on"
+            team.set_watching(own, sent=args == "on")
             return value()
 
         return [

@@ -24,18 +24,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 
 import argparse
+import asyncio
 import functools
 
 import pypdfium2 as pdfium
 
 from sagent.model.exceptions import AuthError
 from sagent.providers import anthropic, google, openai
+from sagent.providers.google.cli import GoogleCLI
 from sagent.providers.table import ModelTable
 from sagent.scripts.check_catalog.sources import (
     Fetch,
     Finding,
     check_anthropic,
     check_google,
+    check_google_cli,
     check_openai,
 )
 from sagent.scripts.check_catalog.write import write
@@ -181,7 +184,20 @@ def _checks() -> dict[str, tuple[ModuleType, _Check]]:
 # Run only when named: a check that needs a login fails wherever there is none.
 def _every_check() -> dict[str, tuple[ModuleType, _Check]]:
     """Return every section that can be checked, the signed-in ones too."""
-    return {**_checks()}
+    return {**_checks(), "google-cli": (google, _check_google_cli)}
+
+
+# What agy offers is the login's, so it is asked of agy, not a page.
+def _check_google_cli(table: ModelTable, *, fetch: Fetch, today: date) -> list[Finding]:
+    """Return what agy offers now beside the CLI section's roles and rows."""
+    del fetch, today
+    return check_google_cli(table, listed=asyncio.run(_offered()))
+
+
+async def _offered() -> frozenset[str]:
+    """Return what agy offers the login it holds."""
+    async with GoogleCLI() as provider:
+        return await provider.available()
 
 
 def _document(package: ModuleType) -> Traversable:

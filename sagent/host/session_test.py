@@ -641,6 +641,15 @@ async def test_directory_withdrawal_preserves_private_routes_and_acknowledges_no
         assert note.id not in relay.pending
         assert team.outside == ["caller", "peer#other"]
         assert team.statuses == {"peer#other": "Renaming"}
+        # The directory names the agents here as it says; until then, bare.
+        assert team.names("kid") == ["kid"]
+        writer.write(
+            encoded(Peers(labels=("peer#other",), suffix="@host#s1"))
+            + _call("named", agent="a", window="w", tool="Train"),
+        )
+        assert (await _result(reader)).id == "named"
+        assert team.names("kid") == ["kid@host#s1"]
+        assert team.resolve("kid@host#s1", by="kid") == ["kid"]
         # A peer that clears its status shows none; the directory never sets the
         # status of an agent here, even one its label names.
         team.set_status("kid", "Mine")
@@ -658,6 +667,9 @@ async def test_directory_withdrawal_preserves_private_routes_and_acknowledges_no
         assert (await _result(reader)).id == "second"
         assert team.outside == ["caller"]
         assert team.statuses == {"kid": "Mine"}
+        # A directory that says no name names the agents here nothing.
+        assert team.names("kid") == ["kid"]
+        assert team.resolve("kid@host#s1", by="kid") == []
 
 
 @pytest.mark.asyncio
@@ -691,9 +703,12 @@ async def test_a_hosted_sender_is_told_when_the_directory_refuses_its_note(
         if not sender_present:
             assert team.leave("kid") is kid
             assert await _said(reader) == Peers(labels=())
+        assert "caller#s" in team.outside
         writer.write(encoded(Refused(id=note.id, reason="withdrawn")))
         writer.write(_call("barrier", agent="a", window="w", tool="Train"))
         assert (await _result(reader)).id == "barrier"
+        # The directory refused it: no route to it is kept.
+        assert "caller#s" not in team.outside
         assert team.owes("caller#s") == {}
         told = kid.runtime.inbox.drain_nowait()
         assert not [m for m in told if isinstance(m, AgentMessage)]

@@ -467,7 +467,7 @@ async def test_a_child_tells_its_parent_when_it_stops_but_not_after_its_spawn(
         recipient="Agent",
         content="[helper is idle] did more",
     )
-    assert setup.team.awaited == set()
+    assert not setup.team.awaited("helper")
     # The spawn's count of its run, and its watch for a wait, stop with the run.
     assert not any(
         isinstance(o, agent_spawn._Tally | agent_spawn._DetachOnWait)
@@ -2449,6 +2449,7 @@ class _Relayed:
     sent: list[tuple[str, str, str, MessageKind]] = field(
         default_factory=list[tuple[str, str, str, "MessageKind"]],
     )
+    suffix: str = ""
 
     def send(
         self,

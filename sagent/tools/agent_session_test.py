@@ -235,6 +235,17 @@ async def test_list_names_a_vendor_s_summary_and_shows_its_text(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_list_names_our_own_summary_as_a_summary(tmp_path: Path) -> None:
+    agent, tool = _setup(tmp_path)
+    agent.runtime.tape.append_clear()
+    agent.session.append(ContextCompaction(summary="The user asked."))
+
+    lines = (await _ask(tool, tmp_path, {"action": "list"})).splitlines()
+
+    assert lines == ["#0 summary (15 chars): The user asked."]
+
+
+@pytest.mark.asyncio
 async def test_list_says_what_each_entry_is_and_how_it_starts(tmp_path: Path) -> None:
     _, tool = _setup(tmp_path)
 
@@ -309,6 +320,17 @@ async def test_search_reads_the_whole_session_compacted_windows_too(
         ContextClear(summary="an older SUMMARY of the plan"),
         Thinking(content="thinking of the plan"),
         UncategorizedRecord(kind="note"),
+        # As sagent writes one: its summary its own record, after a kept head.
+        ContextClear(
+            summary="an import's",
+            history=(
+                UserMessage(content="kept"),
+                ContextCompaction(summary="our summary of the PLAN"),
+            ),
+        ),
+        ContextCompaction(summary="a vendor's plan summary", provider="openai"),
+        # A vendor's sealed summary holds no words to find.
+        ContextCompaction(provider="openai", block={"encrypted_content": "xxxx"}),
     )
     _, tool = _setup(tmp_path, journal=journal)
 
@@ -319,9 +341,13 @@ async def test_search_reads_the_whole_session_compacted_windows_too(
     assert found.splitlines() == [
         "record 0, ContextClear: ...an older SUMMARY of the plan...",
         "record 1, Thinking: ...thinking of the plan...",
+        "record 3, ContextClear: ...an import's our summary of the PLAN...",
+        "record 4, ContextCompaction: ...a vendor's plan summary...",
     ]
-    assert tool_args == 'record 4, ToolCall: ...Read {"file_path": "a.py"}...'
+    assert tool_args == 'record 7, ToolCall: ...Read {"file_path": "a.py"}...'
     assert none == "No record holds 'absent'."
+    sealed = await _ask(tool, tmp_path, {"action": "search", "text": "xxxx"})
+    assert sealed == "No record holds 'xxxx'."
     with pytest.raises(ValueError, match=r"^Say what to find in 'text'\.$"):
         _ = await _ask(tool, tmp_path, {"action": "search", "text": " "})
 

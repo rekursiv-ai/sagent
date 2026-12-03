@@ -3676,7 +3676,7 @@ async def _watched(
     _ = team.join(agent)
     async with team, agent:
         watcher = await main._watcher(team, agent, "keep it on target")
-        team.watching[watcher.runtime.tool_context.label] = watching
+        team.set_watching(watcher.runtime.tool_context.label, sent=watching)
         async with asyncio.timeout(2):
             return await main._headless(agent, _flags(), watcher=watcher)
 

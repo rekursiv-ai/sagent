@@ -43,6 +43,7 @@ from sagent.runtime.tape import (
     InvalidSpliceError,
     MaskRange,
     ReferrableTapeEvent,
+    SpliceEdits,
     TapeEvent,
     TapeRecord,
     TapeRef,
@@ -207,10 +208,10 @@ def validate_context(messages: Sequence[ModelContextEvent]) -> None:
     3. Two model turns have a user-side turn or a result between; user-side
        turns may follow one another, as the request merges them.
 
-    A ``SystemMessage`` or ``SessionContext`` is a harness note. Among a turn's
-    calls and results it is no one's turn, and every rule skips it; between two
-    model turns, one that ``parts_model_turns`` parts them, as a user-side turn
-    does.
+    A ``SystemMessage``, ``SessionContext`` or ``ContextCompaction`` is a note.
+    Among a turn's calls and results it is no one's turn, and every rule skips it;
+    between two model turns, one that ``parts_model_turns`` parts them, as a
+    user-side turn does.
 
     Args:
       messages: What the model would be sent.
@@ -226,7 +227,10 @@ def validate_context(messages: Sequence[ModelContextEvent]) -> None:
         match pairing.role:
             case "note":
                 if (
-                    isinstance(entry, SystemMessage | SessionContext)
+                    isinstance(
+                        entry,
+                        SystemMessage | SessionContext | ContextCompaction,
+                    )
                     and not pairing.waiting
                     and parts_model_turns(entry)
                 ):
@@ -338,6 +342,7 @@ class Tape(Sequence[TapeRecord]):
         entries_kept_verbatim: int = 0,
         paired_externally: frozenset[str] = frozenset(),
         discards_content: bool = False,
+        edits: SpliceEdits | None = None,
     ) -> TapeRef:
         """Append a ``ContextSplice`` to the tape.
 
@@ -356,6 +361,7 @@ class Tape(Sequence[TapeRecord]):
           paired_externally: Call ids whose partner lies outside ``replacement``.
           discards_content: Whether it replaces what it absorbs, as compaction
             does, rather than carrying it forward.
+          edits: What it changed of the context before it, when it says.
 
         Returns:
           ref: ``TapeRef`` minted for the new splice.
@@ -385,6 +391,7 @@ class Tape(Sequence[TapeRecord]):
                 summary_fallback_reason=summary_fallback_reason,
                 entries_kept_verbatim=entries_kept_verbatim,
                 paired_externally=paired_externally,
+                edits=edits,
             ),
         )
         return ref
@@ -617,19 +624,17 @@ def stubbed(
     indices: Sequence[int],
     *,
     stub: str,
-    shorten_only: bool = True,
 ) -> list[ModelContextEvent]:
     """Return ``context`` with the tool outputs at ``indices`` reading ``stub``.
 
     A detached call's stub, a killed call's, and a wake's news keep their first
-    line, which says which call it is and what became of it.
+    line, which says which call it is and what became of it. A prune passes only
+    the outputs a stub shortens (``prunable``).
 
     Args:
       context: The entries.
       indices: Positions in ``context``, each a tool's result or a wake's news.
       stub: What a dropped output reads.
-      shorten_only: Leave an output the stub would not shorten as it is, as a prune
-        does; ``False`` stubs every one, as withholding what a vendor refused does.
 
     Returns:
       stubbed: The entries, those at ``indices`` replaced.
@@ -643,8 +648,7 @@ def stubbed(
         output = out[i]
         if not isinstance(output, ToolMessage):
             raise TypeError(f"Entry {i} is no tool output.")
-        if not shorten_only or prunable(output, stub=stub):
-            out[i] = _pruned(output, stub=stub)
+        out[i] = _pruned(output, stub=stub)
     return out
 
 

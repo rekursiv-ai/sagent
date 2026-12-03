@@ -737,7 +737,7 @@ def test_only_a_tool_s_output_may_be_stubbed() -> None:
     assert _output_texts(entries) == ["x" * 400]
 
 
-def test_a_stub_never_lengthens_an_output() -> None:
+def test_a_stub_replaces_every_output_named_even_a_shorter_one() -> None:
     entries = [
         reply(calls=[call("Read", "c0")]),
         ToolMessage(call_id="c0", state="pending", shown=f"[detached]\n{'x' * 400}"),
@@ -745,11 +745,8 @@ def test_a_stub_never_lengthens_an_output() -> None:
     ]
     assert _output_texts(context.stubbed(entries, [1, 2], stub="[gone]")) == [
         "[detached]\n[gone]",
-        "ok",
+        "[gone]",
     ]
-    assert _output_texts(
-        context.stubbed(entries, [1, 2], stub="[gone]", shorten_only=False),
-    ) == ["[detached]\n[gone]", "[gone]"]
 
 
 def test_a_stubbed_output_keeps_the_line_that_says_which_call_and_what_became_of_it() -> (
@@ -769,7 +766,7 @@ def test_a_stubbed_output_keeps_the_line_that_says_which_call_and_what_became_of
         ToolMessage(call_id="c0", state="pending"),
     ]
 
-    after = context.stubbed(entries, [1, 2, 3, 5, 6], stub="[gone]")
+    after = context.stubbed(entries, [1, 2, 3, 5], stub="[gone]")
 
     assert _output_texts(after) == [
         "[detached]\n[gone]",

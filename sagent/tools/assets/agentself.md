@@ -3,7 +3,7 @@ Patch your own or a descendant's agent state.
 All arguments optional:
 - `agent` -- agent label or relation; omit for yourself. Your permissions apply;
   the target need not have AgentSelf.
-- `status` -- 3-7 words, sentence case. The session's title in the terminal. Set it after the first user message, and again when the session's focus changes.
+- `status` -- 3-7 words, sentence case. The session's title in the terminal, and what peers see beside your name. Set it after the first user message, and again when the session's focus changes.
 - `provider` / `model` -- switch model; the next model call uses it, keeping your window and settings where it offers them. `model` is a name or a role (`best`, `default`, `everyday`, `utility`), with tags in any order: a window (`+fullcontext`, `+200k`), an effort (`+highthink`), a tier (`+fast`). To get a bigger window, switch `model`.
 - `effort` / `budget` / `output` / `service_tier` -- reasoning and serving settings, validated against the model in force after any switch; an invalid one rejects the whole patch and nothing changes. `budget: none` stops reasoning; `output` is what of it comes back.
 - `compaction` -- who summarizes a full context: `bespoke` (sagent's own prompt) or `provider` (the vendor's API, where the model offers it). `provider` takes no instructions, so a compaction given what to keep, a session audit, or one keeping the head runs `bespoke`.

@@ -300,6 +300,22 @@ def pacific(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         assert base_dir_variables() == isolated
 
 
+def test_a_window_s_summaries_are_its_own_then_each_it_holds() -> None:
+    """An import's summary is the clear's own; sagent's is a record in its history."""
+    window = ContextClear(
+        summary="imported",
+        history=(
+            UserMessage(content="kept"),
+            ContextCompaction(summary="ours"),
+            ContextCompaction(provider="openai", block={"encrypted_content": "x"}),
+            ContextCompaction(summary=""),
+        ),
+    )
+
+    assert window.summaries == ("imported", "ours")
+    assert ContextClear(summary="").summaries == ()
+
+
 @pytest.mark.usefixtures("pacific")
 def test_turn_context_text_states_each_setting_on_its_own_line() -> None:
     context = SessionContext(

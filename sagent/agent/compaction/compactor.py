@@ -84,7 +84,14 @@ if TYPE_CHECKING:
     from sagent.runtime.types import Job, ModelContextEvent
 
 
-__all__ = ["Style", "SummaryCompactor", "halve", "summary_tokens", "text"]
+__all__ = [
+    "Style",
+    "SummaryCompactor",
+    "halve",
+    "summary_parts",
+    "summary_tokens",
+    "text",
+]
 
 
 type Style = Literal["summary", "session-audit"]
@@ -974,10 +981,10 @@ class SummaryCompactor:
         entries = list(replacement)
         skills, restored = self._skills_note(history)
         if skills:
-            _append_to_first_user(entries, skills, skills=restored)
+            _append_note(entries, skills, skills=restored)
         jobs = _jobs_note(self._agent.runtime.jobs)
         if jobs:
-            _append_to_first_user(entries, jobs)
+            _append_note(entries, jobs)
         return coalesce_roles(entries)
 
     # A summary keeps what a skill said to do, not its steps; the steps come back
@@ -1022,6 +1029,85 @@ class SummaryCompactor:
                 f" re-load with Skill: {', '.join(skipped)}.",
             )
         return "\n\n".join(lines), restored
+
+
+# Before summaries were their own record, ours was a user message merged with the
+# kept head before it, the user's unanswered turn after it, and the notes last. The
+# template's first line opened it and the resume instruction closed it, as they read
+# then: journals never change, so their words are kept here, not read from the
+# templates. Journals the experimental sagent wrote, which ``journal.legacy_journal``
+# upgrades, open with an earlier line, and one closed with an earlier instruction; a
+# summary whose close is not known keeps the rest of the message.
+def summary_parts(text: str) -> tuple[str, str, str] | None:
+    """Return the text before our summary in ``text``, the summary, and what follows.
+
+    Args:
+      text: A user message's text, as an older sagent wrote a window's start.
+
+    Returns:
+      parts: The kept head's words, the summary with its notes, and the user's
+        unanswered turn; ``None`` if ``text`` holds no summary of ours.
+
+    """
+    leads = (
+        (
+            "Another language model was working on this task and produced the"
+            " handoff summary below before its context window filled. Use it to"
+            " build on the work already done and avoid duplication. Trust the"
+            " summary's factual claims about prior work but verify any state on disk"
+            " before acting."
+        ),
+        (
+            "This session resumes a prior conversation whose context window was"
+            " exhausted."
+        ),
+        (
+            "This session is being continued from a previous conversation that ran"
+            " out of context."
+        ),
+    )
+    # A summary starts the message or a line of it; one quoted mid-line is no summary.
+    starts = [
+        at
+        for lead in leads
+        if (at := text.find(lead)) == 0 or (at > 0 and text[at - 1] == "\n")
+    ]
+    if not starts:
+        return None
+    start = min(starts)
+    closes = [
+        at + len(end)
+        for end in (
+            (
+                "Resume work immediately without preamble. Do not reference or"
+                " acknowledge this summary, do not recap prior work, and do not use"
+                ' transition phrases ("I\'ll continue", "picking up where we left'
+                ' off", etc.). Proceed as though no interruption occurred.'
+            ),
+            (
+                "Continue working autonomously. Do not ask the user any questions -"
+                " resume directly from the last task. If uncertain, pick the most"
+                " reasonable option and proceed."
+            ),
+            "Pick up the last task as if the break never happened.",
+        )
+        if (at := text.find(end, start)) >= 0
+    ]
+    end = min(closes, default=len(text))
+    rest = text[end:].removeprefix("\n\n")
+    notes = min(
+        (
+            at
+            for head in (
+                "Skills loaded before compaction",
+                "Active background tasks (re-surfaced post-compaction):",
+            )
+            if (at := rest.find(head)) >= 0
+        ),
+        default=len(rest),
+    )
+    summary = "\n\n".join(part for part in (text[start:end], rest[notes:]) if part)
+    return text[:start].rstrip("\n"), summary, rest[:notes].removesuffix("\n\n")
 
 
 def halve(sizes: Sequence[float], *, budget: float) -> int:
@@ -1138,8 +1224,8 @@ def _beside(
     direction: Literal["from", "up_to"],
     to_keep: list[ModelContextEvent],
 ) -> tuple[ModelContextEvent, ...]:
-    """Return ``content`` as a user message before a kept tail, or after a kept head."""
-    message = UserMessage(content=content)
+    """Return ``content`` as our summary before a kept tail, or after a kept head."""
+    message = ContextCompaction(summary=content)
     return coalesce_roles(
         (message, *to_keep) if direction == "from" else (*to_keep, message),
     )
@@ -1265,7 +1351,10 @@ def _skills_loaded(history: Sequence[ModelContextEvent]) -> list[str]:
         elif isinstance(entry, ToolMessage) and entry.call_id in loads:
             if entry.state == "done" and not entry.is_error:
                 seen.append(loads[entry.call_id])
-        elif isinstance(entry, (UserMessage, AgentMessage)):
+        elif isinstance(
+            entry,
+            (UserMessage, AgentMessage, ContextCompaction, SystemMessage),
+        ):
             # Restored blocks are written newest first. The names ride with the
             # message, not its text, which a user could have pasted.
             restored = from_plain(
@@ -1288,25 +1377,42 @@ def _jobs_note(jobs: Mapping[str, Job]) -> str:
     return "Active background tasks (re-surfaced post-compaction):\n" + "\n".join(lines)
 
 
-# ``skills`` names the skills ``text`` restores, kept on the message's ``extra``.
-def _append_to_first_user(
+# ``skills`` names the skills ``text`` restores, kept on the entry's ``extra``. A note
+# is the harness's, never a user's message: a refusal withholds the user's turn and
+# keeps it. Our summary takes it; with none, it is a note of its own, after a vendor's
+# summary, which is sent as its block alone, and first.
+def _append_note(
     entries: list[ModelContextEvent],
     text: str,
     *,
     skills: Sequence[str] = (),
 ) -> None:
-    """Append ``text`` to the first user message, or start the entries with one."""
+    """Append ``text`` to our summary, or to the compaction's note, made if need be."""
     extra: dict[str, PlainTree] = {"skills": list(skills)} if skills else {}
-    # A vendor's summary is sent as its block alone, and first.
     lead = 0
-    while lead < len(entries) and isinstance(entries[lead], ContextCompaction):
+    while (
+        lead < len(entries)
+        and isinstance(lead_entry := entries[lead], ContextCompaction)
+        and lead_entry.provider
+    ):
         lead += 1
-    for i, entry in enumerate(entries[lead:], start=lead):
-        if isinstance(entry, (UserMessage, AgentMessage)):
-            joined = f"{entry.content}\n\n{text}" if entry.content is not None else text
-            entries[i] = replace(entry, content=joined, extra={**entry.extra, **extra})
+    for i, entry in enumerate(entries):
+        if isinstance(entry, ContextCompaction) and not entry.provider:
+            joined = f"{entry.summary}\n\n{text}" if entry.summary is not None else text
+            entries[i] = replace(entry, summary=joined, extra={**entry.extra, **extra})
             return
-    entries.insert(lead, UserMessage(content=text, extra=extra))
+    note = entries[lead] if lead < len(entries) else None
+    if isinstance(note, SystemMessage) and note.subtype == "compaction":
+        entries[lead] = replace(
+            note,
+            content=f"{note.content}\n\n{text}",
+            extra={**note.extra, **extra},
+        )
+    else:
+        entries.insert(
+            lead,
+            SystemMessage(content=text, subtype="compaction", extra=extra),
+        )
 
 
 # Each line is what someone said or did: the user verbatim, the agent's replies, and a

@@ -301,8 +301,13 @@ providers:
     retries_internally: true
   google-cli:
     sends: [thinking_effort]
-    roles:
-      utility: gemini-flash
+    # ``agy`` offers Gemini 4 Neon, Carbon, and Hydrogen alone (1.5.22, 2026-12-02),
+    # as the plan does; ``check_catalog --provider google-cli`` asks it what now.
+    roles: &agy_roles
+      default: gemini-neon
+      best: gemini-neon
+      everyday: gemini-carbon
+      utility: gemini-hydrogen
     models:
       # ``agy`` starts 3.8 Flash at its first-listed level, high.
       gemini-flash-3.8:

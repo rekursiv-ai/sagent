@@ -1,7 +1,7 @@
 """An MCP server that offers a CLI our tools, and holds each call for the caller.
 
-The server runs no tool. A CLI is only a way to reach the model, so the caller
-runs every tool, as it does for an API, and hands the result back.
+The server runs no tool itself: the caller runs each one, as it does for an API,
+and hands the result back.
 
 Typical usage example:
 

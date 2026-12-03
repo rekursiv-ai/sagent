@@ -37,6 +37,7 @@ from sagent.scripts.check_catalog.sources import (
     _text,
     check_anthropic,
     check_google,
+    check_google_cli,
     check_openai,
     waivers,
 )
@@ -195,6 +196,10 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         name: ModelTable.from_yaml(files(package) / f"{name}.yaml", section=name)
         for name, package in packages.items()
     }
+    tables["google-cli"] = ModelTable.from_yaml(
+        files(google) / "google.yaml",
+        section="google-cli",
+    )
     named = sorted(waivers())
     for provider, model_id, field in named:
         # A model left out is waived by its vendor's id; every other waiver
@@ -210,6 +215,9 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         ("anthropic", "Claude Mythos Preview"),
         ("google", "gemini-3-pro-preview"),
         ("google", "gemini-robotics-er-2-preview"),
+        ("google-cli", "gemini-pro-orchestrator"),
+        ("google-cli", "gemini-pro-orchestrator-neon"),
+        ("google-cli", "gemini-pro-orchestrator-argon"),
     }
     efforts = {(p, m) for p, m, f in named if f == "thinking_effort_default"}
     assert efforts == {
@@ -1666,6 +1674,50 @@ def _tier(name: str) -> ServiceTier:
 def _status(findings: list[Finding], field: str) -> tuple[str, str | None, str]:
     found = next(f for f in findings if f.field == field)
     return found.catalog, found.source, found.status
+
+
+def test_the_cli_section_is_checked_against_what_agy_offers() -> None:
+    """Agy 1.5.22 offered only Gemini 4; the CLI's roles still named Argon and Flash."""
+    table = ModelTable.from_yaml(files(google) / "google.yaml", section="google-cli")
+    listed = {
+        "gemini-4-neon-high",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high",
+        "gemini-5-krypton-high",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "claude-opus-5-5-high",
+    }
+    findings = check_google_cli(table, listed=listed)
+    assert {(f.model_id, f.field, f.catalog, f.source, f.status) for f in findings} == {
+        # Each role names a model agy offers, or the role fails at once.
+        ("gemini-neon-4.0", "roles.best", "offered", "offered", "ok"),
+        ("gemini-neon-4.0", "roles.default", "offered", "offered", "ok"),
+        ("gemini-carbon-4.0", "roles.everyday", "offered", "offered", "ok"),
+        ("gemini-hydrogen-4.0", "roles.utility", "offered", "unoffered", "mismatch"),
+        # A model agy offers offers the levels agy lists, and no others.
+        (
+            "gemini-neon-4.0",
+            "thinking_effort",
+            "high,low,medium,xhigh",
+            "high,low",
+            "mismatch",
+        ),
+        (
+            "gemini-carbon-4.0",
+            "thinking_effort",
+            "high,low,medium",
+            "high,low,medium",
+            "ok",
+        ),
+        # A Gemini model agy offers that the catalog lacks; agy's own agents are none.
+        ("gemini-5-krypton", "catalogued", "absent", "listed", "mismatch"),
+        ("gemini-pro-orchestrator", "catalogued", "absent", "listed", "waived"),
+        ("gemini-pro-orchestrator-neon", "catalogued", "absent", "listed", "waived"),
+    }
+    assert {(f.provider, f.url) for f in findings} == {("google-cli", "agy acp")}
 
 
 def _uncatalogued(findings: list[Finding]) -> set[tuple[str, str]]:

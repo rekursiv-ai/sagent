@@ -14,6 +14,7 @@ import pypdfium2 as pdfium
 import pytest
 
 from sagent.providers import anthropic, google, openai
+from sagent.providers.google.cli import GoogleCLI
 from sagent.providers.table import ModelTable
 from sagent.scripts.check_catalog import cli
 from sagent.scripts.check_catalog.sources import (
@@ -223,14 +224,31 @@ def test_every_vendor_is_wired_to_its_own_catalog_and_check() -> None:
         "anthropic": anthropic,
         "openai": openai,
         "google": google,
+        "google-cli": google,
     }
     assert [run for _, run in checks.values()] == [
         check_anthropic,
         check_openai,
         check_google,
+        cli._check_google_cli,
     ]
     # The default run reads only public pages: no section that needs a login.
     assert list(cli._checks()) == ["anthropic", "openai", "google"]
+
+
+def test_the_cli_s_section_is_checked_against_what_agy_offers_now(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def available(self: GoogleCLI) -> frozenset[str]:
+        del self
+        return frozenset({"gemini-4-neon-high", "gemini-5-krypton-high"})
+
+    monkeypatch.setattr(GoogleCLI, "available", available)
+    table = ModelTable.from_yaml(files(google) / "google.yaml", section="google-cli")
+    findings = cli._check_google_cli(table, fetch=str, today=date(2026, 12, 2))
+    assert ("gemini-5-krypton", "catalogued") in {
+        (f.model_id, f.field) for f in findings
+    }
 
 
 def test_fetch_sends_an_agent_follows_redirects_and_decodes_text(

@@ -101,9 +101,13 @@ def test_the_reminder_gives_the_caller_as_other_sessions_name_it(
     tmp_path: Path,
 ) -> None:
     team = _team(tmp_path, "bob")
-    team.session = "6cd7"
+    team.reach("p#s2", relay=_Relayed(suffix="#6cd7"))
     send = AgentSend(team=team)
-    assert send.reminder(_context(tmp_path)) == "You: Agent#6cd7. Peers: bob."
+    assert send.reminder(_context(tmp_path)) == "You: Agent#6cd7. Peers: bob, p#s2."
+    team.reach("q#s3", relay=_Relayed(suffix="@laptop#6cd7"))
+    assert send.reminder(_context(tmp_path)) == (
+        "You: Agent#6cd7, Agent@laptop#6cd7. Peers: bob, p#s2, q#s3."
+    )
     team.set_peer_messaging("Agent", False)
     assert send.reminder(_context(tmp_path)) == "You: Agent. Peers: bob."
 
@@ -112,9 +116,9 @@ def test_the_reminder_gives_the_caller_as_other_sessions_name_it(
 async def test_an_agent_named_as_other_sessions_name_it_is_sent_to_here(
     tmp_path: Path,
 ) -> None:
-    team, relay = _team(tmp_path, "bob"), _Relayed()
+    team, relay = _team(tmp_path, "bob"), _Relayed(suffix="#6cd7")
     team.relay = relay
-    team.session = "6cd7"
+    team.reach("p#s2", relay=relay)
     result = await settled(
         AgentSend(team=team).call(
             _context(tmp_path),
@@ -132,7 +136,7 @@ def test_the_reminder_says_what_each_agent_is_about(tmp_path: Path) -> None:
     team, relay = _team(tmp_path, "bob"), _Relayed()
     team.reach("lead#412", relay=relay)
     team.set_status("bob", "Fixing the parser")
-    team.statuses["lead#412"] = "Renaming stop to kill"
+    team.set_status("lead#412", "Renaming stop to kill")
     team.set_status("Agent", "Reviewing")
     assert AgentSend(team=team).reminder(_context(tmp_path)) == (
         "You: Agent. Peers: bob (Fixing the parser), lead#412 (Renaming stop to kill)."
@@ -146,6 +150,7 @@ class _Relayed:
     sent: list[tuple[str, str, str, MessageKind]] = field(
         default_factory=list[tuple[str, str, str, "MessageKind"]],
     )
+    suffix: str = ""
 
     def send(
         self,

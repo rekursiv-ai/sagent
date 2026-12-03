@@ -21,14 +21,16 @@ from treekle import PlainTree
 import pytest
 
 from sagent.agent.agent import Agent, spent
+from sagent.agent.compaction import compactor as compactor_module
 from sagent.agent.compaction.compactor import (
     SummaryCompactor,
-    _append_to_first_user,
+    _append_note,
     _asset,
     _jobs_note,
     _request_tokens,
     _summary,
     halve,
+    summary_parts,
     summary_tokens,
 )
 from sagent.agent.compaction.usable import UnusableReplyError
@@ -182,6 +184,8 @@ def _texts(records: Sequence[SessionRecord]) -> list[str]:
             out.append(r.text())
         elif isinstance(r, (UserMessage, AssistantMessage, AgentMessage)):
             out.append(r.content or "")
+        elif isinstance(r, ContextCompaction):
+            out.append(r.summary or "")
     return out
 
 
@@ -193,10 +197,11 @@ def _records(entries: Sequence[ModelContextEvent]) -> list[SessionRecord]:
 
 
 def _lead(splice: ContextSplice) -> str:
-    """Return the text of the replacement's first user message."""
+    """Return the text of the summary the replacement starts with, our own."""
     first = splice.replacement[0]
-    assert isinstance(first, UserMessage)
-    return first.content or ""
+    assert isinstance(first, ContextCompaction)
+    assert first.provider == ""
+    return first.summary or ""
 
 
 _HISTORY: tuple[ModelContextEvent, ...] = (
@@ -696,11 +701,11 @@ def test_a_proactive_continuation_tells_the_model_to_carry_on() -> None:
 
     (message,) = compactor._resumed("Summary:\nthe gist", direction="from", to_keep=[])
 
-    assert isinstance(message, UserMessage)
+    assert isinstance(message, ContextCompaction)
     assert "Summary:\nthe gist\n\nContinue working autonomously." in (
-        message.content or ""
+        message.summary or ""
     )
-    assert "Resume work immediately" not in (message.content or "")
+    assert "Resume work immediately" not in (message.summary or "")
 
 
 def test_a_summary_quoting_a_template_slot_stays_literal() -> None:
@@ -712,8 +717,8 @@ def test_a_summary_quoting_a_template_slot_stays_literal() -> None:
         to_keep=[],
     )
 
-    assert isinstance(message, UserMessage)
-    assert "use {{resume}} and {{recent}}" in (message.content or "")
+    assert isinstance(message, ContextCompaction)
+    assert "use {{resume}} and {{recent}}" in (message.summary or "")
 
 
 def test_a_custom_prompt_replaces_the_default_body() -> None:
@@ -879,8 +884,8 @@ async def test_a_kept_tail_follows_the_summary_verbatim(tmp_path: Path) -> None:
 
     assert splice.strategy == "summary"
     assert splice.entries_kept_verbatim == 2
-    assert splice.replacement[-1] == history[-1]
-    assert _lead(splice).endswith("\n\nand the docs")
+    # The summary stands apart from the tail: a refusal may withhold the tail alone.
+    assert splice.replacement[1:] == history[-2:]
     assert (
         "Summary:\nthe gist\n\nThe most recent messages appear below in their"
         " original form.\nResume work immediately"
@@ -1256,6 +1261,102 @@ async def test_a_provider_summary_with_no_text_keeps_its_block_alone(
     assert (splice.strategy, summary.summary) == ("provider_summary", None)
 
 
+# Before summaries were their own record, ours was a user message merged with the
+# kept head before it, the user's unanswered turn after it, and the notes last; as
+# sagent last wrote one, whatever its templates say since.
+_OLDER_SUMMARIES = {
+    "resume": (
+        "Another language model was working on this task and produced the handoff"
+        " summary below before its context window filled. Use it to build on the"
+        " work already done and avoid duplication. Trust the summary's factual"
+        " claims about prior work but verify any state on disk before acting.\n\n"
+        "Summary:\nthe gist\n\nThe most recent messages appear below in their"
+        " original form.\nResume work immediately without preamble. Do not"
+        " reference or acknowledge this summary, do not recap prior work, and do not"
+        ' use transition phrases ("I\'ll continue", "picking up where we left off",'
+        " etc.). Proceed as though no interruption occurred."
+    ),
+    "proactive": (
+        "Another language model was working on this task and produced the handoff"
+        " summary below before its context window filled. Use it to build on the"
+        " work already done and avoid duplication. Trust the summary's factual"
+        " claims about prior work but verify any state on disk before acting.\n\n"
+        "Summary:\nthe gist\n\nContinue working autonomously. Do not ask the user"
+        " any questions - resume directly from the last task. If uncertain, pick the"
+        " most reasonable option and proceed."
+    ),
+}
+
+
+@pytest.mark.parametrize("written", ["resume", "proactive"])
+@pytest.mark.parametrize("templates", ["unchanged", "edited"])
+def test_an_older_summary_merged_with_its_neighbors_splits_back_into_them(
+    monkeypatch: pytest.MonkeyPatch,
+    written: str,
+    templates: str,
+) -> None:
+    def edited(name: str) -> str:
+        return f"New {name}."
+
+    if templates == "edited":
+        monkeypatch.setattr(compactor_module, "_asset", edited)
+    summary = _OLDER_SUMMARIES[written]
+    notes = "Active background tasks (re-surfaced post-compaction):\n- [c1] Bash"
+    skills = "Skills loaded before compaction, restored:\n\n<skill name='tdd'>"
+
+    assert summary_parts(summary) == ("", summary, "")
+    assert summary_parts(f"{summary}\n\nnext ask") == ("", summary, "next ask")
+    assert summary_parts(f"kept ask\n\n{summary}\n\nnext ask\n\n{notes}") == (
+        "kept ask",
+        f"{summary}\n\n{notes}",
+        "next ask",
+    )
+    assert summary_parts(f"{summary}\n\n{skills}\n\n{notes}") == (
+        "",
+        f"{summary}\n\n{skills}\n\n{notes}",
+        "",
+    )
+    assert summary_parts("hello") is None
+    assert summary_parts(f"as quoted: {summary}") is None
+
+
+# The experimental sagent opened its summary with an earlier line; one closed with an
+# instruction no longer written, the others with none known, so they keep the rest.
+@pytest.mark.parametrize(
+    "lead",
+    [
+        (
+            "This session resumes a prior conversation whose context window was"
+            " exhausted. The recap below captures what happened during that earlier"
+            " exchange."
+        ),
+        (
+            "This session is being continued from a previous conversation that ran"
+            " out of context. The summary below covers the earlier portion of the"
+            " conversation."
+        ),
+    ],
+    ids=["resumes", "is-being-continued"],
+)
+def test_a_summary_the_experimental_sagent_wrote_splits_where_its_close_is_known(
+    lead: str,
+) -> None:
+    close = (
+        "Continue the conversation from where it left off without asking the user"
+        " any further questions. Resume directly - do not acknowledge the summary,"
+        ' do not recap what was happening, do not preface with "I\'ll continue" or'
+        " similar. Pick up the last task as if the break never happened."
+    )
+    closed = f"{lead}\n\nthe recap\n\n{close}"
+
+    assert summary_parts(f"{closed}\n\nnext ask") == ("", closed, "next ask")
+    assert summary_parts(f"{lead}\n\nthe recap\n\nnext ask") == (
+        "",
+        f"{lead}\n\nthe recap\n\nnext ask",
+        "",
+    )
+
+
 def test_a_note_after_compaction_follows_a_provider_summary() -> None:
     """The vendor reads only its block, and wants it first."""
     summary = ContextCompaction(
@@ -1266,11 +1367,38 @@ def test_a_note_after_compaction_follows_a_provider_summary() -> None:
             "signature": "s",
         },
     )
-    entries: list[ModelContextEvent] = [summary, reply("ok")]
+    entries: list[ModelContextEvent] = [summary, _user("next"), reply("ok")]
 
-    _append_to_first_user(entries, "note")
+    _append_note(entries, "note", skills=("read",))
+    _append_note(entries, "more")
 
-    assert entries == [summary, UserMessage(content="note"), reply("ok")]
+    # The harness's note is its own, never the user's: a refusal withholds only theirs.
+    assert entries == [
+        summary,
+        SystemMessage(
+            content="note\n\nmore",
+            subtype="compaction",
+            extra={"skills": ["read"]},
+        ),
+        _user("next"),
+        reply("ok"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [(None, "note"), ("recap", "recap\n\nnote")],
+)
+def test_a_note_joins_our_summary_instead_of_creating_a_user_message(
+    summary: str | None,
+    expected: str,
+) -> None:
+    entries: list[ModelContextEvent] = [ContextCompaction(summary=summary), reply("ok")]
+    _append_note(entries, "note", skills=("read",))
+    assert entries == [
+        ContextCompaction(summary=expected, extra={"skills": ["read"]}),
+        reply("ok"),
+    ]
 
 
 def test_a_provider_summary_is_never_merged_with_the_user_turn_after_it() -> None:
@@ -1295,8 +1423,8 @@ async def test_the_users_unanswered_turn_is_kept_by_default(tmp_path: Path) -> N
     splice = await _compact(SummaryCompactor(agent), agent, history)
 
     assert splice.entries_kept_verbatim == 2
-    assert _lead(splice).endswith("\n\nnow the tests")
-    assert splice.replacement[-1] == note
+    assert "Summary:\nthe gist" in _lead(splice)
+    assert splice.replacement[1:] == (_user("now the tests"), note)
     assert "now the tests" not in _texts(_sent(provider.requests[0]))
 
 
@@ -1313,9 +1441,9 @@ async def test_up_to_keeps_the_head_and_summarizes_the_rest(tmp_path: Path) -> N
     assert splice.entries_kept_verbatim == 3
     assert splice.replacement[:3] == _HISTORY[:3]
     last = splice.replacement[-1]
-    assert isinstance(last, UserMessage)
+    assert isinstance(last, ContextCompaction)
     assert "earlier messages appear above in their original form" in (
-        last.content or ""
+        last.summary or ""
     )
     assert "the EARLIER messages are preserved verbatim" in _instruction(
         provider.requests[0],
@@ -1412,9 +1540,7 @@ async def test_attachments_are_sent_unchanged_and_kept_in_the_tail(
     assert any(r.attachments for r in sent if isinstance(r, (UserMessage, ToolMessage)))
     marked = next(r for r in sent if isinstance(r, ToolMessage))
     assert (marked.call_id, marked.is_error, marked.state) == ("c1", True, "pending")
-    first = splice.replacement[0]
-    assert isinstance(first, UserMessage)
-    assert first.attachments == (image,)
+    assert splice.replacement[1:] == history[-1:]
 
 
 @pytest.mark.asyncio
@@ -1727,9 +1853,12 @@ async def test_a_kept_head_that_is_all_there_is_leads_with_the_notes(
     assert reason == "nothing to summarize"
     assert kept == 1
     assert replacement == (
-        _user(
-            "Active background tasks (re-surfaced post-compaction):\n"
-            "- [w1] Wait: running (2s since started)",
+        SystemMessage(
+            content=(
+                "Active background tasks (re-surfaced post-compaction):\n"
+                "- [w1] Wait: running (2s since started)"
+            ),
+            subtype="compaction",
         ),
         only,
     )
@@ -1793,13 +1922,13 @@ def test_a_skill_loaded_before_compaction_is_restored_through_each_one(
     )
     monkeypatch.setattr(compactor, "trigger_tokens", Mock(return_value=128.0))
     history = [*_loaded("old", "c0"), *_loaded("tdd", "c1")]
-    summary = (_user("Summary:\nthe gist"),)
+    summary = (ContextCompaction(summary="Summary:\nthe gist"),)
 
     first = compactor._enrich(summary, history=history)
     second = compactor._enrich(summary, history=[*first, _turn("ok")])
 
-    expected = UserMessage(
-        content=(
+    expected = ContextCompaction(
+        summary=(
             "Summary:\nthe gist\n\nSkills loaded before compaction, restored:\n\n"
             "<skill name='tdd' source='project'>\nTest first.\n</skill>\n\n"
             "<skill name='old' source='project'>\nOld.\n</skill>"
@@ -1887,23 +2016,27 @@ def test_a_skill_that_failed_to_load_is_not_restored(
     discover.assert_not_called()
 
 
-def test_the_notes_join_the_first_user_message_past_a_kept_turn(
+def test_the_notes_join_our_summary_past_a_kept_turn_and_the_user_s_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     compactor = _noting(monkeypatch)
     head = _turn("kept head")
+    asked = _user("kept ask")
 
     replacement = compactor._enrich(
-        (head, _user("Summary:\nthe gist")),
+        (head, asked, ContextCompaction(summary="Summary:\nthe gist")),
         history=_HISTORY,
     )
 
     assert replacement == (
         head,
-        _user(
-            "Summary:\nthe gist\n\n"
-            "Active background tasks (re-surfaced post-compaction):\n"
-            "- [w1] Wait: running (2s since started)",
+        asked,
+        ContextCompaction(
+            summary=(
+                "Summary:\nthe gist\n\n"
+                "Active background tasks (re-surfaced post-compaction):\n"
+                "- [w1] Wait: running (2s since started)"
+            ),
         ),
     )
     assert replacement[0] is head
@@ -2275,8 +2408,8 @@ async def test_run_compacts_at_the_next_safe_point_and_forgets_read_files(
         await agent.session.compactor.run("keep the plan")
 
         first = next(iter(agent.session))
-        assert isinstance(first, UserMessage)
-        assert "Summary:\nthe gist" in (first.content or "")
+        assert isinstance(first, ContextCompaction)
+        assert "Summary:\nthe gist" in (first.summary or "")
         assert seen not in agent.runtime.tool_context.files
     assert "keep the plan" in _instruction(provider.requests[0])
 
@@ -2602,15 +2735,17 @@ def test_a_job_still_running_is_named_after_the_summary(
     agent = Mock(spec=Agent, tools={}, runtime=Mock(jobs={"w1": job}))
 
     replacement = SummaryCompactor(agent)._enrich(
-        (_user("Summary:\nthe gist"),),
+        (ContextCompaction(summary="Summary:\nthe gist"),),
         history=_HISTORY,
     )
 
     assert replacement == (
-        _user(
-            "Summary:\nthe gist\n\n"
-            "Active background tasks (re-surfaced post-compaction):\n"
-            "- [w1] Wait: detached (2s since started)",
+        ContextCompaction(
+            summary=(
+                "Summary:\nthe gist\n\n"
+                "Active background tasks (re-surfaced post-compaction):\n"
+                "- [w1] Wait: detached (2s since started)"
+            ),
         ),
     )
 
@@ -2764,7 +2899,7 @@ async def test_an_audit_reads_every_window_and_says_who_said_what(
     assert "Summary:\nthe audit" in _lead(splice)
     # The message not yet answered is kept, to be answered.
     assert splice.entries_kept_verbatim == 1
-    assert _lead(splice).endswith("\n\nnow this")
+    assert splice.replacement[1:] == (_user("now this"),)
 
 
 class _Threaded(RecordingJournal):
@@ -3082,10 +3217,10 @@ def test_an_unbilled_context_counts_each_tools_schema() -> None:
     assert tooled._held() - plain._held() == 40 // 4
 
 
-def test_a_wordless_message_takes_the_jobs_note_alone(
+def test_a_user_s_message_with_no_summary_beside_it_stays_theirs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """It gains no ``None`` before the note, and names no skills."""
+    """The jobs note is the harness's own, before it, naming no skills."""
     compactor = _noting(monkeypatch)
     image = Attachment(mime_descriptor="image/png", data=b"x")
     message = UserMessage(attachments=(image,))
@@ -3093,13 +3228,14 @@ def test_a_wordless_message_takes_the_jobs_note_alone(
     replacement = compactor._enrich((message,), history=(message,))
 
     assert replacement == (
-        UserMessage(
+        SystemMessage(
             content=(
                 "Active background tasks (re-surfaced post-compaction):\n"
                 "- [w1] Wait: running (2s since started)"
             ),
-            attachments=(image,),
+            subtype="compaction",
         ),
+        message,
     )
 
 
@@ -3154,7 +3290,7 @@ async def test_a_turn_before_the_users_message_is_summarized(tmp_path: Path) -> 
 
     assert splice.strategy == "summary"
     assert splice.entries_kept_verbatim == 1
-    assert _lead(splice).endswith("\n\nnow")
+    assert splice.replacement[1:] == (_user("now"),)
 
 
 @pytest.mark.asyncio
@@ -3171,13 +3307,12 @@ async def test_a_kept_head_also_preserves_the_unanswered_tail(tmp_path: Path) ->
     )
 
     assert splice.entries_kept_verbatim == 3
-    assert splice.replacement[-1] == note
     assert "now" not in _texts(_sent(provider.requests[0]))
     assert note not in _sent(provider.requests[0])
-    assert _lead(splice).endswith("\n\nnow")
-    first = splice.replacement[0]
-    assert isinstance(first, UserMessage)
-    assert first.attachments == (image,)
+    head, summary, *rest = splice.replacement
+    assert head == _HISTORY[0]
+    assert isinstance(summary, ContextCompaction)
+    assert rest == [_user("now", image), note]
 
 
 @pytest.mark.asyncio
@@ -3403,7 +3538,8 @@ def test_restored_skills_with_no_message_to_join_ride_on_their_own(
     assert first[1] is kept
     assert again == first[:1]
     restored = first[0]
-    assert isinstance(restored, UserMessage)
+    assert isinstance(restored, SystemMessage)
+    assert restored.subtype == "compaction"
     assert restored.content == (
         "Skills loaded before compaction, restored:\n\n"
         "<skill name='tdd' source='project'>\nTest first.\n</skill>"
@@ -3521,10 +3657,7 @@ async def test_a_payload_exactly_the_target_is_left_whole(tmp_path: Path) -> Non
     provider, agent = _tiny(tmp_path, _Answer(summary="q"))
     compactor = _unreserved(agent)
     probe = await _compact(compactor, agent, _HISTORY)
-    request = replace(
-        agent.runtime.request(max_response_tokens=0),
-        records=_records(probe.replacement),
-    )
+    request = agent.runtime.request(context=probe.replacement, max_response_tokens=0)
     fixed = agent.runtime.token_accounting.estimate_request(request, model=agent.model)
     extra = 2_000 - fixed - compactor._prompt_tokens()
     provider.replies.clear()
@@ -3533,7 +3666,7 @@ async def test_a_payload_exactly_the_target_is_left_whole(tmp_path: Path) -> Non
 
     splice = await _compact(compactor, agent, _HISTORY)
 
-    request = replace(request, records=_records(splice.replacement))
+    request = agent.runtime.request(context=splice.replacement, max_response_tokens=0)
     held = agent.runtime.token_accounting.estimate_request(request, model=agent.model)
     assert held + compactor._prompt_tokens() == 2_000
     assert len(provider.requests) == 1
@@ -3555,10 +3688,7 @@ async def test_a_pending_message_over_half_the_window_is_kept_whole(
         (*_HISTORY, pending),
     )
 
-    assert _lead(splice).endswith(pending.content or "")
-    first = splice.replacement[0]
-    assert isinstance(first, UserMessage)
-    assert first.attachments == pending.attachments
+    assert splice.replacement[1:] == (pending,)
     assert len(provider.requests) == 1
     assert _sent(provider.requests[0]) == _records(_HISTORY)
 
@@ -3851,7 +3981,7 @@ async def test_original_prefixes_are_consumed_before_summaries_are_revisited(
     assert "U0:" not in last
     assert all(pending not in request.records for request in provider.requests)
     assert "Summary:\nFINAL" in _lead(splice)
-    assert _lead(splice).endswith(pending.content or "")
+    assert splice.replacement[1:] == (pending,)
 
 
 @pytest.mark.asyncio
@@ -3874,11 +4004,8 @@ async def test_audit_replacement_fitting_never_summarizes_pending_input(
     assert "PENDING:" not in "\n".join(_texts(_sent(provider.requests[1])))
     assert provider.requests[1].system == agent.runtime.system
     assert provider.requests[1].tools == agent.runtime.request().tools
-    assert _lead(splice).endswith(pending.content or "")
     assert "Summary:\nthe gist" in _lead(splice)
-    first = splice.replacement[0]
-    assert isinstance(first, UserMessage)
-    assert first.attachments == pending.attachments
+    assert splice.replacement[1:] == (pending,)
     assert splice.entries_kept_verbatim == 1
 
 

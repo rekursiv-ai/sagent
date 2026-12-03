@@ -54,6 +54,7 @@ __all__ = [
     "InvalidSpliceError",
     "MaskRange",
     "ReferrableTapeEvent",
+    "SpliceEdits",
     "TapeEvent",
     "TapeRecord",
     "TapeRef",
@@ -155,6 +156,21 @@ class ReferrableTapeEvent:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class SpliceEdits:
+    """What a splice changed of the context before it, when it changed only these."""
+
+    restated: tuple[tuple[str, int, str], ...] = ()
+    """Each tool output it restated in place: its call, which of that call's
+    messages it is, and the text it reads now."""
+
+    hidden_messages: int = 0
+    """How many of the last user-side messages it hides."""
+
+    hidden_reply: int = 0
+    """How many of the last reply's records it hides."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ContextSplice:
     """A view-editing splice: mask some refs, insert a replacement."""
 
@@ -190,6 +206,10 @@ class ContextSplice:
 
     A deferred pairing shows only a result: its call is in a recorded turn.
     """
+
+    edits: SpliceEdits | None = None
+    """What it changed of the context before it; ``None`` when it says nothing,
+    as a compaction, whose replacement starts the window over."""
 
     def __post_init__(self) -> None:
         """Validate the mask and the replacement.
@@ -307,19 +327,25 @@ def splice_safe_repair(
     return repaired
 
 
-def parts_model_turns(entry: SystemMessage | SessionContext) -> bool:
-    """Return whether a harness note keeps the model turns either side of it apart.
+def parts_model_turns(
+    entry: SystemMessage | SessionContext | ContextCompaction,
+) -> bool:
+    """Return whether a note keeps the model turns either side of it apart.
 
     Every provider sends a note with text on the user side, as it sends a wake
-    or a nudge; one with none it sends not at all.
+    or a nudge; one with none it sends not at all. Our own summary is user text
+    to every provider; a vendor's goes back as its API wrote it, which may be
+    the model's side.
 
     Args:
-      entry: The note.
+      entry: The note, or a summary.
 
     Returns:
-      parts: Whether it has text.
+      parts: Whether every provider sends it as user text.
 
     """
+    if isinstance(entry, ContextCompaction):
+        return not entry.provider and bool(entry.summary)
     return bool(entry.text() if isinstance(entry, SessionContext) else entry.content)
 
 
@@ -531,7 +557,10 @@ def _validate_replacement(
         match pairing.role:
             case "note":
                 if (
-                    isinstance(entry, SystemMessage | SessionContext)
+                    isinstance(
+                        entry,
+                        SystemMessage | SessionContext | ContextCompaction,
+                    )
                     and not pairing.waiting
                     and parts_model_turns(entry)
                 ):
