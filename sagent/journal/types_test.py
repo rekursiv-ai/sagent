@@ -75,6 +75,7 @@ from sagent.journal.types import (
     WebSearchHit,
     WebSearchResult,
     WriteResult,
+    apply_standing,
     as_sent,
     current_plain,
     first_name,
@@ -523,6 +524,28 @@ def test_only_an_agent_spawn_call_that_kills_nothing_starts_an_agent(
     starts: bool,
 ) -> None:
     assert starts_agent(call) is starts
+
+
+def test_a_journal_holds_in_force_the_last_record_each_key_stands_until_withdrawn() -> (
+    None
+):
+    first = UncategorizedRecord(kind="model", payload={"model": "a", "standing": "m"})
+    later = UncategorizedRecord(kind="model", payload={"model": "b", "standing": "m"})
+    child = UncategorizedRecord(kind="persistent_agent", payload={"standing": "c"})
+    records = [
+        first,
+        child,
+        UserMessage(content="hi"),
+        UncategorizedRecord(kind="note", payload={"standing": 3}),
+        UncategorizedRecord(kind="note"),
+        later,
+        UncategorizedRecord(kind="withdrawn", payload={"standing": "c"}),
+        UncategorizedRecord(kind="withdrawn", payload={"standing": "never"}),
+    ]
+    standing: dict[str, UncategorizedRecord] = {}
+    for record in records:
+        apply_standing(standing, record)
+    assert standing == {"m": later}
 
 
 @pytest.mark.parametrize(
