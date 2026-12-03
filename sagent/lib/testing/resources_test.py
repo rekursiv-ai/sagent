@@ -656,11 +656,48 @@ def test_home_is_the_isolated_roots_too(
 def test_toolchain_homes_stay_the_operators(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    """``cargo`` is a rustup proxy; under a tmp ``~`` it finds no toolchain."""
-    for variable in ("RUSTUP_HOME", "CARGO_HOME"):
+    """Under a tmp ``~`` a toolchain is not found.
+
+    ``cargo`` is a rustup proxy, and a browser test on macOS found no Chrome for
+    Testing and launched the user's own Chrome.
+    """
+    for variable in (
+        "RUSTUP_HOME",
+        "CARGO_HOME",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "PUPPETEER_CACHE_DIR",
+    ):
         toolchain = Path(os.environ[variable])
         assert toolchain.is_absolute()
         assert not toolchain.is_relative_to(tmp_path_factory.getbasetemp())
+
+
+@pytest.mark.parametrize(
+    ("platform", "variable", "expected"),
+    [
+        ("win32", "LOCALAPPDATA", "{value}/ms-playwright"),
+        ("win32", None, "~/AppData/Local/ms-playwright"),
+        ("darwin", "XDG_CACHE_HOME", "~/Library/Caches/ms-playwright"),
+        ("linux", "XDG_CACHE_HOME", "{value}/ms-playwright"),
+        ("linux", None, "~/.cache/ms-playwright"),
+    ],
+    ids=["windows", "windows-default", "macos-ignores-xdg", "linux", "linux-default"],
+)
+def test_playwrights_browsers_are_found_where_playwright_puts_them(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    platform: str,
+    variable: str | None,
+    expected: str,
+) -> None:
+    for name in ("LOCALAPPDATA", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    if variable is not None:
+        monkeypatch.setenv(variable, str(tmp_path))
+
+    found = resources._playwright_browsers(platform)
+
+    assert found == Path(expected.format(value=tmp_path)).expanduser()
 
 
 def test_an_operators_own_toolchain_home_is_kept(
