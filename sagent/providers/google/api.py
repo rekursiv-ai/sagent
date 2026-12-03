@@ -266,6 +266,31 @@ class Google(HasModels, AsyncResource):
             for each in opened:
                 await each.aclose()
 
+    def outgoing(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+        headers: Mapping[str, str],
+    ) -> httpx2.Request:
+        """Return the POST of ``body`` to ``url``, carrying ``headers``.
+
+        Args:
+          url: Where the request goes.
+          body: The JSON posted.
+          headers: The credentials and content type, as ``_reply`` names them.
+
+        Returns:
+          request: Ready for the shared client to send.
+
+        """
+        return self.resources.http.build_request(
+            "POST",  # pragma: no mutate[case-insensitive] -- Methods are uppercased.
+            url,
+            content=json_dumps(body),
+            headers=headers,
+        )
+
     async def reply(self, url: str, *, body: Mapping[str, object]) -> dict[str, object]:
         """POST ``body`` to ``url`` and return the JSON reply."""
         async with self._reply(url, body=body) as response:
@@ -297,11 +322,11 @@ class Google(HasModels, AsyncResource):
                     **await self.credentials(),
                     "content-type": "application/json",
                 }
-                async with self.resources.http.stream(
-                    "POST",
-                    url,
-                    content=json_dumps(body),
-                    headers=headers,
+                async with contextlib.aclosing(
+                    await self.resources.http.send(
+                        self.outgoing(url, body=body, headers=headers),
+                        stream=True,
+                    ),
                 ) as response:
                     if response.status_code == 401 and renewable:
                         renewable = False
