@@ -56,6 +56,45 @@ async def test_acquire_reuses_only_its_command_and_environment_and_replaces_the_
 
 
 @pytest.mark.asyncio
+async def test_unique_launch_does_not_start_a_spare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    process = Mock()
+    spawn = AsyncMock(return_value=process)
+    async with SubprocessPool() as pool:
+        monkeypatch.setattr(pool, "_spawn", spawn)
+        assert (
+            await pool.acquire(["cli"], env={"HOME": "/unique"}, prestart=False)
+            is process
+        )
+    spawn.assert_awaited_once_with(["cli"], env={"HOME": "/unique"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [None, 17])
+async def test_cli_exit_describes_available_status(status: int | None) -> None:
+    message = await resources.cli_exit_message(
+        "cli stdout closed before its answer",
+        process=Mock(returncode=status),
+        wait_sec=0.0,
+    )
+    suffix = " (exit status 17)" if status == 17 else ""
+    assert message == f"cli stdout closed before its answer{suffix}"
+
+
+@pytest.mark.asyncio
+async def test_cli_exit_reports_status_that_arrives_after_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Child, "exited", AsyncMock(return_value=17))
+    message = await resources.cli_exit_message(
+        "cli stdout closed before its answer",
+        process=Mock(returncode=None),
+    )
+    assert message == "cli stdout closed before its answer (exit status 17)"
+
+
+@pytest.mark.asyncio
 async def test_a_spare_of_a_program_since_updated_is_released_not_reused(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

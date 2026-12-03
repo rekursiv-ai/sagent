@@ -52,7 +52,7 @@ from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
 from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.login import Logins
-from sagent.providers.resources import SharedResources
+from sagent.providers.resources import SharedResources, cli_exit_message
 from sagent.providers.retry import account_key, retried
 from sagent.providers.table import HasModels
 from sagent.types import AsyncResource
@@ -427,10 +427,8 @@ class AnthropicCLIModel(AsyncResource):
     ) -> _Claude:
         """Start a fresh ``claude`` running ``command``; tell it the conversation."""
         await self._stop()
-        process = await self.provider.resources.process_pool("claude").acquire(
-            command,
-            env=env,
-        )
+        pool = self.provider.resources.process_pool("claude")
+        process = await pool.acquire(command, env=env)
         self._claude = _Claude(process, started_with=started_with)
         await self._claude.say(
             _content(
@@ -663,9 +661,22 @@ class _Claude:
         stdin = self.process.stdin
         if stdin is None:
             raise ValueError("claude was started without stdin")
-        line = {"type": "user", "message": {"role": "user", "content": content}}
-        stdin.write(json_dumps(line).encode() + b"\n")
-        await stdin.drain()
+        line = json_dumps(
+            {"type": "user", "message": {"role": "user", "content": content}},
+        ).encode()
+        try:
+            stdin.write(line + b"\n")
+            await stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        else:
+            return
+        # A failed drain cannot tell whether claude received the turn.
+        message = await cli_exit_message(
+            "claude stdin write failed",
+            process=self.process,
+        )
+        raise RuntimeError(message)
 
     async def read(
         self,
@@ -693,7 +704,11 @@ class _Claude:
             # A model that goes quiet this long has dropped the turn.
             raw = await asyncio.wait_for(stdout.readline(), timeout=600.0)
             if not raw:
-                raise DisconnectedError("claude exited before its answer")
+                message = await cli_exit_message(
+                    "claude stdout closed before its answer",
+                    process=self.process,
+                )
+                raise DisconnectedError(message)
             event = json_loads(raw, dict[str, object])
             if event.get("type") == "rate_limit_event":
                 unified = _unified_headers(event)
