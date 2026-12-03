@@ -9,7 +9,7 @@
 A coding-agent CLI and strongly-typed Python library -- self-mutating, hot-swapping, multi-provider, with async tool calls and bidirectional recursive spawn.
 
 <p align="center">
-  <img alt="sagent logo" src="https://raw.githubusercontent.com/rekursiv-ai/sagent/main/assets/logo-custom.webp" width="180">
+  <img alt="sagent reviewing rekursiv-ai/sagent#974" src="https://raw.githubusercontent.com/rekursiv-ai/sagent/main/assets/anti-vibe-workflow.webp" width="880">
 </p>
 
 <p align="center">
@@ -21,24 +21,14 @@ A coding-agent CLI and strongly-typed Python library -- self-mutating, hot-swapp
   ·
   <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/tools.md">Tools</a>
   ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/cli.md">CLI</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/sessions.md">Sessions</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/security.md">Security</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/architecture.md">Architecture</a>
-  ·
   <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/api.md">API</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/streaming.md">Streaming</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/compaction.md">Compaction</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/selfhosted.md">Self-hosted</a>
-  ·
-  <a href="https://github.com/rekursiv-ai/sagent/blob/main/docs/showcase.md">Showcase</a>
 </p>
+
+## News
+
+- 2026-11-30 -- Sagent v0.2 runs Gemini Neon 5.3x faster on SWE-bench Verified: [Making Gemini Neon 5x faster with Sagent](https://rekursiv.ai/blog/neon-5x-faster/).
+- 2026-10-29 -- v0.2 released, a rewrite as an async runtime: tool calls, background jobs, and steering run in parallel.
+- 2026-05-05 -- Introducing Sagent, a typed Python API and CLI for coding agents: [sagent: a Python API for coding agents](https://rekursiv.ai/blog/introducing-sagent/).
 
 ## Quick Start
 
