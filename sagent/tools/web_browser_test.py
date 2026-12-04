@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import asyncio
+import shutil
+import sys
 import threading
 
-from treekle import from_plain, json_loads
+from treekle import PlainTree, from_plain, json_loads
 from wesearch import browser
 from wesearch.browser import (
     BrowserElement,
@@ -70,6 +72,17 @@ def test_schema_and_secret_safe_summary(tool: Tool) -> None:
         "timeout_sec",
         "mode",
         "restart",
+        "pattern",
+        "-i",
+        "-A",
+        "-B",
+        "-C",
+        "-v",
+        "-w",
+        "-F",
+        "-o",
+        "-m",
+        "multiline",
     }
     assert tool.schema["required"] == ["action"]
     assert (
@@ -175,6 +188,112 @@ async def test_inspection_is_structured_and_image_is_an_attachment(
     ]
 
 
+_POSTS = "[1] alpha post\nabout JEPA\n\n[2] beta post\nabout LLMs"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["inspect", "scroll"])
+@pytest.mark.parametrize("rg", [True, False], ids=["rg", "python"])
+async def test_pattern_greps_the_whole_page_and_bounds_the_matches(
+    tool: Tool,
+    calls: Calls,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    rg: bool,
+) -> None:
+    """A pattern searches all the page's text; only the matches count toward max_chars."""
+    found = shutil.which("rg")
+    if rg and found is None:
+        pytest.skip("ripgrep is not installed")
+
+    def which(name: str) -> str | None:
+        del name
+        return found if rg else None
+
+    monkeypatch.setattr(shutil, "which", which)
+    calls.result = BrowserResult(text=_POSTS)
+    result = await settled(
+        tool.call(
+            ToolContext(),
+            {
+                "action": action,
+                "tab_id": "t",
+                "selector": "article",
+                "pattern": "jepa",
+                "-i": True,
+                "-B": 1,
+                "max_chars": 50,
+            },
+        ),
+    )
+    body = json_loads(result.text(), dict[str, object])
+    assert body["text"] == "1-[1] alpha post\n2:about JEPA"
+    assert body["truncated"] is False
+    assert calls.seen[0]["max_chars"] == sys.maxsize
+    assert calls.seen[0]["selector"] == "article"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "text", "truncated"),
+    [
+        ({"pattern": "post", "-o": True}, "1:post\n4:post", False),
+        ({"pattern": "post", "-v": True, "-m": 1}, "2:about JEPA", False),
+        ({"pattern": "LLM", "-w": True}, "", False),
+        ({"pattern": "a.out", "-F": True}, "", False),
+        ({"pattern": "a.out"}, "2:about JEPA\n5:about LLMs", False),
+        ({"pattern": "zzz", "max_chars": 12}, "(no matches)", False),
+        (
+            {"pattern": "about", "-A": 0, "-C": 1},
+            "1-[1] alpha post\n2:about JEPA\n3-\n4-[2] beta post\n5:about LLMs",
+            False,
+        ),
+        ({"pattern": "zzz"}, "(no matches)", False),
+        ({"pattern": "about", "max_chars": 5}, "2:abo", True),
+        (
+            {"pattern": "alpha.*\\n.*JEPA", "multiline": True},
+            "1:[1] alpha post\n2:about JEPA",
+            False,
+        ),
+    ],
+)
+async def test_pattern_takes_grep_flags(
+    tool: Tool,
+    calls: Calls,
+    arguments: dict[str, PlainTree],
+    text: str,
+    truncated: bool,
+) -> None:
+    calls.result = BrowserResult(text=_POSTS)
+    result = await settled(
+        tool.call(ToolContext(), {"action": "inspect", "tab_id": "t", **arguments}),
+    )
+    body = json_loads(result.text(), dict[str, object])
+    assert body["text"] == (text or "(no matches)")
+    assert body["truncated"] is truncated
+
+
+@pytest.mark.asyncio
+async def test_a_bad_pattern_is_an_error_result(tool: Tool, calls: Calls) -> None:
+    calls.result = BrowserResult(text=_POSTS)
+    result = await settled(
+        tool.call(ToolContext(), {"action": "inspect", "tab_id": "t", "pattern": "("}),
+    )
+    assert result.is_error is True
+    assert "regex" in result.text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["click", "screenshot", "tabs"])
+async def test_a_pattern_needs_page_text(tool: Tool, calls: Calls, action: str) -> None:
+    result = await settled(
+        tool.call(ToolContext(), {"action": action, "tab_id": "t", "pattern": "x"}),
+    )
+    assert result.is_error is True
+    assert "pattern is accepted only for inspect/scroll" in result.text()
+    assert not calls.seen
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",
@@ -191,6 +310,7 @@ async def test_errors_are_tool_results(
     )
     assert result.call_id == ""
     assert result.is_error is True
+    assert result.result == WebBrowserResult(action="inspect", exit_code=1)
     assert "Unknown tab" in result.text()
 
 

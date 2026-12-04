@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import dataclasses
 import html
@@ -46,6 +46,7 @@ __all__ = [
     "check_google",
     "check_google_cli",
     "check_openai",
+    "check_vertex",
     "waivers",
 ]
 
@@ -429,6 +430,73 @@ def check_google(table: ModelTable, *, fetch: Fetch, today: date) -> list[Findin
     )
 
 
+def check_vertex(table: ModelTable, *, fetch: Fetch, today: date) -> list[Finding]:
+    """Return the findings for every row of the ``vertex`` section, from Vertex's pages.
+
+    The section serves every catalogued model, and one Vertex retired fails with its
+    own error; a role must name one it still serves, or the role always fails.
+
+    Args:
+      table: The section's rows.
+      fetch: Returns a URL's text.
+      today: The day whose prices, and retirements, are compared.
+
+    Returns:
+      findings: Each role's model, retired or not; each row's token limits beside
+        its model page, and its global Standard rates beside the price page.
+
+    """
+    pages = (
+        "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini"
+    )
+    prices = _vertex_prices(fetch("https://cloud.google.com/model-garden/pricing"))
+    # Each row's page, and whether Vertex still serves it: ``None`` for a page that
+    # could not be read.
+    served: dict[str, tuple[str, str | None]] = {}
+    findings: list[Finding] = []
+    for row in table.rows:
+        slug = row.wire_model_id.removeprefix("gemini-").removesuffix("-preview")
+        url = f"{pages}/{slug.replace('.', '-')}.md"
+        page = fetch(url)
+        gone = _vertex_day(page)
+        retired = gone is not None and gone <= today.isoformat()
+        state = ("retired" if retired else "offered") if page else None
+        served[row.model_id] = (url, state)
+        # Vertex serves a model it retired to no one, so its limits and rates are moot.
+        if state == "retired":
+            continue
+        stated: _Facts = {
+            "max_request_tokens": (
+                row.limits.max_request_tokens,
+                _count(_match(r"Context window \| ([\d,]+) \|", page)),
+            ),
+            "max_response_tokens": (
+                row.limits.max_response_tokens,
+                _count(_match(r"Maximum output tokens \| ([\d,]+) \|", page)),
+            ),
+        }
+        stated |= _gemini_row_prices(
+            row,
+            cards=prices.get(row.wire_model_id),
+            today=today,
+        )
+        findings += _findings("vertex", row, url=url, facts=stated)
+    for role in sorted(table.roles):
+        row = table[role]
+        url, state = served[row.model_id]
+        findings.append(
+            Finding(
+                provider="vertex",
+                model_id=row.model_id,
+                field=f"roles.{role}",
+                catalog="offered",
+                source=state,
+                url=url,
+            ),
+        )
+    return findings
+
+
 def check_google_cli(table: ModelTable, *, listed: Collection[str]) -> list[Finding]:
     """Return what ``agy`` offers beside the ``google-cli`` section's roles and rows.
 
@@ -521,6 +589,19 @@ def waivers() -> Mapping[tuple[str, str, str], str]:
             ("google", "gemini-robotics-er-2-preview", "catalogued"): (
                 "an embodied-reasoning model for robots, not a chat model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
             ),
+            # Vertex states Gemini 4's output as a long decode, which sagent never
+            # follows past its first 64K segment.
+            **{
+                ("vertex", model, "max_response_tokens"): (
+                    "a long decode's span; one request's segment is 65,536"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
+                )
+                for model in (
+                    "gemini-neon-4.0",
+                    "gemini-hydrogen-4.0",
+                    "gemini-carbon-4.0",
+                    "gemini-argon-4.0",
+                )
+            },
             # agy's own agents, each over a Gemini model, not models of their own.
             **{
                 ("google-cli", agent, "catalogued"): (
@@ -1420,3 +1501,84 @@ def _gemini_row_prices(
             price = _price(row, "auto", tokens=tokens, at=at)
             facts |= _price_facts(label, price, stated)
     return facts
+
+
+def _vertex_day(page: str) -> str | None:
+    """Return the day a Vertex model page says the model was retired, as ISO."""
+    found = re.search(r"retired on (\w+) (\d{1,2})(?:st|nd|rd|th)?,? (\d{4})", page)
+    return None if found is None else _day(f"{found[1]} {found[2]}, {found[3]}")
+
+
+# Each table is a full grid: a model's later rows leave its name and type empty. The
+# first table under a family's heading is the Standard tab's; Priority's and Batch's
+# follow it.
+def _vertex_prices(page: str) -> dict[str, _GeminiCards]:
+    """Return each Gemini model's global Standard rates, by meter, from the price page."""
+    write_day = _day(
+        _match(r"\*\*\* Pricing for cache write effective (\w+ \d{1,2}, \d{4})", page)
+        or "",
+    )
+    cards: dict[str, _GeminiCards] = {}
+    for heading in re.finditer(r"(?s)<h2[^>]*>(.*?)</h2>", page):
+        if re.fullmatch(r"Gemini [\d.]+", _plain(heading[1])) is None:
+            continue
+        table = _match(r"(?s)\A.*?<table[^>]*>(.*?)</table>", page[heading.end() :])
+        rows = [
+            [
+                _plain(cell)
+                for cell in cast(
+                    list[str],
+                    re.findall(r"(?s)<t[dh][^>]*>(.*?)</t[dh]>", row),
+                )
+            ]
+            for row in cast(
+                list[str],
+                re.findall(r"(?s)<tr[^>]*>(.*?)</tr>", table or ""),
+            )
+        ]
+        model, tag, kind = "", "base", ""
+        for cells in rows[1:]:
+            named = dict(zip(rows[0], cells, strict=False))
+            if stated := named.get("Model", ""):
+                model, tag = _vertex_model(stated)
+            kind = named.get("Type", "") or kind
+            if named.get("Region", "Global") != "Global" or not model:
+                continue
+            for column, value in named.items():
+                rate = _match(r"\$(\d+(?:\.\d+)?)", value)
+                meter = _vertex_meter(column, kind)
+                if rate is None or meter is None:
+                    continue
+                band = "long" if ">" in column else tag
+                if meter == "cache_write" and "***" in value and write_day is not None:
+                    band = write_day
+                cards.setdefault(model, {}).setdefault(meter, []).append(
+                    (float(rate), band),
+                )
+    return cards
+
+
+def _vertex_model(cell: str) -> tuple[str, str]:
+    """Return a price row's model id and its band: ``base``, or the day it starts."""
+    name = str(re.split(r"[*(,]| through | Starting ", cell)[0]).strip()
+    starting = _match(r"[Ss]tarting (\w+ \d{1,2}, \d{4})", cell)
+    day = None if starting is None else _day(starting)
+    return name.lower().replace(" ", "-"), day or "base"
+
+
+def _vertex_meter(column: str, kind: str) -> str | None:
+    """Return the meter a price column holds for a row of ``kind``; ``None`` for none."""
+    if "Price" not in column:
+        return None
+    if "Cache write" in column:
+        return "cache_write" if kind.startswith("Input (text") else None
+    if "Cache read" in column or "cached" in column:
+        return "cache_read" if kind.startswith("Input (text") else None
+    if kind.startswith("Input (text"):
+        return "request"
+    return "response" if kind.startswith("Text output") else None
+
+
+def _plain(cell: str) -> str:
+    """Return a table cell's text: tags dropped, entities read, spaces joined."""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", cell)).split())

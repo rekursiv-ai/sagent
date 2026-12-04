@@ -152,6 +152,44 @@ def test_anything_else_stays_a_shell_command(command: str) -> None:
     assert _shell(command) is None
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Seen live: a page titled only "Reddit" came back, where WebFetch got
+        # the whole thread.
+        (
+            "curl -s -o /tmp/r.html -w '%{http_code}\\n' -A 'Mozilla/5.0 (X11; Linux"
+            " x86_64) AppleWebKit/537.36' https://www.reddit.com/r/x/comments/1/a/"
+        ),
+        "curl -A Mozilla/5.0 https://example.com/a",
+        "curl -AMozilla/5.0 https://example.com/a",
+        "curl --user-agent Mozilla/5.0 https://example.com/a",
+        "curl --user-agent=Mozilla/5.0 https://example.com/a",
+        "curl -H 'User-Agent: Mozilla/5.0' https://example.com/a",
+        "curl -H'user-agent: Mozilla/5.0' https://example.com/a",
+        "curl --header 'USER-AGENT: Mozilla/5.0' https://example.com/a",
+        "curl --header='User-Agent: Mozilla/5.0' https://example.com/a",
+    ],
+)
+def test_curl_posing_as_a_browser_is_sent_to_webfetch(command: str) -> None:
+    refusal = _shell(command)
+    assert isinstance(refusal, str)
+    assert "WebFetch" in refusal
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -A Mozilla/5.0 http://localhost:8000/a",
+        'curl -A Mozilla/5.0 "https://example.com/$P"',
+        "curl -H 'Accept: text/html' https://example.com/a",
+        "curl -o page.html https://example.com/a",
+    ],
+)
+def test_curl_posing_as_a_browser_to_a_private_host_stays_shell(command: str) -> None:
+    assert _shell(command) is None
+
+
 @pytest.mark.asyncio
 async def test_a_get_returns_the_pages_text(fetches: Fetches) -> None:
     tool = WebFetch()

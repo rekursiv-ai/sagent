@@ -40,6 +40,7 @@ from sagent.lib.posix.host import (
 )
 from sagent.lib.posix.relay import ThreadedRelay, terminal_size
 from sagent.lib.posix.sockets import accepts
+from sagent.lib.posix.systemd import Scoping
 from sagent.lib.posix.terminal import Terminal
 from sagent.lib.testing.clock_fake import FakeClockLoop
 
@@ -1354,13 +1355,14 @@ def test_launch_runs_this_module_with_its_arguments_then_the_command(
             winsize=(30, 100),
             timeout_sec=0.01,
             hosting=hosting,
-            wrap=lambda argv: ["wrapper", *argv],
+            scoping=Scoping(_systemd),
         )
     finally:
         for fd in held:
             os.close(fd)
-    ((wrapper, *argv),) = argvs
-    assert wrapper == "wrapper"
+    (scoped,) = argvs
+    assert list(scoped[:5]) == ["systemd-run", "--user", "--scope", "--quiet", "--"]
+    argv = scoped[5:]
     assert host_module._hosting(stdins[0]) == hosting
     executable, *flags, address, write_fd = argv[:6]
     assert (executable, flags, address) == (
@@ -1370,6 +1372,58 @@ def test_launch_runs_this_module_with_its_arguments_then_the_command(
     )
     assert write_fd.isdecimal()
     assert list(argv[6:]) == ["30", "100", "--", "cmd", "--flag"]
+
+
+@pytest.mark.parametrize(
+    ("unit", "named"),
+    [("", []), ("demo-1", ["--unit", "demo-1"])],
+    ids=["unnamed", "named"],
+)
+def test_launch_starts_the_host_in_a_systemd_scope_of_its_own_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unit: str,
+    named: list[str],
+) -> None:
+    """The host outlives its terminal: closing one stops the terminal's scope."""
+    held: list[int] = []
+    argvs: list[Sequence[str]] = []
+
+    def spawn(
+        argv: Sequence[str],
+        *,
+        log: Path,
+        pass_fds: Sequence[int],
+        stdin: bytes,
+    ) -> int:
+        argvs.append(argv)
+        return _hold(held, argv, log=log, pass_fds=pass_fds, stdin=stdin)
+
+    monkeypatch.setattr(host_module, "spawn_detached", spawn)
+    monkeypatch.setattr(host_module, "Scoping", functools.partial(Scoping, _systemd))
+    try:
+        _ = launch(
+            tmp_path / "s",
+            ["cmd"],
+            log=tmp_path / "log",
+            winsize=(24, 80),
+            timeout_sec=0.01,
+            unit=unit,
+        )
+    finally:
+        for fd in held:
+            os.close(fd)
+
+    scope = ["systemd-run", "--user", "--scope", "--quiet", *named, "--"]
+    assert [list(argv[: len(scope) + 1]) for argv in argvs] == [
+        [*scope, sys.executable],
+    ]
+
+
+def _systemd(argv: Sequence[str]) -> tuple[int, str]:
+    """Answer as a host whose user manager gives a process a scope."""
+    del argv
+    return 0, ""
 
 
 def _hold(

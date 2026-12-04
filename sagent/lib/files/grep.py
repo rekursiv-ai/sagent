@@ -31,6 +31,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 
 import rignore
@@ -214,6 +215,33 @@ def grep_rows(
     """
     found = streamed_rows(paths, query, timeout_sec=timeout_sec)
     return in_path_order(found, paths, query)
+
+
+def grep_text(text: str, query: Query, /, *, timeout_sec: float = 30) -> list[str]:
+    """Run ``query`` over ``text`` as one file; return its rows without a file name.
+
+    Args:
+      text: What to search, such as a web page's visible text.
+      query: What to find and how to report it; ``content`` or ``count`` output.
+      timeout_sec: Cap on the ``rg`` run.
+
+    Returns:
+      lines: ``N:line`` per match and ``N-line`` per context line, ``--``
+        between context groups, or the count.
+
+    Raises:
+      GrepError: As :func:`grep_rows`.
+
+    """
+    # A file, not ``rg -`` on stdin: the same two backends then answer, with the
+    # same timeout and the same refusal to run a pattern in-process when ``rg``
+    # is installed.
+    with tempfile.TemporaryDirectory(prefix="grep-") as directory:
+        path = Path(directory) / "text"
+        path.write_text(text, encoding="utf-8")
+        rows = grep_rows(path, query, timeout_sec=timeout_sec)
+    name = str(path)
+    return [row.text[len(name) + 1 :] if row.file == name else row.text for row in rows]
 
 
 def in_path_order(
@@ -825,7 +853,7 @@ def _file_lines(
     out: list[Row] = []
     for start, end in _context_groups(list(chosen), len(split), query=query):
         if out:
-            out.append(Row(text="--"))
+            out.append(_GAP)
         for j in range(start, end):
             out.extend(
                 _selected(

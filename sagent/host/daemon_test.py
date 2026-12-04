@@ -67,6 +67,7 @@ from sagent.journal.types import AgentMessage, UncategorizedToolResult, stored_r
 from sagent.lib.files.owner_only import open_private
 from sagent.lib.posix.pids import unlocked_within
 from sagent.lib.posix.sockets import socket_address
+from sagent.lib.posix.systemd import Scoping
 from sagent.lib.userdirs import config_dir, state_dir
 from sagent.model.scripted import ScriptedProvider
 from sagent.providers.catalog import ModelCatalog
@@ -428,10 +429,13 @@ async def _control_answers(
     return answer
 
 
+@pytest.mark.parametrize("scoped", [True, False], ids=["systemd", "no-systemd"])
 def test_spawn_returns_the_child_and_reaps_independently(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    scoped: bool,
 ) -> None:
+    """The daemon outlives the terminal that started it: closing one stops its scope."""
     dirs = ServeDirs(secrets=tmp_path / "secrets", state=tmp_path / "state")
     process = _SpawnedProcess()
     descriptors: list[int] = []
@@ -448,6 +452,7 @@ def test_spawn_returns_the_child_and_reaps_independently(
         start_new_session: bool,
     ) -> _SpawnedProcess:
         assert argv == [
+            *(["systemd-run", "--user", "--scope", "--quiet", "--"] if scoped else []),
             sys.executable,
             "-P",
             "-m",
@@ -473,6 +478,11 @@ def test_spawn_returns_the_child_and_reaps_independently(
         threads.append(thread)
         return thread
 
+    def systemd_run(argv: Sequence[str]) -> tuple[int, str]:
+        del argv
+        return (0 if scoped else 127), ""
+
+    monkeypatch.setattr(daemon, "Scoping", partial(Scoping, run=systemd_run))
     monkeypatch.setattr(subprocess, "Popen", launch)
     monkeypatch.setattr(threading, "Thread", make_thread)
     assert daemon._spawn(dirs, version="v1") is process

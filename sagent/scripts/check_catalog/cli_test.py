@@ -23,6 +23,7 @@ from sagent.scripts.check_catalog.sources import (
     check_anthropic,
     check_google,
     check_openai,
+    check_vertex,
 )
 
 
@@ -224,16 +225,18 @@ def test_every_vendor_is_wired_to_its_own_catalog_and_check() -> None:
         "anthropic": anthropic,
         "openai": openai,
         "google": google,
+        "vertex": google,
         "google-cli": google,
     }
     assert [run for _, run in checks.values()] == [
         check_anthropic,
         check_openai,
         check_google,
+        check_vertex,
         cli._check_google_cli,
     ]
     # The default run reads only public pages: no section that needs a login.
-    assert list(cli._checks()) == ["anthropic", "openai", "google"]
+    assert list(cli._checks()) == ["anthropic", "openai", "google", "vertex"]
 
 
 def test_the_cli_s_section_is_checked_against_what_agy_offers_now(

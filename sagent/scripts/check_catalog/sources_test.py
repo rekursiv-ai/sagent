@@ -35,10 +35,12 @@ from sagent.scripts.check_catalog.sources import (
     _new_prices,
     _openai_model_id,
     _text,
+    _vertex_prices,
     check_anthropic,
     check_google,
     check_google_cli,
     check_openai,
+    check_vertex,
     waivers,
 )
 
@@ -196,10 +198,11 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         name: ModelTable.from_yaml(files(package) / f"{name}.yaml", section=name)
         for name, package in packages.items()
     }
-    tables["google-cli"] = ModelTable.from_yaml(
-        files(google) / "google.yaml",
-        section="google-cli",
-    )
+    for section in ("google-cli", "vertex"):
+        tables[section] = ModelTable.from_yaml(
+            files(google) / "google.yaml",
+            section=section,
+        )
     named = sorted(waivers())
     for provider, model_id, field in named:
         # A model left out is waived by its vendor's id; every other waiver
@@ -230,7 +233,14 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         ("openai", "gpt-5.6"),
     }
     catalogued = sum(f == "catalogued" for _, _, f in named)
-    assert len(named) == 1 + catalogued + 7 + 7
+    decodes = {(p, m) for p, m, f in named if f == "max_response_tokens"}
+    assert decodes == {
+        ("vertex", "gemini-neon-4.0"),
+        ("vertex", "gemini-hydrogen-4.0"),
+        ("vertex", "gemini-carbon-4.0"),
+        ("vertex", "gemini-argon-4.0"),
+    }
+    assert len(named) == 1 + catalogued + 7 + 7 + len(decodes)
     budgets = {m for _, m, f in named if f == "thinking_budget_default"}
     assert budgets == {
         "opus-4.8",
@@ -1718,6 +1728,347 @@ def test_the_cli_section_is_checked_against_what_agy_offers() -> None:
         ("gemini-pro-orchestrator-neon", "catalogued", "absent", "listed", "waived"),
     }
     assert {(f.provider, f.url) for f in findings} == {("google-cli", "agy acp")}
+
+
+_TODAY = date(2026, 12, 3)
+_VERTEX = "https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini"
+_VERTEX_PRICES = "https://cloud.google.com/model-garden/pricing"
+
+
+def _vertex_table(*rows: tuple[str, ...]) -> str:
+    """Return a price table as Vertex's page draws it: every row a full grid."""
+    cells = "".join(
+        "<tr>"
+        + "".join(f'<td rowspan="1"><p>{cell}</p></td>' for cell in row)
+        + "</tr>"
+        for row in rows
+    )
+    return f"<table>{cells}</table>"
+
+
+def _vertex_pages() -> dict[str, str]:
+    """Return Vertex's pages as fetched on 2026-12-03, cut to what the check reads."""
+    gemini_4 = (
+        "Model",
+        "Type",
+        "Region",
+        "Price (/1M tokens)",
+        "Price (/1M tokens) * Cache read",
+        "Price (/1M tokens) Cache write",
+    )
+    gemini_3 = (
+        "Model",
+        "Type",
+        "Region",
+        "Price (/1M tokens) &lt;= 200K input tokens",
+        "Price (/1M tokens) &gt; 200K input tokens",
+        "Price (/1M tokens) &lt;= 200K cached input tokens",
+        "Price (/1M tokens) &gt; 200K cached input tokens",
+    )
+    standard_4 = _vertex_table(
+        gemini_4,
+        (
+            "Gemini 4 Neon",
+            "Input (text, image, video, audio)",
+            "Global",
+            "$3.00",
+            "$0.15",
+            "$3.75 ***",
+        ),
+        ("", "", "Non-global", "$3.30", "$0.165", "$4.125 ***"),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$15.00",
+            "$15.00",
+            "$15.00",
+        ),
+        (
+            "Gemini 4 Carbon* through November 30, 2026",
+            "Input (text, image, video, audio)",
+            "Global",
+            "$2.00",
+            "$0.10",
+            "N/A",
+        ),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$10.00",
+            "$10.00",
+            "N/A",
+        ),
+        (
+            (
+                "Gemini 4 Carbon (Starting December 1, 2026), Gemini 4 Carbon Cyber"
+                " Permissive"
+            ),
+            "Input (text, image, video, audio)",
+            "Global",
+            "$4.00",
+            "$0.20",
+            "N/A",
+        ),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$20.00",
+            "$20.00",
+            "N/A",
+        ),
+    )
+    # Priority's tab follows Standard's: never the rates a request is billed.
+    priority_4 = _vertex_table(
+        gemini_4,
+        (
+            "Gemini 4 Neon",
+            "Input (text, image, video, audio)",
+            "Global",
+            "$5.40",
+            "$0.27",
+            "$6.75 ***",
+        ),
+    )
+    standard_3 = _vertex_table(
+        gemini_3,
+        # Only the global endpoint's rates are the catalog's, whatever row comes first.
+        (
+            "Gemini 3.1 Pro Preview",
+            "Input (text, image, video, audio)",
+            "Non-global",
+            "$2.20",
+            "$4.40",
+            "$0.22",
+            "$0.44",
+        ),
+        ("", "", "Global", "$2.00", "$4.00", "$0.20", "$0.40"),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$12.00",
+            "$18.00",
+            "N/A",
+            "N/A",
+        ),
+        (
+            "Gemini 3.8 Flash* through December 31, 2026",
+            "Input (text, image, video, audio)",
+            "Global",
+            "$0.75",
+            "$0.75",
+            "$0.075",
+            "$0.075",
+        ),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$3.75",
+            "$3.75",
+            "N/A",
+            "N/A",
+        ),
+        (
+            "Gemini 3.8 Flash Starting January 1, 2027",
+            "Input (text, image, video, audio)",
+            "Global",
+            "$1.50",
+            "$1.50",
+            "$0.15",
+            "$0.15",
+        ),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$7.50",
+            "$7.50",
+            "N/A",
+            "N/A",
+        ),
+        # Audio is priced apart; no meter of sagent's reads it.
+        (
+            "Gemini 3.1 Flash-Lite",
+            "Input (text, image, video)",
+            "Global",
+            "$0.25",
+            "$0.25",
+            "$0.025",
+            "$0.025",
+        ),
+        ("", "Input (audio)", "Global", "$0.50", "$0.50", "$0.05", "$0.05"),
+        (
+            "",
+            "Text output (response and reasoning)",
+            "Global",
+            "$1.50",
+            "$1.50",
+            "N/A",
+            "N/A",
+        ),
+    )
+    # Gemini 2.5's table has no region, and titles its first rate "Token Price".
+    standard_25 = _vertex_table(
+        (
+            "Model",
+            "Type",
+            "Token Price &lt;= 200K tokens",
+            "Price &gt; 200K tokens",
+            "Price &lt;= 200K cached input tokens",
+            "Price &gt; 200K cached input tokens",
+        ),
+        (
+            "Gemini 2.5 Pro",
+            "Input (text, image, video, audio)",
+            "$1.25",
+            "$2.50",
+            "$0.125",
+            "$0.25",
+        ),
+        ("", "Text output (response and reasoning)", "$10.00", "$15.00", "N/A", "N/A"),
+        (
+            "Gemini 2.5 Flash",
+            "Input (text, image, video)",
+            "$0.30",
+            "$0.30",
+            "$0.03",
+            "$0.03",
+        ),
+        ("", "Text output (response and reasoning)", "$2.50", "$2.50", "N/A", "N/A"),
+    )
+    # A heading's words sit in a ``div`` of their own, as the page draws them.
+    prices = (
+        # A heading that names no Gemini family prices other things.
+        f"<h2>Cost of building and deploying AI models</h2>{priority_4}"
+        f'<h2 class="ZsIWId"><div class="">Gemini 4</div></h2>{standard_4}{priority_4}'
+        "<p>*** Pricing for cache write effective January 12, 2027</p>"
+        f'<h2 class="ZsIWId"><div class="">Gemini 3</div></h2>{standard_3}'
+        f'<h2 class="ZsIWId"><div class="">Gemini 2.5</div></h2>{standard_25}'
+    )
+    shared = (
+        "| Token limits | Context window | 1,048,576 |\n|  | Maximum output tokens |"
+    )
+    return {
+        _VERTEX_PRICES: prices,
+        f"{_VERTEX}/4-neon.md": f"{shared} 1,048,576 |\n",
+        f"{_VERTEX}/3-8-flash.md": f"{shared} 65,536 |\n",
+        # A preview's page drops ``-preview``: ``gemini-3.1-pro-preview`` is 3-1-pro.
+        f"{_VERTEX}/3-1-pro.md": f"{shared} 65,536 |\n",
+        f"{_VERTEX}/2-5-pro.md": (
+            "> Gemini 2.5 Pro was retired on October 20th, 2026. See [Migrate]\n"
+            f"{shared} 65,536 |\n"
+        ),
+    }
+
+
+def test_the_vertex_section_is_checked_against_vertex_s_own_pages() -> None:
+    table = ModelTable.from_yaml(files(google) / "google.yaml", section="vertex")
+    pages = _vertex_pages()
+    findings = check_vertex(table, fetch=lambda url: pages.get(url, ""), today=_TODAY)
+    facts = {(f.model_id, f.field): (f.catalog, f.source, f.status) for f in findings}
+    assert facts[("gemini-neon-4.0", "price.auto.request")] == ("3", "3", "ok")
+    assert facts[("gemini-neon-4.0", "price.auto.cache_read")] == ("0.15", "0.15", "ok")
+    # Vertex bills Gemini 4 cache writes from 2027-01-12; the Gemini API does not.
+    assert facts[("gemini-neon-4.0", "price.auto@2027-01-12.cache_write")] == (
+        "3.75",
+        "3.75",
+        "ok",
+    )
+    assert facts[("gemini-carbon-4.0", "price.auto@2026-12-01.request")] == (
+        "4",
+        "4",
+        "ok",
+    )
+    assert facts[("gemini-flash-3.8", "price.auto@2027-01-01.response")] == (
+        "7.5",
+        "7.5",
+        "ok",
+    )
+    assert facts[("gemini-flash-3.8", "max_request_tokens")] == (
+        "1048576",
+        "1048576",
+        "ok",
+    )
+    assert facts[("gemini-flash-3.8", "max_response_tokens")][2] == "ok"
+    # A long decode spans segments sagent never follows; one segment is 64K.
+    assert facts[("gemini-neon-4.0", "max_response_tokens")][2] == "waived"
+    # A page not fetched says nothing.
+    assert facts[("gemini-hydrogen-4.0", "max_request_tokens")][2] == "unstated"
+    assert facts[("gemini-flash-2.5", "price.auto.request")] == ("0.3", "0.3", "ok")
+    assert facts[("gemini-pro-3.1", "price.auto.request")] == ("2", "2", "ok")
+    assert facts[("gemini-pro-3.1", "price.auto.long.request")] == ("4", "4", "ok")
+    assert facts[("gemini-pro-3.1", "price.auto.long.cache_read")] == (
+        "0.4",
+        "0.4",
+        "ok",
+    )
+    assert facts[("gemini-pro-3.1", "max_request_tokens")][2] == "ok"
+    # A model Vertex retired is billed nothing: only a role naming it is wrong.
+    assert not [field for model, field in facts if model == "gemini-pro-2.5"]
+    assert {f.url for f in findings if f.model_id == "gemini-neon-4.0"} == {
+        f"{_VERTEX}/4-neon.md",
+    }
+
+
+def test_vertex_prices_are_the_standard_tab_s_global_rates() -> None:
+    cards = _vertex_prices(_vertex_pages()[_VERTEX_PRICES])
+    assert cards["gemini-4-neon"] == {
+        "request": [(3.0, "base")],
+        "cache_read": [(0.15, "base")],
+        "cache_write": [(3.75, "2027-01-12")],
+        "response": [(15.0, "base")],
+    }
+    assert cards["gemini-3.1-flash-lite"] == {
+        "request": [(0.25, "base"), (0.25, "long")],
+        "cache_read": [(0.025, "base"), (0.025, "long")],
+        "response": [(1.5, "base"), (1.5, "long")],
+    }
+
+
+# Retired on the day its page names, and every day after.
+@pytest.mark.parametrize("today", [date(2026, 10, 20), _TODAY])
+def test_a_vertex_role_names_no_model_vertex_retired(today: date) -> None:
+    """2.5 Pro was retired on Vertex on 2026-10-20; a role naming it always fails."""
+    shipped = ModelTable.from_yaml(files(google) / "google.yaml", section="vertex")
+    table = ModelTable(
+        rows=shipped.rows,
+        roles={
+            "default": "gemini-pro-2.5",
+            "everyday": "gemini-flash-3.8",
+            "utility": "gemini-hydrogen-4.0",
+        },
+    )
+    pages = _vertex_pages()
+    findings = check_vertex(table, fetch=lambda url: pages.get(url, ""), today=today)
+    roles = {
+        f.field: (f.provider, f.model_id, f.source, f.status, f.url)
+        for f in findings
+        if f.field.startswith("roles.")
+    }
+    pro, flash = f"{_VERTEX}/2-5-pro.md", f"{_VERTEX}/3-8-flash.md"
+    assert roles == {
+        "roles.default": ("vertex", "gemini-pro-2.5", "retired", "mismatch", pro),
+        "roles.best": ("vertex", "gemini-pro-2.5", "retired", "mismatch", pro),
+        "roles.everyday": ("vertex", "gemini-flash-3.8", "offered", "ok", flash),
+        # A page not read says nothing of whether Vertex still serves it.
+        "roles.utility": (
+            "vertex",
+            "gemini-hydrogen-4.0",
+            None,
+            "unstated",
+            f"{_VERTEX}/4-hydrogen.md",
+        ),
+    }
+    assert {f.catalog for f in findings if f.field.startswith("roles.")} == {"offered"}
+    assert not [
+        f
+        for f in findings
+        if f.model_id == "gemini-pro-2.5" and f.field[:6] != "roles."
+    ]
 
 
 def _uncatalogued(findings: list[Finding]) -> set[tuple[str, str]]:

@@ -28,6 +28,7 @@ from sagent.host.wire import (
 from sagent.lib.files.owner_only import open_private
 from sagent.lib.files.source_version import source_version
 from sagent.lib.posix.sockets import socket_address
+from sagent.lib.posix.systemd import Scoping
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -246,23 +247,25 @@ async def _locked(fd: int) -> None:
 
 
 def _spawn(dirs: ServeDirs, *, version: str) -> Popen[bytes]:
-    """Start outside the client's terminal; return its handle and reap it independently."""
+    """Start outside the client's terminal and its scope; return its handle and reap it."""
     fd = open_private(dirs.state / "daemon.log", os.O_WRONLY | os.O_APPEND)
     try:
         process = subprocess.Popen(  # noqa: S603 -- Fixed interpreter and module, owner-owned paths.
-            [
-                sys.executable,
-                "-P",
-                "-m",
-                "sagent",
-                "daemon",
-                "--state",
-                str(dirs.state),
-                "--secrets",
-                str(dirs.secrets),
-                "--source-version",
-                version,
-            ],
+            Scoping().argv(
+                [
+                    sys.executable,
+                    "-P",
+                    "-m",
+                    "sagent",
+                    "daemon",
+                    "--state",
+                    str(dirs.state),
+                    "--secrets",
+                    str(dirs.secrets),
+                    "--source-version",
+                    version,
+                ],
+            ),
             stdin=subprocess.DEVNULL,
             stdout=fd,
             stderr=fd,
