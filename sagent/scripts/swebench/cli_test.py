@@ -40,7 +40,7 @@ from sagent.scripts.swebench.cli import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from sagent.journal.types import SessionRecord
 
@@ -55,7 +55,7 @@ _TASK = Task(
 
 @dataclass(slots=True, kw_only=True)
 class _Git:
-    """Plays git, the agents, and the harness: clones make a directory, a diff a patch."""
+    """Plays git, the agents, and the harness: inits make a directory, a diff a patch."""
 
     calls: list[tuple[list[str], Path, str, float, Path | None]] = field(
         default_factory=list,
@@ -63,6 +63,12 @@ class _Git:
     patch: bytes = b"diff --git a/x b/x\n"
     fail: str = ""
     """A command word that makes the call fail."""
+
+    code: int = 7
+    """What every agent exits with."""
+
+    printed: str = ""
+    """What every agent prints."""
 
     meet: threading.Barrier | None = None
     """When set, every agent call waits here until as many have started."""
@@ -94,15 +100,19 @@ class _Git:
             return 1
         if argv[:3] == ["docker", "image", "inspect"]:
             return 0 if argv[3] in self.images else 1
-        if argv[:2] == ["git", "clone"]:
+        if argv[:2] in (["git", "clone"], ["git", "init"]):
             Path(argv[-1]).mkdir(parents=True)
+        if output is not None and argv[0] == "git":
+            _ = output.write_text("")
         for arg in argv:
             if arg.startswith("--output="):
                 _ = Path(arg.removeprefix("--output=")).write_bytes(self.patch)
-        if argv[0] in ("sh", "claude", "codex"):
+        if argv[0] in ("sh", "claude", "codex", "agy"):
+            if output is not None:
+                _ = output.write_text(self.printed)
             if self.meet is not None:
                 _ = self.meet.wait(timeout=self.meet_sec)
-            return 7
+            return self.code
         return 0
 
     def argvs(self) -> list[list[str]]:
@@ -228,11 +238,23 @@ def test_each_agent_runs_headless_with_its_permission_prompts_off(
         "--dangerously-bypass-approvals-and-sandbox",
         "--skip-git-repo-check",
         "--json",
-        "--output-last-message",
-        str(tmp_path / "last_message.txt"),
         "-c",
         "model_reasoning_effort=low",
         prompt(_TASK),
+    ]
+    assert command("agy", _TASK, log=tmp_path, model="neon", effort="low") == [
+        "agy",
+        "-p",
+        prompt(_TASK),
+        "--new-project",
+        "--dangerously-skip-permissions",
+        "--disable-slash-commands",
+        "--output-format",
+        "stream-json",
+        "--effort",
+        "low",
+        "--model",
+        "neon",
     ]
     bare = command("sagent-noskills", _TASK, log=tmp_path, model=None, effort="high")
     assert bare[:7] == [
@@ -283,6 +305,7 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
     argv = command(agent, _TASK, log=log, model="m", effort="medium")
     url = "https://github.com/o/r.git"
     diff = f"--output={log / 'patch.diff'}"
+    preflight = tmp_path / "work" / "o__r-1.preflight"
     assert git.calls == [
         (
             ["git", "clone", "--quiet", "--mirror", url, str(mirror)],
@@ -291,14 +314,32 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
             3600.0,
             None,
         ),
+        (["git", "init", "--quiet", str(checkout)], tmp_path / "work", "", 600.0, None),
         (
-            ["git", "clone", "--quiet", "--shared", str(mirror), str(checkout)],
-            tmp_path / "work",
+            [
+                "git",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--no-write-fetch-head",
+                str(mirror),
+                "abc",
+            ],
+            checkout,
             "",
             600.0,
             None,
         ),
-        (["git", "checkout", "--quiet", "abc"], checkout, "", 600.0, None),
+        (["git", "checkout", "--quiet", "--detach", "abc"], checkout, "", 600.0, None),
+        (
+            ["git", "reflog", "expire", "--expire=now", "--all"],
+            checkout,
+            "",
+            600.0,
+            None,
+        ),
+        (["git", "for-each-ref"], checkout, "", 600.0, preflight),
+        (["git", "log", "--all", "--oneline", "abc.."], checkout, "", 600.0, preflight),
         (
             argv,
             checkout,
@@ -317,6 +358,156 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
         "exit_code": 7,
     }
     assert not checkout.exists()
+    assert sorted(p.name for p in (tmp_path / "work").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("leaks", "named"),
+    [("for-each-ref", "git for-each-ref"), ("log", "git log --all --oneline abc..")],
+)
+def test_a_checkout_holding_a_ref_or_later_history_never_reaches_the_agent(
+    tmp_path: Path,
+    leaks: str,
+    named: str,
+) -> None:
+    """An agent must not reach the fix through a later branch, tag, or commit."""
+    with pytest.raises(RuntimeError, match=named):
+        cli._require_base_only(tmp_path / "o__r-1", "abc", run=_Leaking(leaks=leaks))
+    assert list(tmp_path.iterdir()) == []
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Leaking:
+    """Plays git in a checkout where one command prints what it holds past the base."""
+
+    leaks: str
+
+    def __call__(
+        self,
+        argv: Sequence[str],
+        cwd: Path,
+        stdin: str,
+        timeout_sec: float,
+        output: Path | None,
+    ) -> int:
+        del cwd, stdin, timeout_sec
+        assert output is not None
+        _ = output.write_text("fix\n" if argv[1] == self.leaks else "")
+        return 0
+
+
+_AGY_ERROR = json_dumps({"event": "result", "result": {"status": "ERROR", "usage": {}}})
+_AGY_DONE = json_dumps(
+    {
+        "event": "result",
+        "result": {
+            "status": "SUCCESS",
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "thinking_tokens": 5,
+                "cache_read_tokens": 900,
+            },
+        },
+    },
+)
+
+
+@pytest.mark.parametrize(
+    ("agent", "code", "printed"),
+    [
+        ("sagent", 1, ""),
+        ("claude", 1, ""),
+        ("agy", 0, f"{_AGY_ERROR}\n"),
+        ("agy", 0, ""),
+    ],
+    ids=["sagent-exit-1", "claude-exit-1", "agy-error", "agy-no-result"],
+)
+def test_a_run_that_failed_with_no_patch_is_left_for_a_rerun(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    agent: Agent,
+    code: int,
+    printed: str,
+) -> None:
+    """A login or crash that never let the agent try is no attempt to grade."""
+    git = _Git(patch=b"", code=code, printed=printed)
+
+    with caplog.at_level(logging.WARNING, logger=cli.__name__):
+        assert _solve(tmp_path, git, agent=agent) == 0
+
+    assert not (tmp_path / "out" / agent / "predictions.jsonl").exists()
+    assert caplog.messages == [
+        f"{agent}: o__r-1 failed with exit {code}, no patch kept",
+    ]
+    assert _solve(tmp_path, _Git(), agent=agent) == 1
+
+
+def test_no_predictions_do_not_launch_the_grader(tmp_path: Path) -> None:
+    git = _Git()
+    assert (
+        cli._grade(
+            "agy",
+            [_TASK.instance_id],
+            out=tmp_path,
+            dataset="d",
+            workers=1,
+            run=git,
+        )
+        == 0
+    )
+    assert git.calls == []
+
+
+@pytest.mark.parametrize(
+    ("agent", "code", "printed", "patch"),
+    [
+        ("sagent", 0, "", b""),
+        ("codex", 124, "", b""),
+        ("agy", 0, f"{_AGY_DONE}\n", b""),
+        ("agy", 124, "", b""),
+        ("claude", 1, "", b"diff --git a/x b/x\n"),
+        ("agy", 0, f"{_AGY_ERROR}\n", b"diff --git a/x b/x\n"),
+    ],
+    ids=[
+        "gave-up",
+        "timed-out",
+        "agy-gave-up",
+        "agy-timed-out",
+        "failed-after-editing",
+        "agy-failed-after-editing",
+    ],
+)
+def test_a_run_that_tried_is_kept_with_whatever_patch_it_left(
+    tmp_path: Path,
+    agent: Agent,
+    code: int,
+    printed: str,
+    patch: bytes,
+) -> None:
+    assert (
+        _solve(tmp_path, _Git(patch=patch, code=code, printed=printed), agent=agent)
+        == 1
+    )
+
+    (line,) = (tmp_path / "out" / agent / "predictions.jsonl").read_text().splitlines()
+    assert json_loads(line, dict[str, object])["model_patch"] == patch.decode()
+
+
+def test_an_empty_patch_is_graded_unresolved(tmp_path: Path) -> None:
+    """The harness writes no report for an empty patch; the attempt still failed."""
+    _graded(tmp_path, "sagent", a=True)
+    root = tmp_path / "sagent"
+    _ = (root / "predictions.jsonl").write_text(
+        "".join(
+            json_dumps({"instance_id": i, "model_patch": p}) + "\n"
+            for i, p in (("a", "diff"), ("b", ""), ("c", "diff"))
+        ),
+    )
+
+    rows = report(tmp_path, agents=("sagent",)).splitlines()[2:]
+
+    assert [c.strip() for c in rows[0].split("|")[2:5]] == ["1", "2", "50%"]
 
 
 def test_a_task_already_predicted_is_skipped_and_a_mirror_fetched_once(
@@ -463,7 +654,7 @@ def test_every_agent_solves_at_once_then_is_graded(
     monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path)
     git = _Git()
     out = tmp_path / "out"
-    meet = threading.Barrier(4)
+    meet = threading.Barrier(5)
 
     def solving(*args: object, **kwargs: object) -> int:
         del args, kwargs
@@ -472,8 +663,14 @@ def test_every_agent_solves_at_once_then_is_graded(
     with patch.object(cli, "solve", side_effect=solving) as solve_tasks:
         codes = _run_all(tmp_path, git, [_TASK], agents=cli.AGENTS)
 
-    assert codes == {"sagent": 0, "claude": 0, "codex": 0, "sagent-noskills": 0}
-    assert solve_tasks.call_count == 4
+    assert codes == {
+        "sagent": 0,
+        "claude": 0,
+        "codex": 0,
+        "agy": 0,
+        "sagent-noskills": 0,
+    }
+    assert solve_tasks.call_count == 5
     calls = {cast(Agent, call.args[0]): call for call in solve_tasks.call_args_list}
     assert set(calls) == set(cli.AGENTS)
     for agent in cli.AGENTS:
@@ -494,7 +691,7 @@ def test_every_agent_solves_at_once_then_is_graded(
             "run": git,
         }
     grades = {c[0][13]: c for c in git.calls if "--run_id" in c[0]}
-    assert sorted(grades) == ["claude", "codex", "sagent", "sagent-noskills"]
+    assert sorted(grades) == ["agy", "claude", "codex", "sagent", "sagent-noskills"]
     argv, cwd, stdin, timeout_sec, output = grades["codex"]
     assert (stdin, timeout_sec) == ("", 24 * 3600.0)
     assert argv == [
@@ -524,16 +721,20 @@ def _run_all(
     tasks: Sequence[Task],
     *,
     agents: Sequence[cli.Agent] = cli.DEFAULT_AGENTS,
-    model: str | None = None,
+    models: Mapping[cli.Agent, str] | None = None,
     jobs: int = 1,
 ) -> dict[cli.Agent, int]:
+    for agent in agents:
+        root = tmp_path / "out" / agent
+        root.mkdir(parents=True)
+        (root / "predictions.jsonl").touch()
     return run(
         agents,
         tasks,
         out=tmp_path / "out",
         mirrors=Mirrors(root=tmp_path / "mirrors"),
         work=tmp_path / "work",
-        model=model,
+        models=models or {},
         effort="high",
         timeout_sec=5.0,
         jobs=jobs,
@@ -625,13 +826,20 @@ def test_each_agent_runs_with_the_model_and_time_it_is_given(
     git = _Git()
 
     with patch.object(cli, "solve", return_value=1) as solve_tasks:
-        _ = _run_all(tmp_path, git, [_TASK], agents=["claude"], model="m")
+        _ = _run_all(
+            tmp_path,
+            git,
+            [_TASK],
+            agents=["claude", "sagent"],
+            models={"claude": "c", "codex": "x"},
+        )
 
-    assert solve_tasks.call_count == 1
-    assert solve_tasks.call_args.args == ("claude", [_TASK])
-    assert solve_tasks.call_args.kwargs["model"] == "m"
-    assert solve_tasks.call_args.kwargs["timeout_sec"] == 5.0
-    assert solve_tasks.call_args.kwargs["work"] == tmp_path / "work" / "claude"
+    assert solve_tasks.call_count == 2
+    calls = {cast(Agent, call.args[0]): call for call in solve_tasks.call_args_list}
+    assert calls["claude"].kwargs["model"] == "c"
+    assert calls["sagent"].kwargs["model"] is None
+    assert calls["claude"].kwargs["timeout_sec"] == 5.0
+    assert calls["claude"].kwargs["work"] == tmp_path / "work" / "claude"
 
 
 def test_a_run_passes_the_job_limit_to_each_solver(tmp_path: Path) -> None:
@@ -714,6 +922,17 @@ def test_what_each_agent_spent_is_read_from_its_own_log(tmp_path: Path) -> None:
         input_tokens=405,
         output_tokens=41,
     )
+    log = tmp_path / "agy" / "logs" / "i"
+    log.mkdir(parents=True)
+    not_a_result = _AGY_ERROR.replace('"event": "result"', '"event": "step"')
+    _ = (log / "stdout.txt").write_text(f"{_AGY_ERROR}\n{_AGY_DONE}\n{not_a_result}\n")
+    assert usage("agy", log) == Usage(
+        cost_usd=None,
+        input_tokens=1000,
+        output_tokens=10,
+    )
+    _ = (log / "stdout.txt").write_text(f"{_AGY_DONE}\n{_AGY_ERROR}\n")
+    assert usage("agy", log) is None
     assert usage("sagent-noskills", tmp_path / "sagent" / "logs" / "i") == usage(
         "sagent",
         tmp_path / "sagent" / "logs" / "i",
@@ -722,7 +941,7 @@ def test_what_each_agent_spent_is_read_from_its_own_log(tmp_path: Path) -> None:
         assert usage(agent, tmp_path / "none") is None
 
 
-@pytest.mark.parametrize("agent", ["claude", "codex"])
+@pytest.mark.parametrize("agent", ["claude", "codex", "agy"])
 def test_a_log_that_never_says_what_it_spent_is_no_usage(
     tmp_path: Path,
     agent: Agent,
@@ -1053,6 +1272,7 @@ def test_an_experiment_is_named_by_its_flags() -> None:
         seed: int = 0,
         effort: str = "medium",
         model: str | None = None,
+        pair: str | None = None,
     ) -> str:
         return cli.experiment(
             dataset=dataset,
@@ -1061,11 +1281,13 @@ def test_an_experiment_is_named_by_its_flags() -> None:
             seed=seed,
             effort=effort,
             model=model,
+            pair=pair,
         )
 
     assert name() == "n50-seed0-medium"
     assert name(sample=500, seed=2, effort="high") == "n500-seed2-high"
     assert name(model="oaisub/gpt") == "n50-seed0-medium-oaisub_gpt"
+    assert name(pair="sol") == "n50-seed0-medium-pair-sol"
     assert name(dataset="o/lite") == "o_lite-n50-seed0-medium"
     assert name(instances=("b", "a")) == "ids7e18f737-n50-seed0-medium"
     assert name(instances=("b", "a")) == name(instances=("a", "b"))
@@ -1109,7 +1331,7 @@ def test_the_bare_command_runs_the_default_agents_where_report_finds_them(
         "out": out,
         "mirrors": mirror,
         "work": scratch / "work" / "n50-seed0-medium",
-        "model": None,
+        "models": {},
         "effort": "medium",
         "timeout_sec": 1800.0,
         "jobs": 2,
@@ -1224,6 +1446,7 @@ def test_a_run_passes_every_flag_on_and_says_where_it_runs(
         seed=0,
         effort="medium",
         model="m/1",
+        pair=None,
     )
     assert "m_1" in name
     (call,) = ran
@@ -1235,7 +1458,7 @@ def test_a_run_passes_every_flag_on_and_says_where_it_runs(
         "tasks": [_TASK],
         "out": scratch / "out" / name,
         "work": scratch / "work" / name,
-        "model": "m/1",
+        "models": {"sagent": "m/1", "codex": "m/1"},
         "effort": "medium",
         "timeout_sec": 9.0,
         "jobs": 3,
@@ -1250,14 +1473,76 @@ def test_a_run_passes_every_flag_on_and_says_where_it_runs(
     assert caplog.messages == [f"experiment {scratch / 'out' / name}: sagent, codex"]
 
 
+def test_each_pair_is_a_provider_cli_and_sagent_on_that_provider_s_model() -> None:
+    assert cli.PAIRS == {
+        "neon": {"sagent": "google-cli/gemini-neon-4.0", "agy": "gemini-4-neon"},
+        "opus": {"sagent": "anthropic-cli/opus-5.5", "claude": "claude-opus-5-5"},
+        "sol": {"sagent": "openai-sub/sol-6.2", "codex": "gpt-6.2-sol"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("argv", "agents"),
+    [
+        (["--pair=sol"], ["sagent", "codex"]),
+        (["--pair=neon"], ["sagent", "agy"]),
+        (["--pair=opus", "--agent=claude"], ["claude"]),
+    ],
+)
+def test_a_pair_runs_its_agents_each_on_its_model_where_report_finds_them(
+    scratch: Path,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+    agents: list[Agent],
+) -> None:
+    pair = argv[0].removeprefix("--pair=")
+    out = scratch / "out" / f"n50-seed0-medium-pair-{pair}"
+    with (
+        patch.object(cli, "_tasks", return_value=[_TASK]),
+        patch.object(cli, "run", return_value={}) as execute,
+        patch.object(cli, "report", return_value="the report") as describe,
+    ):
+        assert cli.main([*argv, f"--mirrors={scratch / 'm'}"]) == 0
+        assert cli.main(["report", argv[0]]) == 0
+
+    (call,) = execute.call_args_list
+    assert call.args == (agents, [_TASK])
+    assert call.kwargs["models"] == cli.PAIRS[pair]
+    assert call.kwargs["out"] == out
+    assert describe.call_args_list == [
+        ((out,), {"agents": agents}),
+        ((out,), {"agents": list(cli.PAIRS[pair])}),
+    ]
+    assert capsys.readouterr().out == f"{out}\nthe report\n" * 2
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--pair=sol", "--agent=claude"],
+        ["report", "--pair=sol", "--agent=claude"],
+        ["--pair=sol", "--model=m"],
+        ["--pair=gpt"],
+    ],
+)
+def test_a_pair_refuses_an_agent_or_model_it_does_not_name(
+    scratch: Path,
+    argv: list[str],
+) -> None:
+    del scratch
+    with patch.object(cli, "run") as execute, pytest.raises(SystemExit) as exited:
+        cli.main(argv)
+    assert exited.value.code == 2
+    execute.assert_not_called()
+
+
 def test_help_says_what_the_driver_does(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         cli.main(["--help"])
 
     out = capsys.readouterr().out
     assert out.split("\n\n")[1] == (
-        "Run SWE-bench Verified with sagent, Claude Code, and Codex; grade and"
-        " compare them."
+        "Run SWE-bench Verified with sagent and provider CLIs; grade and compare them."
     )
     assert "  run:    (the default) every agent at once" in out
 
@@ -1277,6 +1562,7 @@ def test_each_flag_defaults_as_its_help_says() -> None:
         "sample": 50,
         "seed": 0,
         "model": None,
+        "pair": None,
         "effort": "medium",
         "timeout_sec": 1800.0,
         "jobs": 2,
@@ -1317,6 +1603,7 @@ def test_each_flag_reads_its_own_type() -> None:
         "sample": 3,
         "seed": 4,
         "model": "m",
+        "pair": None,
         "effort": "high",
         "timeout_sec": 2.5,
         "jobs": 5,
@@ -1331,6 +1618,12 @@ def test_each_flag_reads_its_own_type() -> None:
 def test_each_effort_is_taken(effort: str) -> None:
     flags = cast(cli.Flags, _parser().parse_args([f"--effort={effort}"]))
     assert flags.effort == effort
+
+
+@pytest.mark.parametrize("pair", ["neon", "opus", "sol"])
+def test_each_pair_is_taken(pair: str) -> None:
+    flags = cast(cli.Flags, _parser().parse_args([f"--pair={pair}"]))
+    assert flags.pair == pair
 
 
 @pytest.mark.parametrize(
@@ -1348,13 +1641,19 @@ def test_the_help_says_what_each_flag_does(monkeypatch: pytest.MonkeyPatch) -> N
     shown = _parser().format_help()
 
     for said in (
-        "--agent {sagent,claude,codex,sagent-noskills}",
+        "--agent {sagent,claude,codex,agy,sagent-noskills}",
+        "--pair {neon,opus,sol}",
+        (
+            "A provider's CLI against sagent on that provider's model, each its own"
+            " (neon: agy; opus: claude; sol: codex). Not with --model."
+        ),
         "{run,report}",
         "--instance ID",
         "--effort {low,medium,high}",
         (
-            "Who solves; repeat for more (default: sagent, claude, codex). For report,"
-            " whose results (default: every agent in the experiment)."
+            "Who solves; repeat for more (default: sagent, claude, codex; with --pair,"
+            " its two). For report, whose results (default: every agent in the"
+            " experiment)."
         ),
         "The Hugging Face dataset of tasks (default: SWE-bench Verified).",
         "A task to solve; repeat for more. Every task when none is given.",
