@@ -21,7 +21,7 @@ from treekle import from_plain
 
 from sagent.lib.posix.child import Child
 from sagent.model.exceptions import AuthError, UnknownModelError
-from sagent.providers import vertex
+from sagent.providers import google
 from sagent.providers.google.api import Google, GoogleModel
 
 
@@ -40,7 +40,7 @@ class Vertex(Google):
 
     section: ClassVar[str] = "vertex"
     aliases: ClassVar[tuple[str, ...]] = ("vertex-ai",)
-    package: ClassVar[ModuleType] = vertex
+    package: ClassVar[ModuleType] = google
     base_url_variable: ClassVar[str] = "VERTEX_BASE_URL"
 
     @override

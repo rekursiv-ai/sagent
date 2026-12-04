@@ -40,6 +40,7 @@ from sagent.scripts.check_catalog.sources import (
     check_google,
     check_google_cli,
     check_openai,
+    check_vertex,
 )
 from sagent.scripts.check_catalog.write import write
 
@@ -178,6 +179,7 @@ def _checks() -> dict[str, tuple[ModuleType, _Check]]:
         "anthropic": (anthropic, check_anthropic),
         "openai": (openai, check_openai),
         "google": (google, check_google),
+        "vertex": (google, check_vertex),
     }
 
 

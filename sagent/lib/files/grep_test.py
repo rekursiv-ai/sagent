@@ -28,6 +28,7 @@ from sagent.lib.files.grep import (
     _sort_key,
     grep,
     grep_rows,
+    grep_text,
     rg_command,
     streamed_rows,
 )
@@ -1915,6 +1916,49 @@ def test_a_named_directory_that_cannot_be_entered_is_an_error(tmp_path: Path) ->
     finally:
         named.chmod(0o700)
     assert str(raised.value) == f"permission denied: {named}"
+
+
+@_BOTH
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (Query(pattern="b|g", output_mode="content"), ["2:beta", "3:gamma"]),
+        (
+            Query(pattern="beta", output_mode="content", context_before=1),
+            ["1-alpha", "2:beta"],
+        ),
+        (
+            Query(pattern="alpha|gamma", output_mode="content", context_after=0),
+            ["1:alpha", "3:gamma"],
+        ),
+        (
+            Query(pattern="alpha|delta", output_mode="content", context_after=1),
+            ["1:alpha", "2-beta", "--", "4:delta"],
+        ),
+        (Query(pattern="a", output_mode="count"), ["4"]),
+        (Query(pattern="BETA", output_mode="content", line_numbers=False), []),
+        (
+            Query(
+                pattern="BETA",
+                output_mode="content",
+                case_insensitive=True,
+                line_numbers=False,
+            ),
+            ["beta"],
+        ),
+    ],
+)
+def test_grep_text_answers_as_one_unnamed_file(
+    query: Query,
+    expected: list[str],
+) -> None:
+    """A page's text has no file, so its rows carry no file name."""
+    assert grep_text("alpha\nbeta\ngamma\ndelta\n", query) == expected
+
+
+def test_grep_text_reports_a_bad_pattern() -> None:
+    with pytest.raises(GrepError, match="invalid regex"):
+        grep_text("alpha\n", Query(pattern="(", output_mode="content"))
 
 
 if __name__ == "__main__":

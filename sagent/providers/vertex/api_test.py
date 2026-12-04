@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import date
 from typing import TYPE_CHECKING, Self
 
 from treekle import json_dumps, json_loads
@@ -14,6 +15,7 @@ from sagent.journal.types import ToolCall, UserMessage
 from sagent.lib.posix.child import Child
 from sagent.model.exceptions import AuthError
 from sagent.model.types import Request, Response
+from sagent.providers.google.api import Google
 from sagent.providers.resources import SharedResources
 from sagent.providers.table import ModelTable
 from sagent.providers.vertex.api import Vertex
@@ -36,8 +38,25 @@ async def test_vertex_uses_native_global_endpoint_and_bearer_token(
     )
     assert await provider.credentials() == {"authorization": "Bearer token"}
     assert not await provider.reauthenticate(rejected={})
-    assert list(provider) == ["gemini-flash-3.8"]
-    assert provider["default"].capability.wire_model_id == "gemini-3.8-flash"
+    # Vertex serves the Gemini API's models at its global rates, but for the cache
+    # writes it bills Gemini 4 Neon and Hydrogen from 2027-01-12.
+    api = Google.models()
+    served = Vertex.models()
+    assert {
+        name: (row.wire_model_id, row.thinking_effort) for name, row in served.items()
+    } == {name: (row.wire_model_id, row.thinking_effort) for name, row in api.items()}
+    billed = {"gemini-neon-4.0": 3.75, "gemini-hydrogen-4.0": 1.875}
+    assert {name for name in api if served[name].prices != api[name].prices} == set(
+        billed,
+    )
+    for name, write in billed.items():
+        before, after = date(2027, 1, 11), date(2027, 1, 12)
+        assert (
+            served[name].prices["auto", 1, before]
+            == api[name].prices["auto", 1, before]
+        )
+        assert served[name].prices["auto", 1, after].cache_write == write
+    assert provider["default"].capability.wire_model_id == "gemini-4-argon"
 
 
 @pytest.mark.parametrize(

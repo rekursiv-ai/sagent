@@ -130,6 +130,14 @@ class WebFetch:
             return None
         urls = [a for a in invocation.args if a.startswith(("http://", "https://"))]
         flags = [a for a in invocation.args if a not in urls]
+        if len(urls) == 1 and not _private(urls[0]) and _poses_as_browser(flags):
+            # pragma: no mutate[diagnostic-text] start -- Only the model reads it.
+            return (
+                "curl with a browser's User-Agent is fetching a web page as a browser "
+                "would; use WebFetch, which loads it in real Chrome when a site turns "
+                "plain clients away."
+            )
+            # pragma: no mutate end
         quiet = {"-s", "-S", "-L", "-f", "-sS", "-sL", "-fsSL", "-sSL", "-fsS", "-fL"}
         quiet |= {"--silent", "--show-error", "--location", "--fail"}
         if invocation.exe == "wget":
@@ -143,14 +151,9 @@ class WebFetch:
             )
         else:
             plain = set(flags) <= quiet
-        if len(urls) != 1 or not plain:
+        if len(urls) != 1 or not plain or _private(urls[0]):
             return None
-        host = urlsplit(urls[0]).hostname or ""
-        try:
-            private = not ipaddress.ip_address(host).is_global
-        except ValueError:
-            private = host == "localhost" or host.endswith((".local", ".internal"))
-        return None if private else {"url": urls[0]}
+        return {"url": urls[0]}
 
     def call(
         self,
@@ -239,3 +242,32 @@ class WebFetch:
                 size=len(text),
             ),
         )
+
+
+def _private(url: str) -> bool:
+    """Return whether ``url``'s host is one only this machine's network reaches."""
+    host = urlsplit(url).hostname or ""
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return host == "localhost" or host.endswith((".local", ".internal"))
+
+
+# A forged User-Agent is a client dodging a block on plain clients, which
+# WebFetch meets with real Chrome; an output file alone (``-o``) is a download.
+def _poses_as_browser(flags: list[str]) -> bool:
+    """Return whether curl ``flags`` set the User-Agent, in any spelling."""
+    for i, flag in enumerate(flags):
+        value = flags[i + 1] if i + 1 < len(flags) else ""
+        if flag == "--user-agent" or flag.startswith(("--user-agent=", "-A")):
+            return True
+        header = (
+            value
+            if flag in ("-H", "--header")
+            else flag.removeprefix("--header=").removeprefix("-H")
+            if flag.startswith(("--header=", "-H"))
+            else ""
+        )
+        if header.lower().startswith("user-agent:"):
+            return True
+    return False

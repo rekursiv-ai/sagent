@@ -55,6 +55,7 @@ import sys
 import traceback
 
 from sagent.lib.posix.detached import Readiness, await_ready, spawn_detached
+from sagent.lib.posix.systemd import Scoping
 from sagent.lib.posix.terminal import Terminal, write_all
 
 
@@ -607,12 +608,15 @@ def launch(
     winsize: tuple[int, int],
     timeout_sec: float,
     hosting: Hosting | None = None,
-    wrap: Callable[[list[str]], list[str]] = list,
+    unit: str = "",
+    scoping: Scoping | None = None,
 ) -> bool | None:
     """Start ``command`` under a host no terminal owns; return once it listens.
 
     The host is this module run as ``python -m`` in a session of its own, so
-    closing the launching terminal, or dropping its ssh, leaves it serving.
+    closing the launching terminal, or dropping its ssh, leaves it serving. Where
+    systemd's user manager runs, the host also gets a scope of its own: closing a
+    terminal stops the terminal's scope, and every process still in it.
 
     Args:
       address: Where the host listens; see :attr:`HostSpec.address`.
@@ -623,8 +627,8 @@ def launch(
       hosting: Where and with what environment the child runs, handed to the
         host on its stdin, so no variable shows in a process listing; ``None``
         for the defaults.
-      wrap: Returns the host's whole command given its own, such as one run in a
-        scope of its own that a service manager stopping the launcher leaves be.
+      unit: The host's scope, ``NAME.scope``; empty lets systemd name it.
+      scoping: Asks systemd whether a scope can be had; ``None`` asks it anew.
 
     Returns:
       ready: True once it listens; False when it failed first (its log says
@@ -635,7 +639,7 @@ def launch(
     read_fd, write_fd = os.pipe()
     try:
         _ = spawn_detached(
-            wrap(
+            (scoping or Scoping()).argv(
                 [
                     sys.executable,
                     "-P",
@@ -648,6 +652,7 @@ def launch(
                     "--",
                     *command,
                 ],
+                unit=unit,
             ),
             log=log,
             pass_fds=(write_fd,),
