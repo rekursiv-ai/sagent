@@ -1,0 +1,13 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Check that a host-run agent can read and write the task container."
+
+[verifier]
+timeout_sec = 120.0
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
