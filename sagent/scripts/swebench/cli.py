@@ -1,25 +1,32 @@
-"""Run SWE-bench Verified with sagent, Claude Code, and Codex; grade and compare them.
+"""Run SWE-bench Verified with sagent and provider CLIs; grade and compare them.
 
-Each agent solves each task alone, headless, in a fresh checkout at the task's
-base commit, and its patch is what it changed there. Grading runs the SWE-bench
-harness, which applies each patch in the task's Docker image and runs its
-tests. The agents run with their permission prompts off, so run this where
-that is safe.
+The provider CLIs are Claude Code (claude), Codex (codex), and Antigravity CLI
+(agy). Each agent solves each task alone, headless, in a fresh checkout of only the
+task's base commit, and its patch is what it changed there. Grading runs the
+SWE-bench harness, which applies each patch in the task's Docker image and
+runs its tests. The agents run with their permission prompts off, so run this
+where that is safe.
 
   run:    (the default) every agent at once, --jobs tasks each at a time;
           then grade --workers tasks at a time, removing each batch's Docker
           images; then print the report. Rerun the same command to resume:
-          what is solved and graded is skipped.
-  report: per agent, tasks resolved of tasks graded, and what they cost; per
-          pair, the same on the tasks both had graded, and where they differ.
+          what is solved and graded is skipped, and a run that failed before
+          changing anything (a lost login, a crash) is tried again.
+  report: per agent, tasks resolved of tasks graded, and what they cost. An
+          empty patch is graded unresolved.
+
+--pair sets a provider's CLI against sagent on that provider's model, each
+signed in as its own CLI is: neon is agy and sagent on google-cli, opus is
+claude and sagent on anthropic-cli, sol is codex and sagent on openai-sub.
 
 The flags name the experiment's directory, so the same flags always find it;
 sagent-noskills is sagent without its Skill tool, and joins the same report.
 
 Examples:
   python -m sagent.scripts.swebench
+  python -m sagent.scripts.swebench --pair sol
+  python -m sagent.scripts.swebench report --pair sol
   python -m sagent.scripts.swebench --agent sagent-noskills
-  python -m sagent.scripts.swebench report
   python -m sagent.scripts.swebench --agent sagent --instance django__django-11099
 
 """
@@ -30,7 +37,16 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, TypedDict, cast
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    NoReturn,
+    NotRequired,
+    Protocol,
+    TypedDict,
+    cast,
+)
 
 import argparse
 import hashlib
@@ -83,7 +99,7 @@ _NO_SKILL_TOOLS: Final = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable, Mapping, Sequence
     from types import FrameType
 
     from datasets import load_dataset
@@ -96,6 +112,7 @@ else:
 __all__ = [
     "AGENTS",
     "DEFAULT_AGENTS",
+    "PAIRS",
     "Agent",
     "Mirrors",
     "Task",
@@ -114,10 +131,24 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-type Agent = Literal["sagent", "claude", "codex", "sagent-noskills"]
+type Agent = Literal["sagent", "claude", "codex", "agy", "sagent-noskills"]
 
-AGENTS: Final[tuple[Agent, ...]] = ("sagent", "claude", "codex", "sagent-noskills")
+AGENTS: Final[tuple[Agent, ...]] = (
+    "sagent",
+    "claude",
+    "codex",
+    "agy",
+    "sagent-noskills",
+)
 DEFAULT_AGENTS: Final[tuple[Agent, ...]] = ("sagent", "claude", "codex")
+
+# Each provider's CLI takes the model as that provider names it; sagent takes its
+# catalog's name, on the route that signs in as the same CLI does.
+PAIRS: Final[Mapping[str, Mapping[Agent, str]]] = {
+    "neon": {"sagent": "google-cli/gemini-neon-4.0", "agy": "gemini-4-neon"},
+    "opus": {"sagent": "anthropic-cli/opus-5.5", "claude": "claude-opus-5-5"},
+    "sol": {"sagent": "openai-sub/sol-6.2", "codex": "gpt-6.2-sol"},
+}
 
 type Runner = Callable[[Sequence[str], Path, str, float, Path | None], int]
 """Run argv in a directory with stdin, a time limit in seconds, and the file its
@@ -213,13 +244,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=flags.seed,
         effort=flags.effort,
         model=flags.model,
+        pair=flags.pair,
     )
     out = flags.out or _OUT / name
+    paired = PAIRS[flags.pair] if flags.pair is not None else {}
+    if paired and set(flags.agent).difference(paired):
+        parser.error(f"--pair {flags.pair} runs only {', '.join(paired)}")
+    named: list[Agent] = [a for a in AGENTS if a in (flags.agent or paired)]
     if flags.command == "report":
-        named: list[Agent] = [a for a in AGENTS if a in flags.agent]
         sys.stdout.write(f"{out}\n{report(out, agents=named or _predicted(out))}\n")
         return 0
-    agents: list[Agent] = [a for a in AGENTS if a in (flags.agent or DEFAULT_AGENTS)]
+    agents = named or list(DEFAULT_AGENTS)
+    models = paired or (
+        dict.fromkeys(agents, flags.model) if flags.model is not None else {}
+    )
     # SIGTERM kills without unwinding; as an exit it runs the image cleanup.
     _ = signal.signal(signal.SIGTERM, _exit_on_term)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -238,7 +276,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         out=out,
         mirrors=Mirrors(root=flags.mirrors),
         work=flags.work or _WORK / name,
-        model=flags.model,
+        models=models,
         effort=flags.effort,
         timeout_sec=flags.timeout_sec,
         jobs=flags.jobs,
@@ -246,7 +284,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         workers=flags.workers,
         runner=_run,
     )
-    sys.stdout.write(f"{out}\n{report(out, agents=_predicted(out))}\n")
+    shown = agents if paired else _predicted(out)
+    sys.stdout.write(f"{out}\n{report(out, agents=shown)}\n")
     return 0
 
 
@@ -258,6 +297,7 @@ def experiment(
     seed: int,
     effort: str,
     model: str | None,
+    pair: str | None,
 ) -> str:
     """Return the directory name the flags give an experiment, the same for the same flags.
 
@@ -268,9 +308,10 @@ def experiment(
       seed: Which draw.
       effort: Every agent's reasoning effort.
       model: Every agent's model, if one is given.
+      pair: The ``PAIRS`` entry that gives each agent its model, if one is.
 
     Returns:
-      name: E.g. ``n50-seed0-medium``.
+      name: E.g. ``n50-seed0-medium``, or ``n50-seed0-medium-pair-sol``.
 
     """
     parts = [] if dataset == _DATASET else [dataset.replace("/", "_")]
@@ -280,6 +321,8 @@ def experiment(
     parts += [f"n{sample}", f"seed{seed}", effort]
     if model is not None:
         parts.append(model.replace("/", "_"))
+    if pair is not None:
+        parts.append(f"pair-{pair}")
     return "-".join(parts)
 
 
@@ -293,6 +336,7 @@ class Flags(Protocol):
     sample: int
     seed: int
     model: str | None
+    pair: str | None
     effort: str
     timeout_sec: float
     jobs: int
@@ -309,7 +353,7 @@ def run(
     out: Path,
     mirrors: Mirrors,
     work: Path,
-    model: str | None,
+    models: Mapping[Agent, str],
     effort: str,
     timeout_sec: float,
     jobs: int,
@@ -329,7 +373,7 @@ def run(
       out: Where each agent's predictions, logs, and grades go.
       mirrors: The repositories, shared by every agent.
       work: Where each agent checks out each task.
-      model: Every agent's model; each one's own default when ``None``.
+      models: Each agent's model; one it does not name runs on its own default.
       effort: Every agent's reasoning effort.
       timeout_sec: How long an agent may take on one task.
       jobs: Tasks each agent solves at once.
@@ -349,7 +393,7 @@ def run(
             out=out,
             mirrors=mirrors,
             work=work / agent,
-            model=model,
+            model=models.get(agent),
             effort=effort,
             timeout_sec=timeout_sec,
             jobs=jobs,
@@ -429,7 +473,10 @@ def solve(
       run: What runs the agent and git.
 
     Returns:
-      solved: The tasks this call wrote a prediction for.
+      solved: The tasks this call wrote a prediction for. A run that failed
+        before leaving a patch (a lost login, a crash) gets none, so it stays
+        ungraded and a rerun tries it again; one that ran out of time or ended
+        without changing anything is kept, and is graded unresolved.
 
     """
     root = out / agent
@@ -439,7 +486,7 @@ def solve(
     pending = [t for t in tasks if t.instance_id not in done]
     written = threading.Lock()
 
-    def one(task: Task) -> None:
+    def one(task: Task) -> bool:
         checkout = _checkout(
             task,
             mirror=mirrors.get(task.repo, run),
@@ -455,6 +502,14 @@ def solve(
             patch = _patch(checkout, log=log, run=run)
         finally:
             shutil.rmtree(checkout, ignore_errors=True)
+        if not patch and _failed(agent, code, log / "stdout.txt"):
+            logger.warning(
+                "%s: %s failed with exit %d, no patch kept",
+                agent,
+                task.instance_id,
+                code,
+            )
+            return False
         record: dict[str, PlainTree] = {
             "instance_id": task.instance_id,
             "model_name_or_path": agent,
@@ -470,10 +525,10 @@ def solve(
             code,
             len(patch),
         )
+        return True
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        _ = list(pool.map(one, pending))
-    return len(pending)
+        return sum(pool.map(one, pending))
 
 
 def command(
@@ -488,13 +543,14 @@ def command(
 
     Args:
       agent: Who solves.
-      task: What it solves; Claude Code and Codex take the prompt as an argument.
+      task: What it solves.
       log: Where the agent's own session record goes.
       model: The agent's model; its own default when ``None``.
       effort: The agent's reasoning effort, the same for every agent.
 
     Returns:
-      argv: The command; sagent reads its prompt from stdin.
+      argv: The command; sagent reads its prompt from stdin, the others take
+        it as an argument.
 
     """
     chosen = ["--model", model] if model is not None else []
@@ -522,14 +578,27 @@ def command(
             effort,
             *chosen,
         ]
+    if agent == "agy":
+        return [
+            "agy",
+            "-p",
+            prompt(task),
+            # A project of its own: no conversation shared with another solve.
+            "--new-project",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--output-format",
+            "stream-json",
+            "--effort",
+            effort,
+            *chosen,
+        ]
     return [
         "codex",
         "exec",
         "--dangerously-bypass-approvals-and-sandbox",
         "--skip-git-repo-check",
         "--json",
-        "--output-last-message",
-        str(log / "last_message.txt"),
         "-c",
         f"model_reasoning_effort={effort}",
         *chosen,
@@ -602,7 +671,7 @@ def usage(agent: Agent, log: Path) -> Usage | None:
       log: The task's log directory.
 
     Returns:
-      usage: Its cost and tokens; Codex prints no cost.
+      usage: Its cost and tokens; Codex and agy print no cost.
 
     """
     if agent in ("sagent", "sagent-noskills"):
@@ -644,6 +713,18 @@ def usage(agent: Agent, log: Path) -> Usage | None:
             + u["cache_creation_input_tokens"]
             + u["cache_read_input_tokens"],
             output_tokens=u["output_tokens"],
+        )
+    if agent == "agy":
+        result = _agy_result(lines)
+        spent: _AgyUsage = result.get("usage", {}) if result is not None else {}
+        if not spent:
+            return None
+        # As sagent's google-cli counts it: input_tokens leaves out the cache reads.
+        return Usage(
+            cost_usd=None,
+            input_tokens=spent.get("input_tokens", 0)
+            + spent.get("cache_read_tokens", 0),
+            output_tokens=spent.get("output_tokens", 0),
         )
     turns = [
         turn["usage"]
@@ -725,6 +806,27 @@ class _CodexTurn(TypedDict):
     usage: _CodexUsage
 
 
+class _AgyUsage(TypedDict, total=False):
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+
+
+class _AgyResult(TypedDict):
+    status: str
+    usage: NotRequired[_AgyUsage]
+
+
+class _AgyEvent(TypedDict):
+    event: Literal["result"]
+    result: _AgyResult
+
+
+class _Prediction(TypedDict):
+    instance_id: str
+    model_patch: str
+
+
 class _Report(TypedDict):
     resolved: bool
 
@@ -741,7 +843,17 @@ def _read[T](line: str, kind: type[T]) -> T | None:
 def _graded(out: Path, agent: Agent) -> dict[str, bool]:
     """Return each task the harness finished for ``agent``, and whether it was resolved."""
     root = out / agent / "logs" / "run_evaluation" / agent / agent
-    found: dict[str, bool] = {}
+    predictions = out / agent / "predictions.jsonl"
+    # The harness skips an empty patch and writes it no report; it resolved nothing.
+    found: dict[str, bool] = {
+        p["instance_id"]: False
+        for line in (
+            predictions.read_text(encoding="utf-8").splitlines()
+            if predictions.exists()
+            else []
+        )
+        if (p := _read(line, _Prediction)) and not p["model_patch"]
+    }
     for path in sorted(root.glob("*/report.json")):
         try:
             entries = json_loads(path.read_text(encoding="utf-8"), dict[str, _Report])
@@ -763,23 +875,63 @@ def _done(predictions: Path) -> set[str]:
     }
 
 
+def _failed(agent: Agent, code: int, printed: Path) -> bool:
+    """Return whether a run ended in error rather than in time or by its own choice."""
+    if code == 124:
+        return False
+    if code != 0 or agent != "agy":
+        return code != 0
+    # The agy CLI also exits 0 on a refused login; its result says so.
+    result = _agy_result(printed.read_text(encoding="utf-8").splitlines())
+    return result is None or result["status"] != "SUCCESS"
+
+
+def _agy_result(lines: Sequence[str]) -> _AgyResult | None:
+    for line in reversed(lines):
+        if '"result"' in line and (event := _read(line, _AgyEvent)) is not None:
+            return event["result"]
+    return None
+
+
+# Only the base and its history are fetched: no branch, tag, reflog entry, or alternate
+# object store, so the agent cannot reach the upstream fix.
 def _checkout(task: Task, *, mirror: Path, work: Path, run: Runner) -> Path:
-    """Return a fresh checkout of the task's repository at its base commit."""
+    """Return a fresh checkout of the task's base commit, holding nothing later."""
     checkout = work / task.instance_id
     work.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(checkout, ignore_errors=True)
-    argv = ["git", "clone", "--quiet", "--shared", str(mirror), str(checkout)]
-    _must(run(argv, work, "", 600.0, None))
-    _must(
-        run(
-            ["git", "checkout", "--quiet", task.base_commit],
-            checkout,
-            "",
-            600.0,
-            None,
-        ),
-    )
+    _must(run(["git", "init", "--quiet", str(checkout)], work, "", 600.0, None))
+    for argv in (
+        # Git 2.53 refuses to delete the pseudoref FETCH_HEAD, so it is never written.
+        [
+            "git",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            str(mirror),
+            task.base_commit,
+        ],
+        ["git", "checkout", "--quiet", "--detach", task.base_commit],
+        ["git", "reflog", "expire", "--expire=now", "--all"],
+    ):
+        _must(run(argv, checkout, "", 600.0, None))
+    _require_base_only(checkout, task.base_commit, run=run)
     return checkout
+
+
+def _require_base_only(checkout: Path, base_commit: str, *, run: Runner) -> None:
+    """Raise unless ``checkout`` holds no ref and no commit past ``base_commit``."""
+    printed = checkout.with_name(f"{checkout.name}.preflight")
+    for argv in (
+        ["git", "for-each-ref"],
+        ["git", "log", "--all", "--oneline", f"{base_commit}.."],
+    ):
+        _must(run(argv, checkout, "", 600.0, printed))
+        leaked = printed.read_bytes()
+        printed.unlink()
+        if leaked:
+            raise RuntimeError(f"{' '.join(argv)} in {checkout} printed {leaked!r}")
 
 
 def _patch(checkout: Path, *, log: Path, run: Runner) -> str:
@@ -803,6 +955,9 @@ def _grade(
 ) -> int:
     """Run the SWE-bench harness on ``agent``'s predictions of ``instances``; return its code."""
     root = out / agent
+    predictions = root / "predictions.jsonl"
+    if not predictions.exists():
+        return 0
     argv = [
         "uvx",
         "--from",
@@ -813,7 +968,7 @@ def _grade(
         "--dataset_name",
         dataset,
         "--predictions_path",
-        str(root / "predictions.jsonl"),
+        str(predictions),
         "--max_workers",
         str(workers),
         "--run_id",
@@ -878,8 +1033,9 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         choices=AGENTS,
         default=[],
         help=(
-            "Who solves; repeat for more (default: sagent, claude, codex)."
-            " For report, whose results (default: every agent in the experiment)."
+            "Who solves; repeat for more (default: sagent, claude, codex; with --pair,"
+            " its two). For report, whose results (default: every agent in the"
+            " experiment)."
         ),
     )
     parser.add_argument(
@@ -909,9 +1065,18 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         default=0,
         help="Which sample --sample draws (default: 0).",
     )
-    parser.add_argument(
+    models = parser.add_mutually_exclusive_group()
+    models.add_argument(
         "--model",
         help="Every agent's model; its default when omitted.",
+    )
+    models.add_argument(
+        "--pair",
+        choices=PAIRS,
+        help=(
+            "A provider's CLI against sagent on that provider's model, each its own"
+            " (neon: agy; opus: claude; sol: codex). Not with --model."
+        ),
     )
     parser.add_argument(
         "--effort",
