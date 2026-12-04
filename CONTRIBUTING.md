@@ -29,6 +29,17 @@ uv run python -c "import sagent"
 uv build
 ```
 
+### Docker Compose smoke test
+
+Run this when changing the Docker build, Compose configuration, or CLI
+packaging. It checks the installed entry point without provider credentials.
+
+```bash
+docker compose -p sagent-smoke build
+docker compose -p sagent-smoke run --rm -T --no-deps sagent --help
+docker compose -p sagent-smoke down --volumes
+```
+
 ## Public contribution flow
 
 The public repository is synchronized with the canonical source tree. Public

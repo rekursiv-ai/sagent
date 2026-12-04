@@ -36,7 +36,7 @@ A coding-agent TUI, CLI, and strongly-typed Python library -- self-mutating, hot
 uvx sagent@latest
 ```
 
-See [Install](#install) for additional details.
+See [Install](#install) or [Docker Compose](#docker-compose) for additional details.
 
 ## Features
 
@@ -153,6 +153,67 @@ git clone --depth 1 https://github.com/rekursiv-ai/sagent.git
 cd sagent
 uv run sagent --help
 ```
+
+### Docker Compose
+
+From the sagent checkout, build the image and open a terminal session. Set
+`SAGENT_WORKSPACE` to the project the agent should work in and export the API
+key for your provider before running Compose.
+
+```bash
+docker compose build
+SAGENT_WORKSPACE=/path/to/project docker compose run --rm sagent --provider Google
+```
+
+This example uses `GOOGLE_API_KEY`. The Compose file also forwards the
+Anthropic, OpenAI, Moonshot, DashScope, and MiniMax API keys when set in the
+environment. For piped input, use `docker compose run --rm -T sagent` with
+your provider options. The same image can run without Compose.
+
+```bash
+docker build -t sagent .
+docker run --rm sagent --help
+```
+
+The project is mounted read-write at `/workspace`. On Linux, give the
+container's user (UID and GID `1000`) the access it needs to the directory.
+The `sagent-data` volume keeps the container's home, including session history,
+settings, and saved logins, across runs. `docker compose down --volumes`
+deletes that data. The image includes the standard CLI and cloud provider
+dependencies. For local model runtimes, see [Self-Hosted](#self-hosted).
+
+#### MCP in Docker
+
+The standard image includes the [MCP client](#mcp) for HTTP and stdio servers,
+plus `uvx` for launching Python MCP servers. Configure servers from inside
+the container so their commands and paths resolve there. Compose keeps the
+MCP configuration and saved OAuth logins in `sagent-data`.
+
+```bash
+docker compose run --rm sagent mcp add -s user git -- uvx mcp-server-git
+docker compose run --rm sagent mcp list
+```
+
+For stdio servers that use `npx`, set `SAGENT_BUILD_TARGET=with-node` in
+Compose's `.env` file and rebuild with `docker compose build`. The `with-node`
+target adds Node.js 24, `npm`, and `npx`. For plain Docker, build it with
+`docker build --target with-node -t sagent .`.
+
+#### Using the image on Coolify
+
+Use this image for terminal sessions or one-shot CLI jobs. It has no HTTP
+listener to attach to a Coolify domain. Interactive sessions need a TTY, and
+headless jobs read a prompt on stdin and exit when it completes. Set provider
+keys as runtime environment variables in Coolify and preserve the `sagent-data`
+volume for session history and credentials. Use a server-side project directory
+for `SAGENT_WORKSPACE`. [Coolify Compose docs](https://coolify.io/docs/applications/builds/docker-compose)
+
+`sagent host` is a separate remote-tool mode. It configures a background
+daemon, then returns. A deployment of that daemon needs a foreground process
+to supervise it and a private TCP route that preserves its pinned TLS
+certificate. A Coolify HTTP domain cannot route its protocol. A host grant
+can give clients access to files and shell commands, so keep the listener
+private and grant only the tools clients need.
 
 ## Authorization
 

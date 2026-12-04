@@ -1,0 +1,49 @@
+name: Compose smoke test
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSE_PROJECT_NAME: sagent-smoke
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker compose build
+
+      - name: Check the installed CLI
+        run: docker compose run --rm -T --no-deps sagent --help
+
+      - name: Connect to a local MCP server
+        run: |
+          docker compose run --rm -T --no-deps --entrypoint bash sagent -e -s <<'SH'
+          uvx --version
+          sagent mcp add -s user smoke -- python -c \
+            'from mcp.server.mcpserver import MCPServer; MCPServer("smoke").run(transport="stdio")'
+          status=$(sagent mcp get smoke)
+          printf '%s\n' "$status"
+          grep -q '  connected, 0 tools$' <<< "$status"
+          SH
+
+      - name: Build and check the optional Node.js image
+        env:
+          SAGENT_BUILD_TARGET: with-node
+        run: |
+          docker compose build
+          docker compose run --rm -T --no-deps --entrypoint npx sagent --version
+
+      - name: Remove the smoke test volumes
+        if: always()
+        run: docker compose down --volumes
