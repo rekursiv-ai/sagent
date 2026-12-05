@@ -1328,9 +1328,10 @@ class Runtime:
             self.recheck_quota = True
             self._end_suspension()
         if isinstance(item, SystemMessage):
-            # A nudge to a busy agent is moot: it is told again at its next idle if
-            # it still owes. Waiting on calls is busy too, and a note there would
-            # come between a call and its result, which no provider takes.
+            # Dropping a reply reminder while busy is safe: each model call lists
+            # replies owed, and the agent gets another reminder when it goes idle.
+            # A one-time notice needs ``due_after`` or it can be lost. Providers
+            # reject notes between a tool call and its result.
             if self.model_call is None and not self.running_tools:
                 self._note(item)
             else:

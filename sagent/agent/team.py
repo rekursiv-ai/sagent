@@ -765,10 +765,13 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             return
         # What it asked is not owed: it was never received.
         self._owed.get(recipient, {}).pop(sender, None)
+        # Without ``due_after``, a busy sender can lose its only failure notice.
+        # ``ModelIdle`` holds it until the model finishes its turn.
         member.agent.runtime.push(
             SystemMessage(
                 content=f"Your message to {recipient} was not delivered: {why}",
                 subtype="nudge",
+                due_after=ModelIdle,
             ),
         )
 

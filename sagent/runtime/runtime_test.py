@@ -2295,6 +2295,7 @@ _LAW_ACTIONS = st.sampled_from(
         "user due when the model rests",
         "agent",
         "nudge",
+        "news due when the model rests",
         "model halt",
         "kill one",
         "kill all",
@@ -2352,6 +2353,15 @@ async def _laws_hold(actions: Sequence[str], replies: Sequence[Sequence[int]]) -
                     h.push(AgentMessage(sender="peer", content=f"a{at}"))
                 case "nudge":
                     h.push(SystemMessage(content=f"n{at}", subtype="nudge"))
+                # Busy agents drop failure notes without ``due_after``.
+                case "news due when the model rests":
+                    h.push(
+                        SystemMessage(
+                            content=f"n{at}",
+                            subtype="nudge",
+                            due_after=ModelIdle,
+                        ),
+                    )
                 case "model halt":
                     h.push(ModelHalt())
                 case "kill one" if ids_ := known():
