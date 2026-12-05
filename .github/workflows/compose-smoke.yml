@@ -9,12 +9,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: compose-smoke-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   compose:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       COMPOSE_PROJECT_NAME: sagent-smoke
+      SAGENT_WORKSPACE: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,13 +42,13 @@ jobs:
           grep -q '  connected, 0 tools$' <<< "$status"
           SH
 
-      - name: Build and check the optional Node.js image
+      - name: Build and check the Node.js image
         env:
           SAGENT_BUILD_TARGET: with-node
         run: |
           docker compose build
           docker compose run --rm -T --no-deps --entrypoint npx sagent --version
 
-      - name: Remove the smoke test volumes
+      - name: Remove the volumes
         if: always()
         run: docker compose down --volumes

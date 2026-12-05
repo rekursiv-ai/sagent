@@ -2,18 +2,15 @@ services:
   sagent:
     build:
       context: .
-      target: "${SAGENT_BUILD_TARGET:-runtime}"
+      target: ${SAGENT_BUILD_TARGET:-runtime}
     init: true
-    environment:
-      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
-      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
-      MOONSHOT_API_KEY: "${MOONSHOT_API_KEY:-}"
-      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
-      MINIMAX_API_KEY: "${MINIMAX_API_KEY:-}"
+    # Every provider key in .env reaches the container, so none is listed here.
+    env_file:
+      - path: .env
+        required: false
     volumes:
       - type: bind
-        source: "${SAGENT_WORKSPACE:-.}"
+        source: ${SAGENT_WORKSPACE:?set SAGENT_WORKSPACE to the project to work in}
         target: /workspace
         bind:
           create_host_path: false

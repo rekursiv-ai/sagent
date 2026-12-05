@@ -1,12 +1,13 @@
-FROM ghcr.io/astral-sh/uv:0.13.12 AS uv
-FROM node:24-trixie-slim AS node
+FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+FROM node:24-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS node
 
-FROM python:3.14-slim-trixie AS base
+FROM python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS base
 RUN apt-get update \
     && apt-get install -y --no-install-recommends fd-find git ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
 FROM base AS builder
+ARG SAGENT_VERSION=0.0.0+docker
 COPY --from=uv /uv /usr/local/bin/uv
 ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 WORKDIR /app
@@ -14,7 +15,8 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-default-groups --no-install-project
 COPY .gitignore LICENSE ./
 COPY sagent/ ./sagent/
-RUN SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0+docker \
+# The build context has no .git, so hatch-vcs takes the version from here.
+RUN SETUPTOOLS_SCM_PRETEND_VERSION=$SAGENT_VERSION \
     uv sync --frozen --no-default-groups --no-editable
 
 FROM base AS runtime-base
