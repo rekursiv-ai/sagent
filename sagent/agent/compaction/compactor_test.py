@@ -1428,6 +1428,37 @@ async def test_the_users_unanswered_turn_is_kept_by_default(tmp_path: Path) -> N
     assert "now the tests" not in _texts(_sent(provider.requests[0]))
 
 
+# A held failure notice can follow a detached tool's placeholder result.
+# Summarizing that one-time notice can hide the failure from the sender.
+@pytest.mark.parametrize("direction", ["from", "up_to"])
+@pytest.mark.asyncio
+async def test_news_after_a_detached_call_s_stub_is_kept_whole(
+    tmp_path: Path,
+    direction: Literal["from", "up_to"],
+) -> None:
+    provider, agent = _agent(tmp_path, _SUMMARY)
+    news = SystemMessage(
+        content="Your message to lead#412 was not delivered: withdrawn",
+        subtype="nudge",
+    )
+    history = (
+        *_HISTORY,
+        _user("go"),
+        _turn("", call("Read", "c9")),
+        ToolMessage(call_id="c9", state="pending", shown="[detached]"),
+        news,
+    )
+
+    splice = await _compact(
+        SummaryCompactor(agent, direction=direction),
+        agent,
+        history,
+    )
+
+    assert news in splice.replacement
+    assert news not in _sent(provider.requests[0])
+
+
 @pytest.mark.asyncio
 async def test_up_to_keeps_the_head_and_summarizes_the_rest(tmp_path: Path) -> None:
     provider, agent = _agent(tmp_path, _SUMMARY)

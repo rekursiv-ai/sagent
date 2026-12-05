@@ -40,6 +40,7 @@ from sagent.host.wire import (
 )
 from sagent.journal.types import (
     AgentMessage,
+    ModelIdle,
     SystemMessage,
     ToolMessage,
     UncategorizedToolResult,
@@ -717,6 +718,7 @@ async def test_a_hosted_sender_is_told_when_the_directory_refuses_its_note(
                 SystemMessage(
                     content="Your message to caller#s was not delivered: withdrawn",
                     subtype="nudge",
+                    due_after=ModelIdle,
                 ),
             ]
             if sender_present
