@@ -336,7 +336,7 @@ class AgentSpawn:
             ChildSpec(
                 label=label,
                 journal=str(journal),
-                tools=tuple(sorted(allowed if allowed is not None else parent.tools)),
+                tools=None if a.tools is None else tuple(sorted(a.tools)),
                 max_rounds=a.max_tool_call_rounds,
                 max_depth=a.max_depth,
             )

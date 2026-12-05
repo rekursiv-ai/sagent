@@ -1441,7 +1441,11 @@ async def test_a_persistent_child_of_a_parent_in_memory_does_not_stand(
     assert result.is_error is False
 
 
-async def _first_session(tmp_path: Path, *specs: dict[str, PlainTree]) -> None:
+async def _first_session(
+    tmp_path: Path,
+    *specs: dict[str, PlainTree],
+    tools: Sequence[_Tool] = (),
+) -> None:
     """Spawn persistent children of a journaled root, then end the session."""
     async with JsonlJournal(tmp_path / "parent" / "journal.jsonl") as journal:
         setup = _setup(
@@ -1449,6 +1453,7 @@ async def _first_session(tmp_path: Path, *specs: dict[str, PlainTree]) -> None:
             *[reply("noted")] * len(specs),
             journal=journal,
             other=[reply("noted")],
+            tools=tools,
         )
         async with setup.team:
             for spec in specs:
@@ -1519,6 +1524,41 @@ async def test_a_resumed_parent_starts_its_childrens_children_again(
 
             assert setup.team.parent("grand") == "helper"
             assert setup.team.persistent() == ["helper", "grand"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [((), ("Bash",)), (("Bash",), ())],
+    ids=["onto-more-tools", "onto-fewer-tools"],
+)
+async def test_a_session_moved_to_another_host_gives_children_its_tools(
+    tmp_path: Path,
+    before: tuple[str, ...],
+    after: tuple[str, ...],
+) -> None:
+    """A child told no tools takes its parent's there; one told some keeps them."""
+    await _first_session(
+        tmp_path,
+        {"prompt": "wait", "label": "heir"},
+        {"prompt": "wait", "label": "narrow", "tools": ["Grep"]},
+        tools=[_Tool(name=name) for name in before],
+    )
+
+    async with JsonlJournal(tmp_path / "parent" / "journal.jsonl") as journal:
+        setup = _setup(
+            tmp_path,
+            journal=journal,
+            tools=[_Tool(name=name) for name in after],
+        )
+        async with setup.parent, setup.team:
+            assert await setup.spawn.resume("Agent") == ["heir", "narrow"]
+            heir, narrow = setup.team["heir"], setup.team["narrow"]
+            assert list(heir.tools) == ["Read", "Grep", *after, "AgentSend"]
+            assert (heir.allowed, narrow.allowed) == (
+                None,
+                frozenset({"Grep", "AgentSend"}),
+            )
 
 
 @pytest.mark.asyncio
