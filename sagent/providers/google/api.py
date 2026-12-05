@@ -256,8 +256,10 @@ class Google(HasModels, AsyncResource):
         def started() -> AsyncGenerator[dict[str, object]]:
             opened.append(
                 self._attempt(
-                    url, body=posted, credentials=first.pop() if first else None
-                )
+                    url,
+                    body=posted,
+                    credentials=first.pop() if first else None,
+                ),
             )
             return opened[-1]
 

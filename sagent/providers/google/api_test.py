@@ -122,7 +122,17 @@ async def test_no_key_is_an_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_stream_posts_the_request_and_yields_text_then_the_response() -> None:
+async def test_stream_posts_the_request_and_yields_text_then_the_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lookups: list[tuple[str, ...]] = []
+
+    async def stored_key(*variables: str) -> str:
+        lookups.append(variables)
+        return "AIza-keyring"
+
+    monkeypatch.delenv("GOOGLE_API_KEY")
+    monkeypatch.setattr(api, "stored_key", stored_key)
     server = _Server(replies=[_ok("He", "llo")])
     async with _Served(server) as shared:
         pro = _thinking(Google(resources=shared)["gemini-pro"])
@@ -132,7 +142,8 @@ async def test_stream_posts_the_request_and_yields_text_then_the_response() -> N
         "POST",
         f"{_BASE}/gemini-3.1-pro-preview:streamGenerateContent?alt=sse",
     )
-    assert sent.headers["x-goog-api-key"] == "AIza-test"
+    assert sent.headers["x-goog-api-key"] == "AIza-keyring"
+    assert lookups == [("GOOGLE_API_KEY", "GEMINI_API_KEY")]
     assert sent.headers["content-type"] == "application/json"
     assert _body(sent) == wire.encode(
         _REQUEST,

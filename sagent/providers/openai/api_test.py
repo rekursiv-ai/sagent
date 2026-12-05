@@ -265,7 +265,12 @@ def workload_identity(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_with_no_key_the_identity_command_supplies_a_bearer_token() -> None:
     server = _Server(replies=[_granted("short-lived")])
     async with _Served(server) as shared:
-        headers = await OpenAI(resources=shared).credentials()
+        provider = OpenAI(resources=shared)
+        headers = await provider.credentials()
+        assert provider.gate_key("sol", credentials=headers) == provider.gate_key(
+            "sol",
+            credentials={"authorization": "Bearer renewed-token"},
+        )
 
     assert headers == {"authorization": "Bearer short-lived"}
     (sent,) = server.requests

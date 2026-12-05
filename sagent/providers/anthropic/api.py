@@ -133,7 +133,8 @@ class Anthropic(HasModels, AsyncResource):
             model=model,
             credential=os.environ.get("ANTHROPIC_ORGANIZATION_ID")
             or api_key
-            or os.environ.get(self.key_variable, ""),
+            or os.environ.get(self.key_variable)
+            or "",
         )
 
     def __getitem__(self, model: str) -> AnthropicModel:
