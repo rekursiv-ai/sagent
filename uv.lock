@@ -680,8 +680,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.16.dev20+ga3ee0708c"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#a3ee0708c2bd0d00deda5ef0dc18e6e0920640a6" }
+version = "0.1.16.dev21+g6a71c7f8a"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#6a71c7f8a69ac8b3fe2e611a681422687bb0b542" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -3935,8 +3935,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.29.dev20+gd71398f4c"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#d71398f4c4991c3b1348cc7243b9ecaded9affc0" }
+version = "0.1.29.dev21+ge586a51a7"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#e586a51a7619ac8d939e1db357e359dc4b8084e9" }
 
 [[package]]
 name = "requests"
@@ -4451,7 +4451,7 @@ dev = [
     { name = "sagent", extras = ["selfhosted"] },
     { name = "sagent", extras = ["terminalbench"] },
     { name = "tqdm", specifier = ">=4.70.1" },
-    { name = "ty", specifier = ">=0.0.104" },
+    { name = "ty", specifier = ">=1.2.0" },
 ]
 lint = [
     { name = "codespell", specifier = ">=2.4.3" },
@@ -4474,7 +4474,7 @@ pre-commit = [
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "sagent", extras = ["selfhosted"] },
     { name = "sagent", extras = ["terminalbench"] },
-    { name = "ty", specifier = ">=0.0.104" },
+    { name = "ty", specifier = ">=1.2.0" },
 ]
 test = [
     { name = "hypothesis", specifier = ">=6.170.14" },
@@ -4490,7 +4490,7 @@ typecheck = [
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
     { name = "sagent", extras = ["terminalbench"] },
-    { name = "ty", specifier = ">=0.0.104" },
+    { name = "ty", specifier = ">=1.2.0" },
 ]
 
 [[package]]
@@ -5324,8 +5324,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.22.dev25+ge61062d7f"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#e61062d7f1cc6ef100fa00c89bd6f60f08bdb8e4" }
+version = "0.1.22.dev26+ga99b03eab"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#a99b03eab922688542b5dfab63d7b912984b3d78" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
