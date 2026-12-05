@@ -142,7 +142,7 @@ def render_welcome(
     value_width = max(1, content_width - 10)
     display_folder = _folder_label(
         folder,
-        home=Path("~").expanduser(),
+        home=Path.home(),
         width=value_width,
         unicode_ok=unicode_ok,
     )
@@ -298,7 +298,7 @@ def _supports_blocks(encoding: str) -> bool:
 def _folder_label(folder: Path, *, home: Path, width: int, unicode_ok: bool) -> str:
     """Abbreviate long ancestor paths while retaining the visible project name."""
     display = (
-        str(Path("~") / folder.relative_to(home))
+        "/".join(("~", *folder.relative_to(home).parts))
         if folder.is_relative_to(home)
         else str(folder)
     )

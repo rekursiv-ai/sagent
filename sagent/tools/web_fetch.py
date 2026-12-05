@@ -122,7 +122,6 @@ class WebFetch:
           arguments: The WebFetch call for the same page, or ``None``.
 
         """
-        # A word bash expands first (``$P``) names a URL only the shell knows.
         if invocation.expands or not replaceable(
             invocation,
             exes=frozenset({"curl", "wget"}),
@@ -141,7 +140,6 @@ class WebFetch:
         quiet = {"-s", "-S", "-L", "-f", "-sS", "-sL", "-fsSL", "-sSL", "-fsS", "-fL"}
         quiet |= {"--silent", "--show-error", "--location", "--fail"}
         if invocation.exe == "wget":
-            # Bare ``wget`` saves to a file; only ``-O -`` prints the page.
             plain = flags in (
                 ["-qO-"],
                 ["-qO", "-"],
@@ -179,7 +177,6 @@ class WebFetch:
         context: ToolContext,
         arguments: Mapping[str, PlainTree],
     ) -> ToolOutput[WebFetchResult, str, str]:
-        # A model writes "get" as readily as "GET".
         method = arguments.get("method")
         if isinstance(method, str):
             arguments = {**arguments, "method": method.upper()}
@@ -215,8 +212,6 @@ class WebFetch:
                     session=context.fetch_session,
                 )
             except BotDetectionError as e:
-                # Which block it was decides the remedy: Cloudflare, a
-                # puzzle, or Google's /sorry page.
                 return ToolOutput(
                     stderr=(e.explain(a.url),),
                     result=WebFetchResult(exit_code=1),
@@ -253,8 +248,6 @@ def _private(url: str) -> bool:
         return host == "localhost" or host.endswith((".local", ".internal"))
 
 
-# A forged User-Agent is a client dodging a block on plain clients, which
-# WebFetch meets with real Chrome; an output file alone (``-o``) is a download.
 def _poses_as_browser(flags: list[str]) -> bool:
     """Return whether curl ``flags`` set the User-Agent, in any spelling."""
     for i, flag in enumerate(flags):

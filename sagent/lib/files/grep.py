@@ -233,9 +233,6 @@ def grep_text(text: str, query: Query, /, *, timeout_sec: float = 30) -> list[st
       GrepError: As :func:`grep_rows`.
 
     """
-    # A file, not ``rg -`` on stdin: the same two backends then answer, with the
-    # same timeout and the same refusal to run a pattern in-process when ``rg``
-    # is installed.
     with tempfile.TemporaryDirectory(prefix="grep-") as directory:
         path = Path(directory) / "text"
         path.write_text(text, encoding="utf-8")

@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated
 
 import asyncio
-import sys
 
 from treekle import PlainTree, json_dumps
 from wesearch import browser
-from wesearch.browser import BrowserAction, BrowserError, BrowserMode, BrowserResult
+from wesearch.browser import BrowserAction, BrowserError, BrowserMode
 from wesearch.mcp.types import BrowserParamsSchema, browser_data
 from wesearch.types.errors import FetchError
 
 from sagent.journal.types import Attachment, WebBrowserResult
-from sagent.lib.files.grep import GrepError, Query, grep_text
 from sagent.tools.display import ToolDisplay
 from sagent.tools.types import (
     Arg,
@@ -58,52 +56,34 @@ class WebBrowser:
             Arg(minimum=1),
         ] = 20_000
         timeout_sec: Annotated[float, BrowserParamsSchema.timeout_sec.description] = 30
-        pattern: Annotated[
-            str,
-            "For inspect/scroll: return only the lines of the page's text this"
-            " regex matches, as Grep does, numbered; max_chars bounds the matches.",
-        ] = ""
-        ignore_case: Annotated[bool, "Ignore case (rg -i).", Arg(key="-i")] = False
-        after: Annotated[
-            int,
-            "Lines after each match (rg -A).",
-            Arg(minimum=0, key="-A"),
-        ] = 0
+        pattern: Annotated[str, BrowserParamsSchema.pattern.description] = ""
+        ignore_case: Annotated[bool, BrowserParamsSchema.ignore_case.description] = (
+            False
+        )
         before: Annotated[
             int,
-            "Lines before each match (rg -B).",
-            Arg(minimum=0, key="-B"),
+            BrowserParamsSchema.before.description,
+            Arg(minimum=0),
         ] = 0
+        after: Annotated[int, BrowserParamsSchema.after.description, Arg(minimum=0)] = 0
         context: Annotated[
             int,
-            "Lines around each match (rg -C).",
-            Arg(minimum=0, key="-C"),
+            BrowserParamsSchema.context.description,
+            Arg(minimum=0),
         ] = 0
-        invert: Annotated[
-            bool,
-            "Select lines that do not match (rg -v).",
-            Arg(key="-v"),
-        ] = False
-        word: Annotated[bool, "Match whole words only (rg -w).", Arg(key="-w")] = False
-        fixed: Annotated[
-            bool,
-            "Read pattern as literal text, not a regex (rg -F).",
-            Arg(key="-F"),
-        ] = False
+        invert: Annotated[bool, BrowserParamsSchema.invert.description] = False
+        word: Annotated[bool, BrowserParamsSchema.word.description] = False
+        fixed: Annotated[bool, BrowserParamsSchema.fixed.description] = False
         only_matching: Annotated[
             bool,
-            "One line per match, holding just the match (rg -o).",
-            Arg(key="-o"),
+            BrowserParamsSchema.only_matching.description,
         ] = False
         max_count: Annotated[
             int,
-            "Stop after N selected lines (rg -m). Omit or 0 for no cap.",
-            Arg(minimum=0, key="-m"),
+            BrowserParamsSchema.max_count.description,
+            Arg(minimum=0),
         ] = 0
-        multiline: Annotated[
-            bool,
-            "Let . match newlines and patterns span lines (rg -U --multiline-dotall).",
-        ] = False
+        multiline: Annotated[bool, BrowserParamsSchema.multiline.description] = False
 
     name = "WebBrowser"
     description = (
@@ -111,8 +91,8 @@ class WebBrowser:
         "inspect visible text and controls, click, fill, press a key, scroll down "
         "one screen to load more of a feed, screenshot, "
         "or explicitly close a tab. Inspect/scroll take a CSS selector to return only "
-        "each match's numbered text, and a Grep-style pattern (-i, -A/-B/-C, -v, -w, "
-        "-F, -o, -m) to return only matching lines. "
+        "each match's numbered text, and a Grep-style pattern with Grep's flags to "
+        "return only matching lines. "
         "Use stable tab ids and inspection selectors. "
         "Action='mode' reports actual mode; supply mode to request headed/headless. "
         "Changing mode requires restart=True and user consent before interrupting "
@@ -169,8 +149,32 @@ class WebBrowser:
     ) -> ToolOutput[WebBrowserResult, Attachment | str, str]:
         a = parse(arguments, WebBrowser.Arguments)
         try:
-            result = await asyncio.to_thread(_browse, context, a)
-        except (BrowserError, FetchError, GrepError, ValueError, OSError) as error:
+            result = await asyncio.to_thread(
+                browser.browser,
+                a.action,
+                tab_id=a.tab_id,
+                url=a.url,
+                selector=a.selector,
+                text=a.text,
+                key=a.key,
+                mode=a.mode,
+                restart=a.restart,
+                max_chars=a.max_chars,
+                timeout_sec=a.timeout_sec,
+                pattern=a.pattern,
+                ignore_case=a.ignore_case,
+                before=a.before,
+                after=a.after,
+                context=a.context,
+                invert=a.invert,
+                word=a.word,
+                fixed=a.fixed,
+                only_matching=a.only_matching,
+                max_count=a.max_count,
+                multiline=a.multiline,
+                session=context.fetch_session,
+            )
+        except (BrowserError, FetchError, ValueError, OSError) as error:
             return ToolOutput(
                 stderr=(f"WebBrowser failed: {error}",),
                 result=WebBrowserResult(action=a.action, exit_code=1),
@@ -186,49 +190,3 @@ class WebBrowser:
             ),
             result=WebBrowserResult(action=a.action),
         )
-
-
-def _browse(context: ToolContext, a: WebBrowser.Arguments) -> BrowserResult:
-    """Run one action through the caller's session; grep its text for a pattern."""
-    if a.pattern and a.action not in ("inspect", "scroll"):
-        raise ValueError(
-            "pattern is accepted only for inspect/scroll.",  # pragma: no mutate[diagnostic-text] -- Only the model reads it.
-        )
-    result = browser.browser(
-        a.action,
-        tab_id=a.tab_id,
-        url=a.url,
-        selector=a.selector,
-        text=a.text,
-        key=a.key,
-        mode=a.mode,
-        restart=a.restart,
-        # A pattern searches the whole page; only its matches are bounded.
-        max_chars=sys.maxsize if a.pattern else a.max_chars,
-        timeout_sec=a.timeout_sec,
-        session=context.fetch_session,
-    )
-    return _grepped(result, a) if a.pattern else result
-
-
-def _grepped(result: BrowserResult, a: WebBrowser.Arguments) -> BrowserResult:
-    """Return ``result`` with its text cut to the lines ``a.pattern`` selects."""
-    query = Query(
-        pattern=a.pattern,
-        output_mode="content",
-        context_before=max(a.before, a.context),
-        context_after=max(a.after, a.context),
-        case_insensitive=a.ignore_case,
-        multiline=a.multiline,
-        invert=a.invert,
-        word=a.word,
-        fixed=a.fixed,
-        only_matching=a.only_matching,
-        max_count=a.max_count,
-    )
-    found = "\n".join(grep_text(result.text, query)) or "(no matches)"
-    return replace(
-        result,
-        text=found[: a.max_chars],
-        truncated=len(found) > a.max_chars,
-    )

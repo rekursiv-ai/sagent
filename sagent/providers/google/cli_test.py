@@ -200,7 +200,10 @@ async def test_agy_runs_as_our_agent_in_a_home_of_its_own(
     monkeypatch.setenv("KEEP_ME", "1")
     drained = AsyncMock()
     written = Mock()
-    process = Mock(stdin=Mock(spec=asyncio.StreamWriter, write=written, drain=drained))
+    process = Mock(
+        stdin=Mock(spec=asyncio.StreamWriter, write=written, drain=drained),
+        stdout=asyncio.StreamReader(),
+    )
     acquired = AsyncMock(return_value=process)
     released = AsyncMock()
     pool = Mock(acquire=acquired, release=released)
@@ -214,6 +217,7 @@ async def test_agy_runs_as_our_agent_in_a_home_of_its_own(
     )
     provider = GoogleCLI(resources=resources)
     model = provider["gemini-flash"]
+    monkeypatch.setattr(model, "quiet_sec", 0.01)
     request = Request(
         system=("Be terse.", "", "Rules."),
         records=(
@@ -272,6 +276,8 @@ async def test_agy_runs_as_our_agent_in_a_home_of_its_own(
             + b"\n",
         )
         drained.assert_awaited_once_with()
+        with pytest.raises(DisconnectedError, match=r"quiet for 0\.01 seconds$"):
+            await anext(agy.read(cli._Turn(), mount=mount))
         gemini = home / ".gemini"
         # ``agy`` lists an MCP tool by name alone; without its schema the model
         # guesses the arguments, or spends a call reading the schema's file.
@@ -1185,13 +1191,7 @@ def test_a_failure_is_what_agy_says_or_its_status(
 def test_a_home_is_private_and_its_agent_has_no_tools_section_without_tools(
     tmp_path: Path,
 ) -> None:
-    cli._furnish(
-        tmp_path,
-        system=("Be terse.",),
-        tools=(),
-        url="http://x",
-        login=tmp_path / "none",
-    )
+    cli._furnish(tmp_path, system=("Be terse.",), tools=(), url="http://x")
 
     for directory in (
         tmp_path / "workdir",
@@ -1203,26 +1203,36 @@ def test_a_home_is_private_and_its_agent_has_no_tools_section_without_tools(
     assert agent.read_text().endswith("---\nBe terse.\n")
 
 
+@pytest.mark.parametrize(
+    "kept",
+    [
+        Path(".gemini/antigravity-cli/antigravity-oauth-token"),
+        Path("Library/Keychains"),
+    ],
+)
 @pytest.mark.parametrize("signed_in", [True, False])
-def test_a_home_reads_the_login_agy_keeps_in_a_file(
+def test_a_home_reads_the_login_agy_keeps_under_the_real_home(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     *,
+    kept: Path,
     signed_in: bool,
 ) -> None:
-    """With no keyring, ``agy`` keeps its token under the real home, not ours."""
-    token = tmp_path / "real" / "antigravity-oauth-token"
+    """``agy`` keeps its login in a file with no keyring, or in the macOS Keychain."""
+    real = tmp_path / "real"
     if signed_in:
-        token.parent.mkdir()
-        token.write_text("token")
+        (real / kept).parent.mkdir(parents=True)
+        (real / kept).write_text("login")
+    monkeypatch.setenv("HOME", str(real))
     home = tmp_path / "home"
     home.mkdir()
-    cli._furnish(home, system=(), tools=(), url="http://x", login=token)
+    cli._furnish(home, system=(), tools=(), url="http://x")
 
-    linked = home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    linked = home / kept
     assert linked.is_symlink() is signed_in
     if signed_in:
-        assert linked.readlink() == token
-        assert linked.read_text() == "token"
+        assert linked.readlink() == real / kept
+        assert linked.read_text() == "login"
 
 
 @pytest.mark.asyncio
@@ -1258,13 +1268,7 @@ async def test_agy_starts_with_the_login_under_the_real_home(
 
 def test_a_tool_schema_keeps_its_characters(tmp_path: Path) -> None:
     accented = _Echo(schema=MappingProxyType({"title": "café"}))
-    cli._furnish(
-        tmp_path,
-        system=(),
-        tools=(accented,),
-        url="http://x",
-        login=tmp_path / "none",
-    )
+    cli._furnish(tmp_path, system=(), tools=(accented,), url="http://x")
 
     agent = tmp_path / ".gemini" / "config" / "agents" / "sagent" / "agent.md"
     assert 'Input schema: {"title":"café"}' in agent.read_text()

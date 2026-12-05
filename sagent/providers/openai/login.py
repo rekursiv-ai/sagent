@@ -148,8 +148,8 @@ class CodexLogin:
         """Return the file ``codex`` keeps its login in: under ``$CODEX_HOME``, else ``~/.codex``."""
         home = os.environ.get("CODEX_HOME") or ""
         return (
-            Path(home) / "auth.json" if home else Path("~/.codex/auth.json")
-        ).expanduser()
+            Path(home).expanduser() if home else Path.home() / ".codex"
+        ) / "auth.json"
 
     async def token(self) -> tuple[str, str]:
         """Return an access token good for at least five more minutes.

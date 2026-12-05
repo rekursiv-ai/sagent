@@ -193,17 +193,18 @@ def isolate_user_dirs(
     # launched the user's own Chrome, which takes their link clicks (2026-12-03).
     # Pinned before ``HOME`` and the cache root move.
     for variable, default in (
-        ("RUSTUP_HOME", Path("~", ".rustup").expanduser()),
-        ("CARGO_HOME", Path("~", ".cargo").expanduser()),
+        ("RUSTUP_HOME", Path.home() / ".rustup"),
+        ("CARGO_HOME", Path.home() / ".cargo"),
         ("PLAYWRIGHT_BROWSERS_PATH", _playwright_browsers(sys.platform)),
-        # house-ignore[xdg-literal] -- Puppeteer's own fixed cache path, not ours.
-        ("PUPPETEER_CACHE_DIR", Path("~", ".cache", "puppeteer").expanduser()),
+        (
+            "PUPPETEER_CACHE_DIR",
+            Path.home() / ".cache" / "puppeteer",
+        ),  # house-ignore[xdg-literal] -- Puppeteer's own fixed cache path, not ours.
     ):
         monkeypatch.setenv(variable, os.environ.get(variable) or str(default))
-    # This IS the fixture that repoints userdirs, so it spells the variables.
     for leaf in ("config", "data", "cache", "state"):
         (root / leaf).mkdir(mode=0o700)
-        variable = f"XDG_{leaf.upper()}_HOME"
+        variable = f"XDG_{leaf.upper()}_HOME"  # house-ignore[xdg-literal] -- This IS the fixture that repoints userdirs, so it spells the variables.
         monkeypatch.setenv(variable, str(root / leaf))
     (root / "home").mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(root / "home"))
@@ -983,9 +984,15 @@ def _is_golden_symbol(module_name: str, symbol: str) -> bool:
 def _playwright_browsers(platform: str) -> Path:
     """Return where Playwright keeps its browsers on ``platform`` by default."""
     if platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or str(Path("~", "AppData", "Local"))
+        base = os.environ.get("LOCALAPPDATA") or str(
+            Path.home() / "AppData" / "Local",
+        )  # house-ignore[xdg-literal] -- Playwright's own rule, not ours.
     elif platform == "darwin":
-        base = str(Path("~", "Library", "Caches"))
+        base = str(
+            Path.home() / "Library" / "Caches",
+        )  # house-ignore[xdg-literal] -- Playwright's own rule, not ours.
     else:
-        base = os.environ.get("XDG_CACHE_HOME") or str(Path("~", ".cache"))
-    return Path(base, "ms-playwright").expanduser()
+        base = os.environ.get("XDG_CACHE_HOME") or str(
+            Path.home() / ".cache",
+        )  # house-ignore[xdg-literal] -- Playwright's own rule, not ours.
+    return Path(base, "ms-playwright")

@@ -67,13 +67,14 @@ class Fetches:
 def fetches(monkeypatch: pytest.MonkeyPatch) -> Fetches:
     fake = Fetches()
     monkeypatch.setattr(web_fetch, "fetch_web", fake)
-    # Each fetch takes 2.5 seconds on this clock.
     clock = SimpleNamespace(monotonic=itertools.count(10.0, 2.5).__next__)
     monkeypatch.setattr(web_fetch, "time", clock)
     return fake
 
 
-_CONTEXT = ToolContext(cwd=Path("/"), fetch_session=FetchSession())
+@pytest.fixture
+def context() -> ToolContext:
+    return ToolContext(cwd=Path("/"), fetch_session=FetchSession())
 
 
 @pytest.mark.parametrize(
@@ -96,7 +97,7 @@ def _shell(command: str) -> Mapping[str, PlainTree] | str | None:
     return WebFetch().from_shell(invocation)
 
 
-def test_webfetch_describes_itself() -> None:
+def test_webfetch_describes_itself(context: ToolContext) -> None:
     tool = WebFetch()
     assert tool.name == "WebFetch"
     assert tool.description.strip()
@@ -105,7 +106,7 @@ def test_webfetch_describes_itself() -> None:
         tool.summary({"url": "https://a.example/x"}) == "WebFetch https://a.example/x"
     )
     assert tool.summary({}) == "WebFetch "
-    assert tool.serialize_key(_CONTEXT, {"url": "https://a.example"}) is None
+    assert tool.serialize_key(context, {"url": "https://a.example"}) is None
 
 
 @pytest.mark.parametrize(
@@ -155,8 +156,6 @@ def test_anything_else_stays_a_shell_command(command: str) -> None:
 @pytest.mark.parametrize(
     "command",
     [
-        # Seen live: a page titled only "Reddit" came back, where WebFetch got
-        # the whole thread.
         (
             "curl -s -o /tmp/r.html -w '%{http_code}\\n' -A 'Mozilla/5.0 (X11; Linux"
             " x86_64) AppleWebKit/537.36' https://www.reddit.com/r/x/comments/1/a/"
@@ -191,9 +190,12 @@ def test_curl_posing_as_a_browser_to_a_private_host_stays_shell(command: str) ->
 
 
 @pytest.mark.asyncio
-async def test_a_get_returns_the_pages_text(fetches: Fetches) -> None:
+async def test_a_get_returns_the_pages_text(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
     tool = WebFetch()
-    result = await settled(tool.call(_CONTEXT, {"url": "https://example.com"}))
+    result = await settled(tool.call(context, {"url": "https://example.com"}))
     assert result == ToolMessage(
         call_id="",
         state="done",
@@ -208,23 +210,29 @@ async def test_a_get_returns_the_pages_text(fetches: Fetches) -> None:
             "form_body": None,
             "transport": "auto",
             "extractor": "html2text",
-            "session": _CONTEXT.fetch_session,
+            "session": context.fetch_session,
         },
     ]
 
 
 @pytest.mark.asyncio
-async def test_a_lowercase_method_is_accepted(fetches: Fetches) -> None:
-    await settled(WebFetch().call(_CONTEXT, {"url": "https://e.com", "method": "post"}))
+async def test_a_lowercase_method_is_accepted(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
+    await settled(WebFetch().call(context, {"url": "https://e.com", "method": "post"}))
     assert fetches.seen[0]["method"] == "POST"
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_method_is_an_argument_error(fetches: Fetches) -> None:
+async def test_an_unknown_method_is_an_argument_error(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
     with pytest.raises(ValueError, match="'method' must be one of"):
         _ = (
             await WebFetch()
-            .call(_CONTEXT, {"url": "https://e.com", "method": "PUT"})
+            .call(context, {"url": "https://e.com", "method": "PUT"})
             .result
         )
     assert fetches.seen == []
@@ -244,11 +252,12 @@ async def test_an_unknown_method_is_an_argument_error(fetches: Fetches) -> None:
 @pytest.mark.asyncio
 async def test_a_body_must_fit_the_method(
     fetches: Fetches,
+    context: ToolContext,
     arguments: dict[str, PlainTree],
     error: str,
 ) -> None:
     result = await settled(
-        WebFetch().call(_CONTEXT, {"url": "https://e.com", **arguments}),
+        WebFetch().call(context, {"url": "https://e.com", **arguments}),
     )
     assert result == ToolMessage(
         call_id="",
@@ -260,17 +269,17 @@ async def test_a_body_must_fit_the_method(
 
 
 @pytest.mark.asyncio
-async def test_a_post_sends_its_body(fetches: Fetches) -> None:
+async def test_a_post_sends_its_body(fetches: Fetches, context: ToolContext) -> None:
     tool = WebFetch()
     _ = await settled(
-        tool.call(_CONTEXT, {"url": "https://e.com", "method": "POST", "json": None}),
+        tool.call(context, {"url": "https://e.com", "method": "POST", "json": None}),
     )
     _ = await settled(
-        tool.call(_CONTEXT, {"url": "https://e.com", "method": "POST", "json": [1]}),
+        tool.call(context, {"url": "https://e.com", "method": "POST", "json": [1]}),
     )
     _ = await settled(
         tool.call(
-            _CONTEXT,
+            context,
             {"url": "https://e.com", "method": "POST", "form": {"q": "x"}},
         ),
     )
@@ -282,12 +291,15 @@ async def test_a_post_sends_its_body(fetches: Fetches) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_call_may_choose_transport_and_extractor(fetches: Fetches) -> None:
+async def test_a_call_may_choose_transport_and_extractor(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
     tool = WebFetch(policy=PolicyParams(transport="curl", extractor="raw"))
-    _ = await settled(tool.call(_CONTEXT, {"url": "https://e.com"}))
+    _ = await settled(tool.call(context, {"url": "https://e.com"}))
     _ = await settled(
         tool.call(
-            _CONTEXT,
+            context,
             {"url": "https://e.com", "transport": "stdlib", "extractor": "trafilatura"},
         ),
     )
@@ -298,7 +310,10 @@ async def test_a_call_may_choose_transport_and_extractor(fetches: Fetches) -> No
 
 
 @pytest.mark.asyncio
-async def test_a_get_is_cached_by_url_transport_and_extractor(fetches: Fetches) -> None:
+async def test_a_get_is_cached_by_url_transport_and_extractor(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
     tool = WebFetch()
     for arguments in (
         {"url": "https://e.com"},
@@ -307,19 +322,19 @@ async def test_a_get_is_cached_by_url_transport_and_extractor(fetches: Fetches) 
         {"url": "https://e.com", "extractor": "raw"},
         {"url": "https://e.com/other"},
     ):
-        result = await settled(tool.call(_CONTEXT, arguments))
+        result = await settled(tool.call(context, arguments))
         assert result.text() == "page text\n"
     assert len(fetches.seen) == 4
 
 
 @pytest.mark.asyncio
-async def test_a_post_is_never_replayed(fetches: Fetches) -> None:
+async def test_a_post_is_never_replayed(fetches: Fetches, context: ToolContext) -> None:
     tool = WebFetch()
     post: dict[str, PlainTree] = {"url": "https://e.com", "method": "POST"}
-    _ = await settled(tool.call(_CONTEXT, {"url": "https://e.com"}))
-    _ = await settled(tool.call(_CONTEXT, post))
-    _ = await settled(tool.call(_CONTEXT, post))
-    _ = await settled(tool.call(_CONTEXT, {"url": "https://e.com"}))
+    _ = await settled(tool.call(context, {"url": "https://e.com"}))
+    _ = await settled(tool.call(context, post))
+    _ = await settled(tool.call(context, post))
+    _ = await settled(tool.call(context, {"url": "https://e.com"}))
     assert [s["method"] for s in fetches.seen] == ["GET", "POST", "POST"]
 
 
@@ -337,9 +352,12 @@ async def test_a_long_page_is_cut_with_a_note(fetches: Fetches) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_bot_block_says_how_to_clear_it(fetches: Fetches) -> None:
+async def test_a_bot_block_says_how_to_clear_it(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
     fetches.error = CloudflareChallengeError(url="https://e.com")
-    result = await settled(WebFetch().call(_CONTEXT, {"url": "https://e.com"}))
+    result = await settled(WebFetch().call(context, {"url": "https://e.com"}))
     assert result == ToolMessage(
         call_id="",
         state="done",
@@ -357,10 +375,14 @@ async def test_a_bot_block_says_how_to_clear_it(fetches: Fetches) -> None:
     ],
 )
 @pytest.mark.asyncio
-async def test_a_failed_fetch_says_why(fetches: Fetches, error: Exception) -> None:
+async def test_a_failed_fetch_says_why(
+    fetches: Fetches,
+    context: ToolContext,
+    error: Exception,
+) -> None:
     fetches.error = error
     tool = WebFetch()
-    result = await settled(tool.call(_CONTEXT, {"url": "https://e.com"}))
+    result = await settled(tool.call(context, {"url": "https://e.com"}))
     assert result == ToolMessage(
         call_id="",
         state="done",
@@ -368,7 +390,7 @@ async def test_a_failed_fetch_says_why(fetches: Fetches, error: Exception) -> No
         result=WebFetchResult(exit_code=1),
     )
     fetches.error = None
-    await settled(tool.call(_CONTEXT, {"url": "https://e.com"}))
+    await settled(tool.call(context, {"url": "https://e.com"}))
     assert len(fetches.seen) == 2
 
 

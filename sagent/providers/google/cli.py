@@ -11,7 +11,7 @@ effort, a rewritten history -- starts a fresh ``agy``, which reads the
 conversation as text.
 
 ``agy`` keeps its own login in the system keyring, or, with none, in a file under
-``~/.gemini``, which each home links to. ``login`` runs its own sign-in, at
+``~/.gemini``; each home links the file, and on macOS the Keychain. ``login`` runs its own sign-in, at
 sagent's prompt. It takes text alone, so an image is named, not sent.
 
 Typical usage example:
@@ -369,7 +369,6 @@ class GoogleCLIModel(AsyncResource):
             system=request.system,
             tools=request.tools,
             url=mount.url,
-            login=Path("~/.gemini/antigravity-cli/antigravity-oauth-token"),
         )
         argv = self.command(home / "workdir")
         # An API key would send ``agy`` to the Gemini API, not the plan.
@@ -767,7 +766,6 @@ def _furnish(
     system: Sequence[str],
     tools: Sequence[Tool],
     url: str,
-    login: Path,
 ) -> None:
     """Lay out a home for ``agy``: our agent, our tool server, its settings and login."""
     (home / "workdir").mkdir(mode=0o700)
@@ -793,10 +791,6 @@ def _furnish(
     )
     settings = home / ".gemini" / "antigravity-cli"
     settings.mkdir(mode=0o700)
-    # A host with no keyring keeps the login in this file; without it, every turn
-    # fails to sign in, however recently ``login`` ran.
-    if (kept := login.expanduser()).exists():
-        (settings / kept.name).symlink_to(kept)
     # Our tools ask for no approval; the caller already decided.
     (settings / "settings.json").write_text(
         json_dumps(
@@ -807,6 +801,16 @@ def _furnish(
             },
         ),
     )
+    # ``agy`` finds its login under ``$HOME``: in this file on a host with no
+    # keyring, in the Keychain on macOS. Unlinked, every turn fails to sign in,
+    # however recently ``login`` ran.
+    for kept in (
+        Path(".gemini/antigravity-cli/antigravity-oauth-token"),
+        Path("Library/Keychains"),
+    ):
+        if (source := Path.home() / kept).exists():
+            (home / kept).parent.mkdir(exist_ok=True)
+            (home / kept).symlink_to(source)
 
 
 # ``agy`` names each MCP tool to the model and keeps its schema in a file,
