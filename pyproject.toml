@@ -171,6 +171,7 @@ selfhosted = [
     "torchvision>=0.26.0",
     "transformers>=5.22.1",
 ]
+keyring = ["keyring>=25.7.0"]
 terminalbench = ["harbor>=0.27"]
 
 [project.urls]

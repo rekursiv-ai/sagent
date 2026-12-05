@@ -50,7 +50,7 @@ async with ModelCatalog() as catalog:
     utility = catalog["google"]["utility"]
 ```
 
-A provider also works alone. API-key providers read their key from the environment when a request is made:
+A provider also works alone. API-key providers resolve their credentials when a request is made.
 
 ```python
 from sagent.providers.google.api import Google
@@ -85,8 +85,41 @@ sagent --provider google --model gemini-pro-3.1
 
 `--provider` takes the name `ModelCatalog` offers the provider under, in any case and with or without separators (`Google`, `openai_sub`), or an alias (`gapi`, `acli`).
 
-If no provider answers to the name, Sagent reports an error. Keep API keys in
-the environment so secrets do not land in shell history.
+If no provider answers to the name, Sagent reports an error.
+
+## System keyring
+
+Use these commands to install the `keyring` extra with a packaged release and
+save a provider key from your terminal.
+
+```bash
+uv tool install 'sagent[keyring]'
+sagent keyring set openai
+sagent --provider openai
+```
+
+`sagent keyring set` accepts provider names and aliases and prompts for the key
+without echoing it. Saving opts that provider into future keyring lookups.
+Repeat the command to replace a key. From a source checkout, install with
+`uv sync --locked --extra keyring --no-default-groups` and prefix the Sagent
+commands with `uv run --no-sync`.
+
+Sagent selects the native keyring for both storing and reading keys. Entries use
+the service `sagent` and the provider's environment variable name as the username.
+The local Sagent config records only which providers have opted in.
+`SAGENT_KEYRING=1` still works for entries provisioned outside Sagent.
+
+Keys passed as `api_key=` or set in the environment take precedence. For OpenAI
+and Anthropic, configured workload identity also takes precedence over the
+keyring. Google checks `GOOGLE_API_KEY` before `GEMINI_API_KEY` within each source.
+The adapter supports the API-key providers in the matrix and subclasses that use
+`OpenAICompatible`'s standard key handling. A missing entry leaves the normal
+missing-key behavior in place. An unavailable or locked keyring can cause an
+authentication error when a lookup is needed.
+
+Sagent reads stored values directly for request authentication without exporting
+them. Tools with access to the same unlocked desktop keyring may still be able
+to retrieve them.
 
 ## Provider inference
 

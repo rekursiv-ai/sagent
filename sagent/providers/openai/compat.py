@@ -28,6 +28,7 @@ import os
 from treekle import json_dumps, json_loads
 
 from sagent.model.exceptions import AuthError, DisconnectedError, UnknownModelError
+from sagent.providers.keyring import stored_key
 from sagent.providers.openai import chat, responses, token_count, wire
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, observed, retried
@@ -151,11 +152,14 @@ class OpenAICompatible(HasModels, AsyncResource):
           key: As ``account_key`` makes it, for this API key and endpoint.
 
         """
-        del credentials
         endpoint = (
             self._base_url or os.environ.get(self.base_url_variable, "") or self.url
         )
-        key = self._api_key or os.environ.get(self.key_variable) or ""
+        key = (
+            self._api_key
+            or os.environ.get(self.key_variable)
+            or credentials.get(self.key_header, "").removeprefix(self.key_prefix)
+        )
         return account_key(self.section, model=model, credential=f"{endpoint}\0{key}")
 
     def __getitem__(self, model: str) -> OpenAIModel:
@@ -189,7 +193,11 @@ class OpenAICompatible(HasModels, AsyncResource):
           AuthError: The key variable is named but not set.
 
         """
-        key = self._api_key or os.environ.get(self.key_variable) or ""
+        key = (
+            self._api_key
+            or os.environ.get(self.key_variable)
+            or await stored_key(self.key_variable)
+        )
         if key:
             return {self.key_header: f"{self.key_prefix}{key}"}
         if self.key_variable:
