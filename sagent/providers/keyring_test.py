@@ -1,11 +1,10 @@
-"""Tests for resolving provider credentials through the opt-in system keyring."""
+"""Tests for resolving provider credentials through the system keyring."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
 
-import asyncio
+import os
 
 import pytest
 
@@ -17,12 +16,8 @@ from sagent.providers.moonshot.api import Moonshot
 from sagent.providers.openai.api import OpenAI
 
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
-
 @pytest.fixture
-def passwords(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
+def passwords(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     values: dict[str, str] = {}
 
     def get_password(service: str, variable: str) -> str | None:
@@ -37,16 +32,8 @@ def passwords(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]
         assert backend == "keyring.backends.SecretService.Keyring"
         return SimpleNamespace(get_password=get_password, set_password=set_password)
 
-    def import_module(name: str) -> SimpleNamespace:
-        assert name == "keyring.core"
-        return SimpleNamespace(load_keyring=load_keyring)
-
     monkeypatch.setattr(keyring, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(
-        keyring, "importlib", SimpleNamespace(import_module=import_module)
-    )
-    monkeypatch.delenv("SAGENT_KEYRING", raising=False)
-    monkeypatch.setattr(keyring, "config_dir", lambda: tmp_path)
+    monkeypatch.setattr(keyring, "load_keyring", load_keyring)
     for variable in (
         "OPENAI_API_KEY",
         "OPENAI_IDENTITY_TOKEN_COMMAND",
@@ -82,14 +69,11 @@ async def test_provider_reads_the_keyring_without_exporting_the_key(
     async with provider_type() as provider:
         with pytest.raises(AuthError, match=variable):
             await provider.credentials()
-        passwords[variable] = "stored"
-        with pytest.raises(AuthError, match=variable):
-            await provider.credentials()
         keyring.save_key(variable, "stored")
         assert await provider.credentials() == {header: template.format("stored")}
         passwords[variable] = "rotated"
         assert await provider.credentials() == {header: template.format("rotated")}
-        assert variable not in keyring.os.environ
+        assert variable not in os.environ
         monkeypatch.setenv(variable, "environment")
         assert await provider.credentials() == {header: template.format("environment")}
 
@@ -99,7 +83,6 @@ async def test_google_checks_the_environment_before_either_keyring_entry(
     monkeypatch: pytest.MonkeyPatch,
     passwords: dict[str, str],
 ) -> None:
-    monkeypatch.setenv("SAGENT_KEYRING", "1")
     passwords["GEMINI_API_KEY"] = "gemini-stored"
     async with Google() as provider, Google(api_key="explicit") as explicit:
         assert await provider.credentials() == {"x-goog-api-key": "gemini-stored"}
@@ -111,37 +94,15 @@ async def test_google_checks_the_environment_before_either_keyring_entry(
 
 
 @pytest.mark.asyncio
-async def test_saving_keys_records_only_the_provider_opt_in(
-    passwords: dict[str, str],
-    tmp_path: Path,
-) -> None:
-    passwords["ANTHROPIC_API_KEY"] = "provisioned-elsewhere"
-    keyring.save_key("OPENAI_API_KEY", "openai-secret")
-    assert await keyring.stored_key("OPENAI_API_KEY") == "openai-secret"
-    assert await keyring.stored_key("ANTHROPIC_API_KEY") == ""
-    markers = await asyncio.to_thread(
-        lambda: {path.name: path.read_bytes() for path in tmp_path.rglob("*.enabled")}
-    )
-    assert markers == {
-        "OPENAI_API_KEY.enabled": b"",
-    }
-
-
-@pytest.mark.asyncio
-async def test_unavailable_keyring_has_a_safe_auth_error(
+async def test_unavailable_keyring_is_a_miss_on_read_and_an_error_on_save(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def locked(_backend: str) -> SimpleNamespace:
+    def unavailable(_backend: str) -> SimpleNamespace:
         raise RuntimeError("backend details")
 
-    def import_module(_name: str) -> SimpleNamespace:
-        return SimpleNamespace(load_keyring=locked)
-
     monkeypatch.setattr(keyring, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(
-        keyring, "importlib", SimpleNamespace(import_module=import_module)
-    )
-    monkeypatch.setenv("SAGENT_KEYRING", "1")
+    monkeypatch.setattr(keyring, "load_keyring", unavailable)
+    assert await keyring.stored_key("OPENAI_API_KEY") == ""
     with pytest.raises(AuthError, match="available and unlocked") as failure:
-        await keyring.stored_key("OPENAI_API_KEY")
+        keyring.save_key("OPENAI_API_KEY", "secret")
     assert "backend details" not in str(failure.value)

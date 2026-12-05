@@ -20,26 +20,16 @@ Sagent requires Python 3.12.
 
 ### Set up a provider key
 
-The examples below use Google, but any public provider works. To store your
-Google API key in the system keyring, install the `keyring` extra. From PyPI,
-run these commands in the same Python environment you use for the tutorial.
+The examples below use Google, but any public provider works. Save your Google
+API key in the system keyring.
 
 ```bash
-pip install 'sagent[keyring]'
 sagent keyring set google
 ```
 
-From a source checkout, use these commands instead.
-
-```bash
-uv sync --locked --no-default-groups --extra keyring
-uv run --no-sync sagent keyring set google
-```
-
-Paste your key at the hidden prompt. Saving opts Google into keyring lookup for
-both the CLI and the Python agent below. Repeat the command to replace the key.
-From a checkout, prefix the remaining `sagent` and `python` commands with
-`uv run --no-sync`. [System keyring setup](providers.md#system-keyring)
+Paste your key at the hidden prompt. Both the CLI and the Python agent below
+can use the saved key. Repeat the command to replace it. From a checkout,
+prefix `sagent` and `python` commands with `uv run`. [System keyring setup](providers.md#system-keyring)
 
 If you prefer to use an environment variable, Sagent also accepts the following.
 An environment key takes precedence over the saved keyring entry.

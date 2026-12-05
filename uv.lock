@@ -4297,6 +4297,7 @@ dependencies = [
     { name = "cachetools" },
     { name = "cryptography" },
     { name = "httpx2" },
+    { name = "keyring" },
     { name = "markdown-it-py" },
     { name = "mcp" },
     { name = "pillow" },
@@ -4345,9 +4346,6 @@ cu134 = [
     { name = "torch" },
     { name = "torchao" },
     { name = "torchvision" },
-]
-keyring = [
-    { name = "keyring" },
 ]
 selfhosted = [
     { name = "accelerate" },
@@ -4447,7 +4445,7 @@ requires-dist = [
     { name = "harbor", marker = "extra == 'terminalbench'", specifier = ">=0.27" },
     { name = "httpx2", specifier = ">=2.16.0" },
     { name = "kernels", marker = "extra == 'selfhosted'", specifier = ">=0.18.0" },
-    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.7.0" },
+    { name = "keyring", specifier = ">=25.7.0" },
     { name = "markdown-it-py", specifier = ">=4.2" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform == 'linux' and extra == 'selfhosted'", specifier = ">=9.19.0.56" },
@@ -4491,7 +4489,7 @@ requires-dist = [
     { name = "wesearch", git = "https://github.com/rekursiv-ai/wesearch?branch=main" },
     { name = "wrapt", specifier = ">=2.5.2" },
 ]
-provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "keyring", "selfhosted", "terminalbench"]
+provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "selfhosted", "terminalbench"]
 
 [package.metadata.requires-dev]
 debug = [

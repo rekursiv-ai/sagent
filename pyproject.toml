@@ -43,6 +43,8 @@ dependencies = [
     "uvicorn>=0.54.0",
     # config
     "pyyaml>=6.0.3",
+    # provider credentials
+    "keyring>=25.7.0",
     # text / docs
     "pypdfium2>=5.14.0",
     # markdown
@@ -171,7 +173,6 @@ selfhosted = [
     "torchvision>=0.26.0",
     "transformers>=5.22.1",
 ]
-keyring = ["keyring>=25.7.0"]
 terminalbench = ["harbor>=0.27"]
 
 [project.urls]
