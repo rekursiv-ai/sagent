@@ -42,6 +42,26 @@ jobs:
           grep -q '  connected, 0 tools$' <<< "$status"
           SH
 
+      - name: Fetch a page through Chrome
+        run: |
+          docker compose run --rm -T --no-deps --entrypoint python sagent - <<'PY'
+          import asyncio
+          from pathlib import Path
+          from sagent.tools.types import ToolContext
+          from sagent.tools.web_fetch import WebFetch
+
+          async def main() -> None:
+              arguments = {"url": "https://example.com", "transport": "zendriver"}
+              call = WebFetch().call(ToolContext(cwd=Path("/workspace")), arguments)
+              out = "".join([str(x) async for x in call.stdout])
+              err = "".join([str(x) async for x in call.stderr])
+              await call.result
+              print(err or out[:200])
+              assert not err and "documentation examples" in out
+
+          asyncio.run(main())
+          PY
+
       - name: Build and check the Node.js image
         env:
           SAGENT_BUILD_TARGET: with-node

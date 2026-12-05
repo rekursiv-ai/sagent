@@ -20,6 +20,13 @@ RUN SETUPTOOLS_SCM_PRETEND_VERSION=$SAGENT_VERSION \
     uv sync --frozen --no-default-groups --no-editable
 
 FROM base AS runtime-base
+# WebFetch's browser transport and WebBrowser drive this Chromium. Docker's default
+# seccomp profile denies the namespaces its sandbox needs, so the container is the
+# boundary; without --no-sandbox Chromium refuses to start.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium \
+    && rm -rf /var/lib/apt/lists/* \
+    && echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox"' > /etc/chromium.d/no-sandbox
 RUN groupadd --gid 1000 sagent \
     && useradd --uid 1000 --gid sagent --home-dir /var/lib/sagent/home --no-create-home sagent \
     && install -d -m 0700 -o sagent -g sagent /var/lib/sagent/home \

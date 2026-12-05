@@ -156,7 +156,14 @@ uv run sagent --help
 
 ### Docker
 
-From a source checkout, put your API keys in `.env`, then build and run:
+Put your API keys in `.env`, then run the published image in a project:
+
+```bash
+docker run --rm -it --env-file .env -v "$PWD:/workspace" \
+  -v sagent-data:/var/lib/sagent ghcr.io/rekursiv-ai/sagent
+```
+
+Or build from a source checkout with Compose:
 
 ```bash
 export SAGENT_WORKSPACE=/path/to/project
@@ -166,10 +173,14 @@ docker compose run --rm sagent
 
 - The project mounts read-write at `/workspace`; the container runs as UID 1000.
 - The `sagent-data` volume keeps sessions, settings, and MCP servers.
-- Add `-T` to pipe a prompt on stdin.
+- WebFetch and WebBrowser use the bundled Chromium, which runs without its own
+  sandbox; the container is the boundary.
+- To pipe a prompt on stdin, drop `-t` (Compose: add `-T`).
 - Add MCP servers from inside the container, e.g.
   `docker compose run --rm sagent mcp add -s user git -- uvx mcp-server-git`.
-- For servers launched with `npx`, build with `SAGENT_BUILD_TARGET=with-node`.
+- For servers launched with `npx`, use the `-node` tag
+  (`ghcr.io/rekursiv-ai/sagent:latest-node`) or build with
+  `SAGENT_BUILD_TARGET=with-node`.
 
 ## Authorization
 
