@@ -43,6 +43,8 @@ dependencies = [
     "uvicorn>=0.54.0",
     # config
     "pyyaml>=6.0.3",
+    # provider credentials
+    "keyring>=25.7.0",
     # text / docs
     "pypdfium2>=5.14.0",
     # markdown

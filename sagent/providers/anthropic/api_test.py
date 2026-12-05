@@ -27,6 +27,7 @@ from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.anthropic.cli import AnthropicCLI
 from sagent.providers.catalog import listings
 from sagent.providers.resources import SharedResources
+from sagent.providers.retry import account_key
 from sagent.providers.testing import paused_backoff
 from sagent.providers.types import HasLogin, UsageWindow
 
@@ -110,6 +111,14 @@ def _body(request: httpx2.Request) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_credentials_are_the_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = ""
+
+    async def stored_key(variable: str) -> str:
+        assert variable == "ANTHROPIC_API_KEY"
+        return saved
+
+    monkeypatch.delenv("ANTHROPIC_IDENTITY_TOKEN_COMMAND", raising=False)
+    monkeypatch.setattr(api, "stored_key", stored_key)
     assert await Anthropic().credentials() == {"x-api-key": "sk-test"}
     for unset in ("", None):
         if unset is None:
@@ -118,6 +127,8 @@ async def test_credentials_are_the_api_key(monkeypatch: pytest.MonkeyPatch) -> N
             monkeypatch.setenv("ANTHROPIC_API_KEY", unset)
         with pytest.raises(AuthError, match=r"^ANTHROPIC_API_KEY is not set\.$"):
             await Anthropic().credentials()
+    saved = "keyring-key"
+    assert await Anthropic().credentials() == {"x-api-key": saved}
 
 
 @pytest.mark.asyncio
@@ -327,6 +338,26 @@ def test_two_keys_of_one_organization_are_paced_as_one(
     assert Anthropic().gate_key("opus-5.5") == first
     monkeypatch.setenv("ANTHROPIC_ORGANIZATION_ID", "org-2")
     assert Anthropic().gate_key("opus-5.5") != first
+
+
+def test_gate_uses_the_resolved_key_when_there_is_no_organization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = "opus-5.5"
+    provider = Anthropic()
+    monkeypatch.delenv("ANTHROPIC_ORGANIZATION_ID", raising=False)
+    assert provider.gate_key(model) == account_key(
+        "anthropic",
+        model=model,
+        credential="sk-test",
+    )
+    assert provider.gate_key(model, api_key="saved") == account_key(
+        "anthropic",
+        model=model,
+        credential="saved",
+    )
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert provider.gate_key(model) == account_key("anthropic", model=model)
 
 
 @pytest.mark.asyncio

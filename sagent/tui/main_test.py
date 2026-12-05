@@ -111,7 +111,7 @@ from sagent.tools.types import (
 )
 from sagent.tools.web_fetch import WebFetch
 from sagent.tools.web_search import WebSearch
-from sagent.tui import main, slash
+from sagent.tui import keyring, main, slash
 from sagent.tui.console import ConsolePrinter, Screen, terminal_console
 from sagent.tui.prompt import Input, Panes, PromptSource, prompt_text
 from sagent.tui.recording import RecordingPrinter
@@ -6086,6 +6086,17 @@ def test_private_daemon_entry_bypasses_session_startup(
     monkeypatch.setattr(daemon, "main", entry)
     assert main._run(["daemon", "--state", "/state"]) == 7
     assert seen == [["--state", "/state"]]
+
+
+def test_keyring_entry_bypasses_session_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry = Mock(return_value=7)
+    monkeypatch.setattr(keyring, "main", entry)
+    monkeypatch.setattr(sys, "argv", ["sagent", "keyring", "set", "google"])
+
+    assert main.main() == 7
+    entry.assert_called_once_with(["set", "google"])
 
 
 @pytest.mark.asyncio

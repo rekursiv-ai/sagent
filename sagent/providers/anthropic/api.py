@@ -23,6 +23,7 @@ from treekle import from_plain, json_dumps, json_loads
 from sagent.model.exceptions import AuthError, DisconnectedError
 from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
+from sagent.providers.keyring import stored_key
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, observed, retried
 from sagent.providers.table import HasModels
@@ -76,6 +77,7 @@ class Anthropic(HasModels, AsyncResource):
 
     section: ClassVar[str] = "anthropic"
     aliases: ClassVar[tuple[str, ...]] = ("anthropic-api", "aapi")
+    key_variable: ClassVar[str] = "ANTHROPIC_API_KEY"
     package: ClassVar[ModuleType] = anthropic
 
     base_url_variable: ClassVar[str] = "ANTHROPIC_BASE_URL"
@@ -113,11 +115,12 @@ class Anthropic(HasModels, AsyncResource):
         """Return the rate-limit windows the last reply reported, as of that reply."""
         return self._usage
 
-    def gate_key(self, model: str) -> str:
+    def gate_key(self, model: str, *, api_key: str = "") -> str:
         """Return the key every call to ``model`` on this account is paced by.
 
         Args:
           model: The model called, as the catalog names it.
+          api_key: The API key used for the request, when already resolved.
 
         Returns:
           key: As ``account_key`` makes it, for this API key's account.
@@ -129,7 +132,9 @@ class Anthropic(HasModels, AsyncResource):
             self.section,
             model=model,
             credential=os.environ.get("ANTHROPIC_ORGANIZATION_ID")
-            or os.environ.get("ANTHROPIC_API_KEY", ""),
+            or api_key
+            or os.environ.get(self.key_variable)
+            or "",
         )
 
     def __getitem__(self, model: str) -> AnthropicModel:
@@ -154,12 +159,14 @@ class Anthropic(HasModels, AsyncResource):
           AuthError: Neither a key nor an identity command is set.
 
         """
-        key = os.environ.get("ANTHROPIC_API_KEY") or ""
+        key = os.environ.get(self.key_variable, "")
         if key:
             return {"x-api-key": key}
         command = os.environ.get("ANTHROPIC_IDENTITY_TOKEN_COMMAND", "")
         if not command:
-            raise AuthError("ANTHROPIC_API_KEY is not set.")
+            if key := await stored_key(self.key_variable):
+                return {"x-api-key": key}
+            raise AuthError(f"{self.key_variable} is not set.")
         if self._identity is None:
             self._identity = WorkloadIdentity(
                 resources=self._resources,
@@ -222,7 +229,9 @@ class Anthropic(HasModels, AsyncResource):
             advised wait longer than 30 seconds, or after five attempts.
 
         """
-        gate, key = self.resources.gate, self.gate_key(model)
+        first = [await self.credentials()]
+        gate = self.resources.gate
+        key = self.gate_key(model, api_key=first[0].get("x-api-key", ""))
 
         async def attempt() -> AsyncIterator[dict[str, object]]:
             async with self._reply(
@@ -230,6 +239,7 @@ class Anthropic(HasModels, AsyncResource):
                 body=body,
                 betas=betas,
                 headers=headers,
+                credentials=first.pop() if first else None,
             ) as response:
                 await observed(gate, key, wire.rate_limits(response.headers))
                 async for event in wire.events(response.aiter_lines()):
@@ -279,6 +289,7 @@ class Anthropic(HasModels, AsyncResource):
         body: Mapping[str, object],
         betas: Sequence[str],
         headers: Mapping[str, str],
+        credentials: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[httpx2.Response]:
         """Open the reply to ``body``, renewing the login once on a 401."""
         renewable = True
@@ -289,12 +300,14 @@ class Anthropic(HasModels, AsyncResource):
         )
         try:
             while True:
+                sent = await self.credentials() if credentials is None else credentials
+                credentials = None
                 async with self.resources.http.stream(
                     "POST",
                     f"{base.rstrip('/')}{path}",
                     content=json_dumps(body),
                     headers={
-                        **await self.credentials(),
+                        **sent,
                         **headers,
                         "anthropic-version": "2023-06-01",
                         "content-type": "application/json",

@@ -24,6 +24,7 @@ from sagent.providers.workload_identity import WorkloadIdentity
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from types import ModuleType
 
     from sagent.model.types import Request
@@ -59,6 +60,13 @@ class OpenAI(ResponsesCompatible):
     base_url_variable: ClassVar[str] = "OPENAI_BASE_URL"
 
     _identity: WorkloadIdentity | None = None
+
+    @override
+    def gate_key(self, model: str, *, credentials: Mapping[str, str]) -> str:
+        # Keep the gate stable across workload identity token renewals.
+        if os.environ.get("OPENAI_IDENTITY_TOKEN_COMMAND", ""):
+            return super().gate_key(model, credentials={})
+        return super().gate_key(model, credentials=credentials)
 
     @override
     async def credentials(self) -> dict[str, str]:
