@@ -6,8 +6,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import asyncio
-import shutil
-import sys
 import threading
 
 from treekle import PlainTree, from_plain, json_loads
@@ -20,6 +18,7 @@ from wesearch.browser import (
     BrowserTab,
 )
 from wesearch.fetch import FetchSession
+from wesearch.mcp.types import BrowserParamsSchema
 
 import pytest
 
@@ -59,7 +58,28 @@ def tool() -> Tool:
     return WebBrowser()
 
 
-def test_schema_and_secret_safe_summary(tool: Tool) -> None:
+@pytest.fixture
+def unsearched() -> dict[str, object]:
+    """Return the page-search fields a call that searches nothing forwards."""
+    return {
+        "pattern": "",
+        "ignore_case": False,
+        "before": 0,
+        "after": 0,
+        "context": 0,
+        "invert": False,
+        "word": False,
+        "fixed": False,
+        "only_matching": False,
+        "max_count": 0,
+        "multiline": False,
+    }
+
+
+def test_schema_and_secret_safe_summary(
+    tool: Tool,
+    unsearched: dict[str, object],
+) -> None:
     props = from_plain(tool.schema["properties"], dict[str, object])
     assert set(props) == {
         "action",
@@ -72,18 +92,18 @@ def test_schema_and_secret_safe_summary(tool: Tool) -> None:
         "timeout_sec",
         "mode",
         "restart",
-        "pattern",
-        "-i",
-        "-A",
-        "-B",
-        "-C",
-        "-v",
-        "-w",
-        "-F",
-        "-o",
-        "-m",
-        "multiline",
+        *unsearched,
     }
+    shared = from_plain(
+        BrowserParamsSchema.json_schema()["properties"],
+        dict[str, dict[str, object]],
+    )
+    assert set(props) == set(shared)
+    assert all(
+        from_plain(props[name], dict[str, object])["description"]
+        == shared[name]["description"]
+        for name in props
+    )
     assert tool.schema["required"] == ["action"]
     assert (
         tool.summary(
@@ -122,6 +142,7 @@ async def test_forwarding_uses_the_callers_session(
     tool: Tool,
     calls: Calls,
     action: str,
+    unsearched: dict[str, object],
 ) -> None:
     context = ToolContext(fetch_session=FetchSession())
     arguments = {
@@ -136,7 +157,13 @@ async def test_forwarding_uses_the_callers_session(
     }
     await settled(tool.call(context, arguments))
     assert calls.seen == [
-        {**arguments, "mode": None, "restart": False, "session": context.fetch_session},
+        {
+            **arguments,
+            "mode": None,
+            "restart": False,
+            **unsearched,
+            "session": context.fetch_session,
+        },
     ]
 
 
@@ -188,110 +215,43 @@ async def test_inspection_is_structured_and_image_is_an_attachment(
     ]
 
 
-_POSTS = "[1] alpha post\nabout JEPA\n\n[2] beta post\nabout LLMs"
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["inspect", "scroll"])
-@pytest.mark.parametrize("rg", [True, False], ids=["rg", "python"])
-async def test_pattern_greps_the_whole_page_and_bounds_the_matches(
+async def test_page_search_is_forwarded_for_wesearch_to_run(
     tool: Tool,
     calls: Calls,
-    monkeypatch: pytest.MonkeyPatch,
-    action: str,
-    rg: bool,
 ) -> None:
-    """A pattern searches all the page's text; only the matches count toward max_chars."""
-    found = shutil.which("rg")
-    if rg and found is None:
-        pytest.skip("ripgrep is not installed")
-
-    def which(name: str) -> str | None:
-        del name
-        return found if rg else None
-
-    monkeypatch.setattr(shutil, "which", which)
-    calls.result = BrowserResult(text=_POSTS)
-    result = await settled(
-        tool.call(
-            ToolContext(),
-            {
-                "action": action,
-                "tab_id": "t",
-                "selector": "article",
-                "pattern": "jepa",
-                "-i": True,
-                "-B": 1,
-                "max_chars": 50,
-            },
-        ),
-    )
-    body = json_loads(result.text(), dict[str, object])
-    assert body["text"] == "1-[1] alpha post\n2:about JEPA"
-    assert body["truncated"] is False
-    assert calls.seen[0]["max_chars"] == sys.maxsize
-    assert calls.seen[0]["selector"] == "article"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("arguments", "text", "truncated"),
-    [
-        ({"pattern": "post", "-o": True}, "1:post\n4:post", False),
-        ({"pattern": "post", "-v": True, "-m": 1}, "2:about JEPA", False),
-        ({"pattern": "LLM", "-w": True}, "", False),
-        ({"pattern": "a.out", "-F": True}, "", False),
-        ({"pattern": "a.out"}, "2:about JEPA\n5:about LLMs", False),
-        ({"pattern": "zzz", "max_chars": 12}, "(no matches)", False),
-        (
-            {"pattern": "about", "-A": 0, "-C": 1},
-            "1-[1] alpha post\n2:about JEPA\n3-\n4-[2] beta post\n5:about LLMs",
-            False,
-        ),
-        ({"pattern": "zzz"}, "(no matches)", False),
-        ({"pattern": "about", "max_chars": 5}, "2:abo", True),
-        (
-            {"pattern": "alpha.*\\n.*JEPA", "multiline": True},
-            "1:[1] alpha post\n2:about JEPA",
-            False,
-        ),
-    ],
-)
-async def test_pattern_takes_grep_flags(
-    tool: Tool,
-    calls: Calls,
-    arguments: dict[str, PlainTree],
-    text: str,
-    truncated: bool,
-) -> None:
-    calls.result = BrowserResult(text=_POSTS)
-    result = await settled(
-        tool.call(ToolContext(), {"action": "inspect", "tab_id": "t", **arguments}),
-    )
-    body = json_loads(result.text(), dict[str, object])
-    assert body["text"] == (text or "(no matches)")
-    assert body["truncated"] is truncated
-
-
-@pytest.mark.asyncio
-async def test_a_bad_pattern_is_an_error_result(tool: Tool, calls: Calls) -> None:
-    calls.result = BrowserResult(text=_POSTS)
-    result = await settled(
-        tool.call(ToolContext(), {"action": "inspect", "tab_id": "t", "pattern": "("}),
-    )
-    assert result.is_error is True
-    assert "regex" in result.text()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["click", "screenshot", "tabs"])
-async def test_a_pattern_needs_page_text(tool: Tool, calls: Calls, action: str) -> None:
-    result = await settled(
-        tool.call(ToolContext(), {"action": action, "tab_id": "t", "pattern": "x"}),
-    )
-    assert result.is_error is True
-    assert "pattern is accepted only for inspect/scroll" in result.text()
-    assert not calls.seen
+    """The MCP server's browser takes the same fields; wesearch alone searches."""
+    searched: dict[str, PlainTree] = {
+        "pattern": "jepa",
+        "ignore_case": True,
+        "before": 1,
+        "after": 2,
+        "context": 3,
+        "invert": True,
+        "word": True,
+        "fixed": True,
+        "only_matching": True,
+        "max_count": 4,
+        "multiline": True,
+    }
+    context = ToolContext()
+    await settled(tool.call(context, {"action": "inspect", "tab_id": "t", **searched}))
+    assert calls.seen == [
+        {
+            "action": "inspect",
+            "tab_id": "t",
+            "url": "",
+            "selector": "",
+            "text": "",
+            "key": "",
+            "mode": None,
+            "restart": False,
+            "max_chars": 20_000,
+            "timeout_sec": 30,
+            **searched,
+            "session": context.fetch_session,
+        },
+    ]
 
 
 @pytest.mark.asyncio
@@ -362,7 +322,11 @@ async def test_independent_tabs_do_not_block_the_event_loop(
 
 
 @pytest.mark.asyncio
-async def test_defaults_and_no_image(tool: Tool, calls: Calls) -> None:
+async def test_defaults_and_no_image(
+    tool: Tool,
+    calls: Calls,
+    unsearched: dict[str, object],
+) -> None:
     context = ToolContext()
     result = await settled(tool.call(context, {"action": "tabs"}))
     assert result.call_id == ""
@@ -379,6 +343,7 @@ async def test_defaults_and_no_image(tool: Tool, calls: Calls) -> None:
             "restart": False,
             "max_chars": 20_000,
             "timeout_sec": 30,
+            **unsearched,
             "session": context.fetch_session,
         },
     ]

@@ -200,7 +200,7 @@ class LlamaCpp(OpenAICompatible):
 
     def _argv(self, port: int) -> list[str]:
         """Return the command line that serves the model on ``port``."""
-        docker = Path("~/.docker/bin/inference/llama-server").expanduser()
+        docker = Path.home() / ".docker" / "bin" / "inference" / "llama-server"
         server = (
             self._server
             or shutil.which("llama-server")

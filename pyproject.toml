@@ -635,7 +635,6 @@ runtime-evaluated-decorators = [
 "math.sqrt".msg = "Operators over functions: write `x**0.5` (STYLE.md Code Style)."
 "math.pow".msg = "Operators over functions: write `x**y` (STYLE.md Code Style)."
 "os.environ.setdefault".msg = "Assign, never setdefault: a deferred default writes a different tree per caller (AGENTS.md Provisioned Paths)."
-"pathlib.Path.home".msg = "Per-user paths go through sagent.lib.userdirs (XDG base directories)."
 
 [tool.ruff.lint.isort]
 case-sensitive = false

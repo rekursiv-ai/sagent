@@ -114,7 +114,7 @@ class AnthropicCLI(HasModels, AsyncResource):
     @classmethod
     def default_login_path(cls) -> Path:
         """Return the file ``claude`` keeps its login in, off macOS."""
-        return Path("~/.claude/.credentials.json").expanduser()
+        return Path.home() / ".claude" / ".credentials.json"
 
     @property
     def name(self) -> str:
