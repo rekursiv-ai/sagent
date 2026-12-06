@@ -155,7 +155,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         endpoint = (
             self._base_url or os.environ.get(self.base_url_variable, "") or self.url
         )
-        key = self._api_key or os.environ.get(self.key_variable_name()) or ""
+        key = self.api_key()
         return account_key(self.section, model=model, credential=f"{endpoint}\0{key}")
 
     def __getitem__(self, model: str) -> OpenAIModel:
@@ -183,6 +183,10 @@ class OpenAICompatible(HasModels, AsyncResource):
         """Return the environment variable holding this account's key."""
         return self.key_variable
 
+    def api_key(self) -> str:
+        """Return the key this account sends, from its constructor or environment."""
+        return self._api_key or os.environ.get(self.key_variable_name()) or ""
+
     async def credentials(self) -> dict[str, str]:
         """Return the headers that authenticate a request.
 
@@ -194,7 +198,7 @@ class OpenAICompatible(HasModels, AsyncResource):
 
         """
         variable = self.key_variable_name()
-        key = self._api_key or os.environ.get(variable) or ""
+        key = self.api_key()
         if key:
             return {self.key_header: f"{self.key_prefix}{key}"}
         if variable:
