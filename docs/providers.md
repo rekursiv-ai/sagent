@@ -7,7 +7,7 @@ Sagent separates providers from models. A provider owns authentication and creat
 | Provider class | Environment variable | Default model | Utility model | Notes |
 | --- | --- | --- | --- | --- |
 | `Anthropic` | `ANTHROPIC_API_KEY`, or workload identity | `opus-5.5` | `haiku-5.5` | Anthropic API-key provider; `best` resolves to `fable-5.2`. |
-| `OpenAI` | `OPENAI_API_KEY`, or workload identity | `sol-6.1` | `luna-6.0` | OpenAI API provider; `best` resolves to `astra-6.0`. |
+| `OpenAI` | `OPENAI_API_KEY`, or workload identity | `sol-6.2` | `luna-6.0` | OpenAI API provider; `best` resolves to `astra-6.2`. |
 | `Google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `gemini-argon-4.0` | `gemini-flash-lite-3.5` | Google Gemini provider. |
 | `Moonshot` | `MOONSHOT_API_KEY` | `kimi-3.0` | `kimi-2.6` | OpenAI-compatible Kimi provider. |
 | `DashScope` | `DASHSCOPE_API_KEY` | `qwen-plus-3.7` | `qwen-flash-3.8` | Alibaba DashScope provider. |
@@ -62,8 +62,8 @@ async with Google() as google:
 Looking a model up does no I/O. An unknown model ID raises `UnknownModelError`.
 
 Catalog keys are exact names of the form `family-major.minor`, such as
-`sol-6.1`, `luna-6.0`, and `opus-5.5`. A prefix names the newest model it
-starts: `sol` and `sol-6` both mean `sol-6.1`, and `opus-4` means `opus-4.8`.
+`sol-6.2`, `luna-6.0`, and `opus-5.5`. A prefix names the newest model it
+starts: `sol` and `sol-6` both mean `sol-6.2`, and `opus-4` means `opus-4.8`.
 The roles `default`, `utility`, and `best` resolve the same way. Vendor wire
 IDs remain accepted as compatibility aliases. A bare model ID selects its
 largest context window. Append `+272k` for a smaller
