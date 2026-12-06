@@ -155,7 +155,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         endpoint = (
             self._base_url or os.environ.get(self.base_url_variable, "") or self.url
         )
-        key = self._api_key or os.environ.get(self.key_variable) or ""
+        key = self._api_key or os.environ.get(self.key_variable_name()) or ""
         return account_key(self.section, model=model, credential=f"{endpoint}\0{key}")
 
     def __getitem__(self, model: str) -> OpenAIModel:
@@ -179,6 +179,10 @@ class OpenAICompatible(HasModels, AsyncResource):
         """Return the endpoint to reach, up to and including its version."""
         return self._base_url or os.environ.get(self.base_url_variable, "") or self.url
 
+    def key_variable_name(self) -> str:
+        """Return the environment variable holding this account's key."""
+        return self.key_variable
+
     async def credentials(self) -> dict[str, str]:
         """Return the headers that authenticate a request.
 
@@ -189,11 +193,12 @@ class OpenAICompatible(HasModels, AsyncResource):
           AuthError: The key variable is named but not set.
 
         """
-        key = self._api_key or os.environ.get(self.key_variable) or ""
+        variable = self.key_variable_name()
+        key = self._api_key or os.environ.get(variable) or ""
         if key:
             return {self.key_header: f"{self.key_prefix}{key}"}
-        if self.key_variable:
-            raise AuthError(f"{self.key_variable} is not set.")
+        if variable:
+            raise AuthError(f"{variable} is not set.")
         return {}
 
     async def reauthenticate(self) -> bool:
