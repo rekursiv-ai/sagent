@@ -734,7 +734,11 @@ class Runtime:
     # to it field for field, may end first.
     def submit(
         self,
-        request: SessionCompact | SessionPrune | SessionClear | UserMessage,
+        request: SessionCompact
+        | SessionPrune
+        | SessionClear
+        | UserMessage
+        | AgentMessage,
     ) -> asyncio.Future[Outcome[SessionCompacted] | Outcome[None]]:
         """Push ``request`` now; return what resolves to how it ends.
 
