@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
 from typing import TYPE_CHECKING, override
+
+import stat
 
 from treekle import json_dumps, json_loads
 
@@ -12,13 +15,16 @@ import httpx2
 import pytest
 
 from sagent.journal.types import AssistantMessage, UserMessage
+from sagent.lib.userdirs import config_dir
 from sagent.model.cost import TokenPrice
 from sagent.model.exceptions import AuthError, UnknownModelError
 from sagent.model.types import Request, Response
 from sagent.providers.catalog import ModelCatalog
+from sagent.providers.moonshot import sub
 from sagent.providers.moonshot.api import Moonshot
 from sagent.providers.moonshot.sub import KimiCode
 from sagent.providers.resources import SharedResources
+from sagent.providers.types import HasLogin, HasLogins
 
 
 if TYPE_CHECKING:
@@ -74,6 +80,74 @@ async def test_the_catalog_account_selects_its_membership_key() -> None:
         provider = catalog["kimi-code"]
         assert isinstance(provider, KimiCode)
         assert (await provider.credentials())["authorization"] == "Bearer sk-work"
+
+
+def test_the_default_key_file_is_beside_its_accounts() -> None:
+    logins = KimiCode().logins
+    secrets = config_dir() / "rekursiv-ai" / "secrets"
+    assert logins.path(None) == secrets / "kimi-code.json"
+    assert logins.path("a") == secrets / "kimi-code-a.json"
+
+
+@pytest.mark.asyncio
+async def test_login_saves_the_key_the_account_signs_in_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("KIMI_CODE_API_KEY")
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "  sk-a\n"))
+    await KimiCode(account="a").login()
+    saved = config_dir() / "rekursiv-ai" / "secrets" / "kimi-code-a.json"
+    assert json_loads(saved.read_text(), dict[str, str]) == {"api_key": "sk-a"}
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+    assert (await KimiCode(account="a").credentials())["authorization"] == (
+        "Bearer sk-a"
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_environment_key_wins_over_a_saved_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-saved"))
+    await KimiCode().login()
+    assert (await KimiCode().credentials())["authorization"] == "Bearer sk-default"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_paste_saves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("KIMI_CODE_API_KEY")
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "  \n"))
+    with pytest.raises(AuthError, match=r"No Kimi Code API key was pasted\."):
+        await KimiCode().login()
+    assert not (config_dir() / "rekursiv-ai" / "secrets" / "kimi-code.json").exists()
+    with pytest.raises(AuthError, match=r"^KIMI_CODE_API_KEY is not set\.$"):
+        await KimiCode().credentials()
+
+
+@pytest.mark.asyncio
+async def test_each_saved_account_is_offered_beside_the_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-a"))
+    await KimiCode(account="a").login()
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-b"))
+    await KimiCode(account="b").login()
+    assert isinstance(KimiCode(), HasLogins)
+    assert isinstance(KimiCode(), HasLogin)
+    assert KimiCode().logins.accounts() == ("a", "b")
+
+
+@pytest.mark.asyncio
+async def test_the_catalog_account_signs_in_with_its_saved_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("KIMI_CODE_API_KEY")
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-a"))
+    await KimiCode(account="a").login()
+    async with ModelCatalog(account="a") as catalog:
+        provider = catalog["kimi-code"]
+        assert isinstance(provider, KimiCode)
+        assert (await provider.credentials())["authorization"] == "Bearer sk-a"
 
 
 def test_k3_1_pro_uses_cli_name_and_reports_api_equivalent_cost() -> None:
@@ -174,6 +248,11 @@ class _Served(SharedResources):
     async def aclose(self) -> None:
         await super().aclose()
         await self._client.aclose()
+
+
+async def _reply(typed: str, prompt: str) -> str:
+    del prompt
+    return typed
 
 
 if __name__ == "__main__":
