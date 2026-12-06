@@ -4,6 +4,13 @@ from __future__ import annotations
 
 import pytest
 
+from sagent.journal.types import (
+    AssistantMessage,
+    Thinking,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 from sagent.model.capability import ModelCapability, ModelSettings
 from sagent.model.exceptions import AuthError
 from sagent.model.types import Request
@@ -42,6 +49,40 @@ def test_native_effort_and_token_limit(effort: str) -> None:
     assert "temperature" not in body
 
 
+def test_tool_call_turn_without_reasoning_still_sends_the_field() -> None:
+    # DeepSeek's thinking mode answers 400 "reasoning_content must be passed
+    # back" to a tool-call turn that omits the field, even an empty one.
+    provider = DeepSeek()
+    records = (
+        UserMessage(content="go"),
+        ToolCall(call_id="a", name="List"),
+        ToolMessage(call_id="a", state="done", stdout=("x",)),
+        Thinking(content="why"),
+        ToolCall(call_id="b", name="List"),
+        ToolMessage(call_id="b", state="done", stdout=("y",)),
+        AssistantMessage(content="done"),
+    )
+    body = provider.encode(Request(records=records), model=provider["default"])
+    assert body["messages"] == [
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "",
+            "tool_calls": [_call(0)],
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "x"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "why",
+            "tool_calls": [_call(1)],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "y"},
+        {"role": "assistant", "content": "done"},
+    ]
+
+
 def test_catalog_defaults_and_limits() -> None:
     provider = DeepSeek()
     assert provider.name == "deepseek"
@@ -57,6 +98,11 @@ def test_catalog_defaults_and_limits() -> None:
         assert model.capability.service_tier == frozenset({"auto"})
         assert model.capability.manage_context_server_side == frozenset({False})
         assert provider.encode(Request(), model=model)["reasoning_effort"] == "high"
+
+
+def _call(index: int) -> dict[str, object]:
+    function = {"name": "List", "arguments": "{}"}
+    return {"id": f"call_{index}", "type": "function", "function": function}
 
 
 if __name__ == "__main__":
