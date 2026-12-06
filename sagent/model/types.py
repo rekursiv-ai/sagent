@@ -166,6 +166,10 @@ class Response:
     stop_details: str = ""
     """What the vendor said of the stop, such as a refusal's category and explanation."""
 
+    model: str = ""
+    """The model the server says served the reply where the reader captures it;
+    ``""`` when unavailable. The model asked for may differ: a router picks its own."""
+
     measurement: RequestMeasurement | None = field(default=None, compare=False)
     """The exact request's measured prompt, captured by the caller before streaming."""
 

@@ -1,0 +1,47 @@
+sources:
+  chat: https://platform.kimi.ai/docs/pricing/chat
+  kimi_k3_quickstart: https://platform.kimi.ai/docs/guide/kimi-k3-quickstart
+
+roles:
+  default: kimi-pro
+  utility: kimi-pro
+  best: kimi-pro
+  everyday: kimi-pro
+
+reference:
+  effort_as_level: true
+  thinking_effort_default: high
+  thinking_budget_default: none
+  limits:
+    max_request_tokens: 1_048_576
+    max_response_tokens: 1_048_576
+    max_request_bytes: 104_857_600
+    truncates_at_context: true
+  thinking:
+    effort: [low, high, max]
+    budget: [none]
+    output: [none, text]
+
+models:
+# Uses K3.1 Pro through the Kimi Code membership quota. No metered API charge;
+# spend_usd is an API-equivalent estimate for comparison, not actual billing.
+- model_id: kimi-pro-3.1
+  wire_model_id: k3.1-pro
+  prices:
+  - service_tier: auto
+    request: 2.0
+    response: 10.0
+    cache_write: 0.0
+    cache_write_1h: 0.0
+    cache_read: 0.2
+
+providers:
+  # A Kimi Code Console key on the coding endpoint. K3.1 Pro thinks always:
+  # effort ``none`` answers 400, so the catalog offers no ``none``.
+  kimi-code:
+    sends: [thinking_effort]
+    retries_internally: true
+    account_auth: true
+    thinking_output_default: text
+    service_tier: [auto]
+    manage_context_server_side: [false]

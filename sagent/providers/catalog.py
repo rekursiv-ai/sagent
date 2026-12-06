@@ -17,8 +17,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, Self, override, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, Self, cast, override
 
+import inspect
 import math
 import re
 
@@ -41,10 +42,11 @@ from sagent.providers.groq.api import Groq
 from sagent.providers.huggingface.api import HuggingFace
 from sagent.providers.llamacpp.server import LlamaCpp
 from sagent.providers.lmstudio.api import LMStudio
-from sagent.providers.login import Logins, check_account
+from sagent.providers.login import check_account
 from sagent.providers.minimax.api import MiniMax
 from sagent.providers.mistral.api import Mistral
 from sagent.providers.moonshot.api import Moonshot
+from sagent.providers.moonshot.sub import KimiCode
 from sagent.providers.nvidia.api import NVIDIA
 from sagent.providers.ollama.api import Ollama
 from sagent.providers.openai.api import OpenAI
@@ -56,6 +58,7 @@ from sagent.providers.resources import SharedResources, close_all
 from sagent.providers.selfhosted.server import SelfHosted
 from sagent.providers.table import ModelTags
 from sagent.providers.together.api import Together
+from sagent.providers.types import ProviderFactory
 from sagent.providers.vertex.api import Vertex
 from sagent.providers.xai.api import XAI
 from sagent.providers.zai.api import ZAI
@@ -68,7 +71,6 @@ if TYPE_CHECKING:
         Model,
         ModelCatalog as CatalogProtocol,
         Provider,
-        ProviderFactory,
         ProviderResources,
     )
 
@@ -123,6 +125,7 @@ def listings() -> tuple[Listed, ...]:
         DashScope,
         MiniMax,
         Moonshot,
+        KimiCode,
         OpenRouter,
         DeepSeek,
         ZAI,
@@ -166,10 +169,9 @@ class ModelCatalog(SharedResources):
     Args:
       factories: How to build each provider, by the name it is looked up by,
         or a function returning them for an account; ``None`` offers every
-        provider under its catalog section's name, each signing in as the
-        account.
-      account: A named account each signing-in provider signs in as;
-        ``None``, ``""`` or ``"default"`` uses each one's default login.
+        provider under its catalog section's name, each using the account.
+      account: A named account each account-aware provider uses;
+        ``None``, ``""`` or ``"default"`` uses each one's default account.
 
     Raises:
       ValueError: ``account`` is no account name, or ``factories`` is fixed
@@ -205,18 +207,18 @@ class ModelCatalog(SharedResources):
 
     @property
     def account(self) -> str | None:
-        """Return the account each signing-in provider signs in as; ``None`` for the default."""
+        """Return the account each account-aware provider uses; ``None`` for the default."""
         return self._account
 
     def use_account(self, account: str | None) -> None:
-        """Sign each provider in as ``account`` from now on, offering the same names.
+        """Use ``account`` from now on, offering the same providers and names.
 
         Each account's providers stay open, for whatever holds their models,
         and close with the catalog: switching back finds them as left.
 
         Args:
           account: The account; ``None``, ``""`` or ``"default"`` for each
-            provider's default login.
+            provider's default account.
 
         Raises:
           ValueError: ``account`` is no account name, or the catalog's
@@ -238,12 +240,12 @@ class ModelCatalog(SharedResources):
         return opened
 
     def signed_in(self, provider: str, *, account: str | None) -> Provider:
-        """Return ``provider`` signed in as ``account``, leaving the catalog's own.
+        """Return ``provider`` using ``account``, leaving the catalog's own.
 
         Args:
           provider: Its name, in any spelling ``name`` takes.
           account: The account; ``None``, ``""`` or ``"default"`` for the
-            provider's default login.
+            provider's default account.
 
         Returns:
           provider: Built on first use for that account, open until the
@@ -422,7 +424,7 @@ class ModelMemory:
 
     @property
     def account(self) -> str | None:
-        """Return the named login the model in use signs in as; ``None`` for the default."""
+        """Return the named account the model in use uses; ``None`` for the default."""
         account, at, _ = (
             ModelTags.parse(self.model).model.partition("/")[0].rpartition("@")
         )
@@ -441,7 +443,7 @@ class ModelMemory:
         Args:
           model: The model in use.
           cache: Each model switched away from, by ``cache_key``.
-          account: The named login ``model``'s provider signs in as.
+          account: The named account ``model``'s provider uses.
 
         Returns:
           memory: The lines.
@@ -602,7 +604,7 @@ async def recall(
     """Return the model ``memory`` names, and the settings it says each other was left with.
 
     Each line's provider serves its model, or none does: no other is asked. The
-    model in use signs in as the account its line names, whatever the catalog's.
+    model in use uses the account its line names, whatever the catalog's.
 
     Args:
       memory: The lines.
@@ -659,28 +661,9 @@ async def _built(catalog: CatalogProtocol, line: str) -> Model:
     return model
 
 
-def _registry(account: str | None) -> Mapping[str, ProviderFactory]:
-    """Return every provider by its section's name, each signing in as ``account``."""
-    return {
-        listed.section: (
-            partial(listed, account=account)
-            if account is not None and isinstance(listed, _SigningIn)
-            else listed
-        )
-        for listed in listings()
-    }
+class _Accounted(Protocol):
+    """A provider whose constructor selects an account."""
 
-
-@runtime_checkable
-class _SigningIn(Listed, Protocol):
-    """A provider class that signs in, as a named account or its default login."""
-
-    @property
-    def logins(self) -> Logins:
-        """Return every account kept beside its default login."""
-        ...
-
-    @override
     def __call__(
         self,
         *,
@@ -688,8 +671,19 @@ class _SigningIn(Listed, Protocol):
         resources: ProviderResources,
         account: str | None = None,
     ) -> Provider:
-        """Return a provider the catalog knows as ``name``, signed in as ``account``."""
+        """Return a provider using ``account``."""
         ...
+
+
+def _registry(account: str | None) -> Mapping[str, ProviderFactory]:
+    """Return every provider by its section's name, each using ``account``."""
+    factories = dict[str, ProviderFactory]()
+    for listed in listings():
+        if account is None or "account" not in inspect.signature(listed).parameters:
+            factories[listed.section] = listed
+            continue
+        factories[listed.section] = partial(cast(_Accounted, listed), account=account)
+    return factories
 
 
 def _fixed(

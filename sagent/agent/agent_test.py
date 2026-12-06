@@ -1707,6 +1707,28 @@ def test_a_reply_journals_the_measurement_it_was_made_with() -> None:
     assert usage.measurement is measured
 
 
+@pytest.mark.parametrize("served", ["k3.1-pro-2026-11", ""])
+def test_a_reply_journals_the_model_that_served_it_and_resumes_with_it(
+    tmp_path: Path,
+    served: str,
+) -> None:
+    made = Response(
+        records=(AssistantMessage(content="hi"),),
+        stop_reason="end_turn",
+        model=served,
+    )
+
+    (_, usage) = agent_module._journaled([made])
+    assert isinstance(usage, TokenUsage)
+    # A provider that reports none writes none: an empty id would read as known.
+    assert usage.info.get("model") == (served or None)
+    _, agent = _agent(tmp_path)
+    agent.session.append(AssistantMessage(content="hi"), usage)
+    (restored,) = agent.runtime.tape.context().messages
+    assert isinstance(restored, Response)
+    assert restored.model == served
+
+
 @pytest.mark.asyncio
 async def test_a_compaction_starts_a_new_window_in_the_journal(tmp_path: Path) -> None:
     journal = RecordingJournal()

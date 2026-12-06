@@ -167,8 +167,8 @@ class Agent(AsyncResource):
       environment: Whether the model is told where it runs: its directory, the
         git state, platform and shell. Off for an agent serving people the
         host's details are not for.
-      account: The named login ``model``'s provider signs in as; ``None`` for
-        its default. Whoever switches the model keeps it current.
+      account: The named account ``model``'s provider uses; ``None`` for its
+        default. Whoever switches the model keeps it current.
       user: Whose session it is, which the model is told: a person's message
         that names no sender is theirs. ``None`` tells the model no name.
 
@@ -1282,6 +1282,8 @@ def _journaled(entries: Iterable[types.ModelContextEvent]) -> list[SessionRecord
                     "spend_usd": spend.total,
                     "stop_reason": entry.stop_reason,
                     "stop_details": entry.stop_details,
+                    # Left out when unavailable: ``""`` would read as known.
+                    **({"model": entry.model} if entry.model else {}),
                 },
                 measurement=entry.measurement,
             ),
@@ -1398,6 +1400,7 @@ def _response(
         spend=TokenCost(request=from_plain(info.get("spend_usd"), float, default=0.0)),
         stop_reason=from_plain(info.get("stop_reason"), str, default=""),
         stop_details=from_plain(info.get("stop_details"), str, default=""),
+        model=from_plain(info.get("model"), str, default=""),
         measurement=usage.measurement if usage is not None else None,
     )
 
