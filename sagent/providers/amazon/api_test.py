@@ -25,6 +25,8 @@ from sagent.tools.read import Read
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import ssl
+
 
 @pytest.fixture(autouse=True)
 def api_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,7 +68,16 @@ def test_encode_sends_only_the_measured_kiro_request_fields() -> None:
 
     body = provider.encode(request, model=model)
 
-    assert set(body) == {"model", "input", "tools", "stream", "origin"}
+    assert list(body) == [
+        "input",
+        "metadata",
+        "model",
+        "origin",
+        "profileArn",
+        "stream",
+        "tools",
+    ]
+    assert body["profileArn"] == ""
     assert body["model"] == "amazon-ergo"
     assert body["origin"] == "KIRO_CLI"
     assert body["input"] == [
@@ -148,7 +159,7 @@ async def test_stream_reads_tools_usage_and_the_model_served() -> None:
     assert json_loads(profile.content, dict[str, object]) == {}
     assert str(sent.url) == "https://runtime.eu-central-1.kiro.dev/v1/responses"
     assert sent.headers["authorization"] == "Bearer test-key"
-    assert sent.headers["x-amzn-codewhisperer-optout"] == "true"
+    assert sent.headers["x-amzn-codewhisperer-optout"] == "false"
     assert json_loads(sent.content, dict[str, object]) == provider.encode(
         Request(),
         model=model,
@@ -318,6 +329,11 @@ class _Served(SharedResources):
     @property
     @override
     def http(self) -> httpx2.AsyncClient:
+        return self._client
+
+    @override
+    def http_with_context(self, context: ssl.SSLContext | None) -> httpx2.AsyncClient:
+        del context
         return self._client
 
     @override

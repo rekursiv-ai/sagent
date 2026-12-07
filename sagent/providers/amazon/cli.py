@@ -21,7 +21,7 @@ Typical usage example:
       async for event in ergo.stream(request):   # The same events as the API.
           ...
 
-  work = KiroCLI(account="work")                # ~/.kiro-work/xdg-data/kiro-cli/
+  work = KiroCLI(account="work")                # ~/.kiro-work/.local/share/kiro-cli/
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ import time
 from treekle import ReadError, from_plain, json_dumps, json_loads
 
 from sagent.journal.types import AssistantMessage, SessionRecord, ToolCall
-from sagent.lib.userdirs import cache_dir, data_dir, relocated_base_dir_variables
+from sagent.lib.userdirs import cache_dir, relocated_base_dir_variables
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
     AuthError,
@@ -53,6 +53,7 @@ from sagent.model.exceptions import (
 )
 from sagent.model.types import Response, TextChunk
 from sagent.providers import amazon
+from sagent.providers.amazon import login as kiro_login
 from sagent.providers.cli_conversation import (
     Seen,
     answer_held,
@@ -185,7 +186,7 @@ class KiroCLI(HasModels, AsyncResource):
     @property
     def kiro_home(self) -> Path:
         """Return the account's Kiro directory: ``~/.kiro``, or ``~/.kiro-<account>``."""
-        return self._logins.path(self._account).parent
+        return kiro_login.home(self._account)
 
     @property
     def signed_in(self) -> Path:
@@ -193,12 +194,11 @@ class KiroCLI(HasModels, AsyncResource):
 
         Kiro keeps it under the data dir, not ``KIRO_HOME`` (measured on 3.8.2).
         A named account signs in apart, on each host, with
-        ``XDG_DATA_HOME=~/.kiro-<account>/xdg-data KIRO_HOME=~/.kiro-<account>
+        ``XDG_DATA_HOME=~/.kiro-<account>/.local/share KIRO_HOME=~/.kiro-<account>
         kiro-cli login``; a copied file shares one refresh token, which rotation
         can void.
         """
-        data = data_dir() if self._account is None else self.kiro_home / "xdg-data"
-        return data / "kiro-cli" / "data.sqlite3"
+        return kiro_login.signed_in(self._account)
 
     def __getitem__(self, model: str) -> KiroCLIModel:
         capability, settings = self.models().resolve(model)
@@ -206,6 +206,15 @@ class KiroCLI(HasModels, AsyncResource):
 
     def __iter__(self) -> Iterator[str]:
         return iter(self.models())
+
+    async def login(self, *, headless: bool = False) -> None:
+        """Sign in through Kiro's own login in this account's store.
+
+        Args:
+          headless: Print the sign-in address instead of opening a browser.
+
+        """
+        await kiro_login.sign_in(self._account, headless=headless)
 
     @override
     async def aclose(self) -> None:

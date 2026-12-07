@@ -13,12 +13,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, ClassVar, NotRequired, TypedDict, override
 
 import os
+import uuid
 
 from treekle import from_plain, json_dumps, json_loads
 
 from sagent.model.exceptions import AuthError
 from sagent.providers import amazon
-from sagent.providers.openai import responses, wire
+from sagent.providers.amazon import wire
+from sagent.providers.openai import (
+    responses,
+    wire as openai_wire,
+)
 from sagent.providers.openai.compat import ResponsesCompatible
 
 
@@ -26,10 +31,18 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
     from types import ModuleType
 
+    import ssl
+
+    import httpx2
+
     from sagent.model.types import Request
     from sagent.providers.openai.compat import OpenAIModel
     from sagent.providers.table import ModelTable
     from sagent.providers.types import ProviderResources
+else:
+    from wrapt import lazy_import
+
+    httpx2 = lazy_import("httpx2")
 
 
 __all__ = ["Amazon"]
@@ -73,6 +86,8 @@ class Amazon(ResponsesCompatible):
         )
         self._profile = ""
         self._region = "us-east-1"
+        self._conversation_id = f"sess_{uuid.uuid4()}"
+        self._tls: ssl.SSLContext | None = None
 
     @override
     def encode(self, request: Request, *, model: OpenAIModel) -> dict[str, object]:
@@ -94,30 +109,48 @@ class Amazon(ResponsesCompatible):
                 for tool in tools
             ]
         # Measured against Kiro 3.8.2's CreateResponse request builder.
-        return {
-            **{
-                key: value
-                for key, value in body.items()
-                if key
-                not in {
-                    "store",
-                    "prompt_cache_key",
-                    "parallel_tool_calls",
-                    "max_output_tokens",
-                    "tool_choice",
-                }
-            },
+        result: dict[str, object] = {
+            "input": body["input"],
+            "metadata": wire.metadata(request, self._conversation_id),
+            "model": body["model"],
             "origin": "KIRO_CLI",
+            "profileArn": "",
+            "stream": True,
         }
+        if "tools" in body:
+            result["tools"] = body["tools"]
+        return result
 
     @override
     def headers(self, request: Request) -> dict[str, str]:
-        """Disable content collection, as the CLI provider's settings do."""
-        # A live direct turn succeeded on 2026-12-07 without Kiro's metadata or
-        # x-amzn-kiro-* headers, using python-httpx2 and keep-alive. The CLI's
-        # larger ClientHello differs; do not add its headers merely to mimic it.
+        """Use Kiro CLI 3.8.2's content-collection setting."""
         del request
-        return {"x-amzn-codewhisperer-optout": "true"}
+        return {"x-amzn-codewhisperer-optout": "false"}
+
+    @override
+    def ssl_context(self) -> ssl.SSLContext:
+        """Return TLS options matching Kiro's Node 22 client."""
+        if self._tls is None:
+            self._tls = wire.tls_context()
+        return self._tls
+
+    @override
+    def outgoing(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+        headers: Mapping[str, str],
+        attempt: int = 1,
+    ) -> httpx2.Request:
+        """Return a POST with Kiro's HTTP/1.1 framing and client identity."""
+        return wire.outgoing(
+            url,
+            body=body,
+            headers=headers,
+            http=self.http,
+            attempt=attempt,
+        )
 
     @override
     async def endpoint(self) -> str:
@@ -155,7 +188,7 @@ class Amazon(ResponsesCompatible):
             "us-gov-east-1",  # pragma: no mutate[case-insensitive] -- DNS hostnames ignore case.
             "us-gov-west-1",  # pragma: no mutate[case-insensitive] -- DNS hostnames ignore case.
         ):
-            response = await self.resources.http.post(
+            response = await self.http.post(
                 f"https://management.{region}.kiro.dev/List-Available-Profiles",
                 content=json_dumps({}),
                 headers={
@@ -174,7 +207,7 @@ class Amazon(ResponsesCompatible):
             ):
                 continue
             if response.status_code >= 400:
-                raise wire.to_exception(
+                raise openai_wire.to_exception(
                     response.status_code,
                     body=payload,
                     headers=response.headers,
