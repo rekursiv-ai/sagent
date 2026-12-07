@@ -303,10 +303,14 @@ class SummaryCompactor:
 
         The largest body whose summary call still fits: the body, the system
         prompt, and the summary prompt within the input limit, and with the
-        summary's room, :func:`summary_tokens`, within the window input and
-        output share::
+        summary's room, :func:`summary_tokens`, within the window's request
+        ceiling::
 
-            B* = max{B ∈ ℕ : B + s + p ≤ R,  B + s + p + S(B) ≤ C}
+            B* = max{B ∈ ℕ : B + s + p ≤ min(size, R),
+                             B + s + p + S(B) ≤ ceiling}
+
+        ``ceiling`` is ``C`` when the vendor stops a reply at its window, and
+        95% of ``C`` when a reply is capped for estimation error.
 
         Returns:
           tokens: ``B*``; infinite for a model with no window.
@@ -323,9 +327,8 @@ class SummaryCompactor:
             return math.inf
         size = model.settings.context_size.tokens
         request = min(limits.max_request_tokens, size) - fixed
-        # A shared window's room past the input limit holds output alone, whatever the size.
-        headroom = limits.context_tokens - limits.max_request_tokens
-        context = size + headroom - fixed
+        # The summary and its reply share the ceiling the next reply is capped by.
+        context = _request_ceiling(model) - fixed
         # B + S(B) rises with B, so the bodies that fit are a prefix: count them.
         return float(
             bisect_right(
@@ -844,17 +847,16 @@ class SummaryCompactor:
         )
 
     def _fits_request(self, model: Model, request: Request) -> bool:
-        """Reserve room for both a summary request and its predicted answer."""
+        """Return whether a summary request and its predicted answer fit the reply ceiling."""
         limits = model.capability.limits
         if limits.max_request_tokens <= 0:
             return True
         held = self._request_size(model, request)
         size = model.settings.context_size.tokens
-        return (
-            held <= min(size, limits.max_request_tokens)
-            and held + self._summary_tokens(held)
-            <= size + limits.context_tokens - limits.max_request_tokens
-        )
+        return held <= min(
+            size,
+            limits.max_request_tokens,
+        ) and held + self._summary_tokens(held) <= _request_ceiling(model)
 
     def _fits_replacement(
         self,
@@ -874,11 +876,10 @@ class SummaryCompactor:
         body = max(0, held - self._size(model, pending))
         prompt = self._prompt_tokens()
         size = model.settings.context_size.tokens
-        return (
-            max(held, body + prompt) <= min(size, limits.max_request_tokens)
-            and max(held, body + prompt + self._summary_tokens(body))
-            <= size + limits.context_tokens - limits.max_request_tokens
-        )
+        return max(held, body + prompt) <= min(size, limits.max_request_tokens) and max(
+            held,
+            body + prompt + self._summary_tokens(body),
+        ) <= _request_ceiling(model)
 
     def _body(self, *, to_keep: bool, direction: Literal["from", "up_to"]) -> str:
         """Return the summary prompt for a full or a partial compaction."""
@@ -1493,13 +1494,21 @@ def _continuation(
 
 
 # A vendor that stops a reply at the window needs no cap; one that may reject a request
-# whose reply could pass it, or is not known not to, gets what is left, at least one.
+# whose reply could pass it, or is not known not to, keeps 5% of the window for the estimate.
+def _request_ceiling(model: Model) -> int:
+    """Return the most a request and its reply may hold together."""
+    limits = model.capability.limits
+    if limits.truncates_at_context is True:
+        return limits.context_tokens
+    return limits.context_tokens * 95 // 100
+
+
 def _room(model: Model, request: int) -> int:
-    """Return a reply cap with 5% of the window held for estimation error; ``0`` uncapped."""
+    """Return a reply cap; ``0`` uncapped, else 5% of the window held back."""
     limits = model.capability.limits
     if limits.truncates_at_context is True or limits.max_request_tokens <= 0:
         return 0
-    return max(1, limits.context_tokens * 95 // 100 - request)
+    return max(1, _request_ceiling(model) - request)
 
 
 def _tokens(model: Model, entries: Sequence[ModelContextEvent]) -> int:
