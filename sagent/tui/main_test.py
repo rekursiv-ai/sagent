@@ -3877,9 +3877,20 @@ async def test_a_silent_watcher_ends_the_run_after_the_quiet_bound(
     monkeypatch.setattr(
         main,
         "watched_reply",
-        partial(watch.watched_reply, quiet_sec=0.05),
+        partial(watch.watched_reply, quiet_sec=0.01),
     )
-    began = time.monotonic()
+    # The wait itself, timed: the run around it takes longer than a short bound.
+    waits: list[float] = []
+    settled = watch._Review.settled
+
+    async def timed(review: watch._Review) -> bool:
+        began = time.monotonic()
+        try:
+            return await settled(review)
+        finally:
+            waits.append(time.monotonic() - began)
+
+    monkeypatch.setattr(watch._Review, "settled", timed)
     code = await _watched(
         replies=[reply("first")],
         watcher_says=lambda _: reply("ok"),
@@ -3887,7 +3898,7 @@ async def test_a_silent_watcher_ends_the_run_after_the_quiet_bound(
         watching=False,
     )
     assert (code, *capsys.readouterr()) == (0, "first\n", "")
-    assert time.monotonic() - began >= 0.05
+    assert max(waits) >= 0.01
 
 
 def test_records_streams_each_kind_of_event_and_drops_the_rest() -> None:

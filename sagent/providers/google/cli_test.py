@@ -128,8 +128,10 @@ async def test_a_refused_sign_in_says_what_agy_said_last(
     agy = tmp_path / "agy"
     agy.write_text(
         "#!/bin/sh\necho 'https://sign.in/x'\nread code\n"
-        # Its words reach the pipe just after it exits, as a loaded machine's may.
-        "(sleep 0.1; echo 'bad code' >&2) &\nexit 1\n",
+        # Its words reach the pipe just after it exits, as a loaded machine's may:
+        # once it is reaped.
+        "(while kill -0 $$ 2>/dev/null; do sleep 0.01; done; echo 'bad code' >&2) &\n"
+        "exit 1\n",
     )
     agy.chmod(0o700)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
@@ -791,13 +793,14 @@ async def test_agy_exiting_before_its_result_is_a_disconnect(
             ).encode(),
         )
     stdout.feed_eof()
+    cast("Mock", agy.process).returncode = 1
     turn = Turn()
     stream = agy.read(turn, mount=Mock())
     if text:
         assert await anext(stream) == TextChunk(text=text)
     with pytest.raises(
         DisconnectedError,
-        match=r"^agy stdout closed before its answer$",
+        match=r"^agy stdout closed before its answer \(exit status 1\)$",
     ):
         await anext(stream)
     assert turn.text == ([text] if text else [])
