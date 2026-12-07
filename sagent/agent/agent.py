@@ -1270,15 +1270,25 @@ def _journaled(entries: Iterable[types.ModelContextEvent]) -> list[SessionRecord
             continue
         records.extend(entry.records)
         tokens, spend = entry.tokens, entry.spend
+        meters: dict[str, PlainTree] = {
+            "request": tokens.request,
+            "response": tokens.response,
+            "cache_write": tokens.cache_write,
+            "cache_write_1h": tokens.cache_write_1h,
+            "cache_read": tokens.cache_read,
+        }
         records.append(
             TokenUsage(
                 timestamp=now_timestamp(),
                 info={
-                    "request": tokens.request,
-                    "response": tokens.response,
-                    "cache_write": tokens.cache_write,
-                    "cache_write_1h": tokens.cache_write_1h,
-                    "cache_read": tokens.cache_read,
+                    # A meter no provider reported is left out: a zero would read
+                    # as measured, and corrupt a cost or a cache-hit rate.
+                    **{k: v for k, v in meters.items() if k not in entry.unreported},
+                    **(
+                        {"unreported": list(entry.unreported)}
+                        if entry.unreported
+                        else {}
+                    ),
                     "spend_usd": spend.total,
                     "stop_reason": entry.stop_reason,
                     "stop_details": entry.stop_details,
@@ -1401,6 +1411,7 @@ def _response(
         stop_reason=from_plain(info.get("stop_reason"), str, default=""),
         stop_details=from_plain(info.get("stop_details"), str, default=""),
         model=from_plain(info.get("model"), str, default=""),
+        unreported=from_plain(info.get("unreported"), tuple[str, ...], default=()),
         measurement=usage.measurement if usage is not None else None,
     )
 

@@ -1707,6 +1707,30 @@ def test_a_reply_journals_the_measurement_it_was_made_with() -> None:
     assert usage.measurement is measured
 
 
+def test_a_meter_the_provider_left_unreported_is_journaled_as_unknown(
+    tmp_path: Path,
+) -> None:
+    made = Response(
+        records=(AssistantMessage(content="hi"),),
+        tokens=TokenCount(response=5),
+        stop_reason="end_turn",
+        unreported=("request", "cache_read"),
+    )
+
+    (_, usage) = agent_module._journaled([made])
+    assert isinstance(usage, TokenUsage)
+    # Left out, not zero: a zero would read as a measured count.
+    assert "request" not in usage.info
+    assert "cache_read" not in usage.info
+    assert usage.info["response"] == 5
+    _, agent = _agent(tmp_path)
+    agent.session.append(AssistantMessage(content="hi"), usage)
+    (restored,) = agent.runtime.tape.context().messages
+    assert isinstance(restored, Response)
+    assert restored.unreported == ("request", "cache_read")
+    assert restored.tokens == TokenCount(response=5)
+
+
 @pytest.mark.parametrize("served", ["k3.1-pro-2026-11", ""])
 def test_a_reply_journals_the_model_that_served_it_and_resumes_with_it(
     tmp_path: Path,

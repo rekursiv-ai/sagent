@@ -31,27 +31,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Final, override
 
 import asyncio
-import hashlib
 import os
 import shutil
 import tempfile
 
 from treekle import ReadError, from_plain, json_dumps, json_loads, mutable
 
-from sagent.journal.types import (
-    AgentMessage,
-    AssistantMessage,
-    Attachment,
-    ContextClear,
-    SessionContext,
-    SessionRecord,
-    SystemMessage,
-    Thinking,
-    ToolCall,
-    ToolMessage,
-    UserMessage,
-    labeled_text,
-)
+from sagent.journal.types import AssistantMessage, Attachment, SessionRecord, ToolCall
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
     AuthError,
@@ -61,6 +47,16 @@ from sagent.model.exceptions import (
 )
 from sagent.model.types import Response, TextChunk
 from sagent.providers import google
+from sagent.providers.cli_conversation import (
+    Seen,
+    answer_held,
+    attachment_line,
+    heard,
+    prompt_line,
+    tool_digest,
+    transcript,
+    unseen,
+)
 from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.google import wire
 from sagent.providers.resources import SharedResources, cli_exit_message
@@ -271,14 +267,15 @@ class GoogleCLIModel(AsyncResource):
             (
                 *request.system,
                 *_described(request.tools),
-                *_transcript(request.records),
+                *transcript(request.records, cli="agy"),
             ),
         )
         return int(len(text) / self.capability.approx_chars_per_token)
 
     def attachment_tokens(self, attachment: Attachment) -> int:
         """Return the tokens of the line naming ``attachment``: ``agy`` sends text alone."""
-        return int(len(_named(attachment)) / self.capability.approx_chars_per_token)
+        line = attachment_line(attachment, cli="agy")
+        return int(len(line) / self.capability.approx_chars_per_token)
 
     async def stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
         """Yield the reply as it is written, then the finished ``Response``.
@@ -313,11 +310,11 @@ class GoogleCLIModel(AsyncResource):
         mount = await self._mounted()
         mount.offer(request.tools)
         # A process serves one system prompt, one tool set, one model and effort.
-        started_with = (*request.system, _digest(request.tools), self._model_id())
+        started_with = (*request.system, tool_digest(request.tools), self._model_id())
         turn = _Turn()
         try:
             agy = self._agy
-            unseen = (
+            added = (
                 agy.unseen(records, started_with=started_with)
                 if agy is not None
                 else None
@@ -325,19 +322,22 @@ class GoogleCLIModel(AsyncResource):
             # Read before answering, which empties it: answered calls continue
             # the turn in flight, and a new prompt would start another.
             continuing = agy is not None and bool(agy.held)
-            if (
-                agy is None
-                or unseen is None
-                or (not continuing and self._worn(agy))
-                or (continuing and not await agy.answer(unseen, mount=mount))
-            ):
+            if agy is None or added is None or (not continuing and self._worn(agy)):
                 agy = await self._start(request, started_with=started_with)
-            elif not continuing:
+            elif continuing:
+                agy.pending = (
+                    *agy.pending,
+                    *await answer_held(added, held=agy.held, mount=mount, cli="agy"),
+                )
+            else:
                 await agy.prompt(
                     "\n\n".join(
-                        line for record in unseen if (line := _prompt_line(record))
+                        line
+                        for record in (*agy.pending, *added)
+                        if (line := prompt_line(record, cli="agy"))
                     ),
                 )
+                agy.pending = ()
             async for chunk in agy.read(turn, mount=mount):
                 yield chunk
             response = turn.response(capability=self.capability)
@@ -384,7 +384,7 @@ class GoogleCLIModel(AsyncResource):
             quiet_sec=self.quiet_sec,
         )
         self.provider.started(self)
-        await self._agy.prompt("\n\n".join(_transcript(request.records)))
+        await self._agy.prompt("\n\n".join(transcript(request.records, cli="agy")))
         return self._agy
 
     def command(self, workdir: Path) -> list[str]:
@@ -451,7 +451,8 @@ class _Agy:
         self.home = home
         self._quiet_sec = quiet_sec
         self.started_with = started_with
-        self._seen: _Seen | None = None
+        self._seen: Seen | None = None
+        self.pending: tuple[SessionRecord, ...] = ()
         self._line: asyncio.Task[bytes] | None = None
         self._call: asyncio.Task[ToolCall] | None = None
         # What the stream in flight has cost so far. A step reports its own call
@@ -463,10 +464,10 @@ class _Agy:
         self._expecting = False
 
     @property
-    def seen(self) -> _Seen:
+    def seen(self) -> Seen:
         """Return what this process has heard and said, as of its last reply."""
         # A process that never replied is stopped, so none is asked this.
-        assert isinstance(self._seen, _Seen)
+        assert isinstance(self._seen, Seen)
         return self._seen
 
     @property
@@ -493,76 +494,12 @@ class _Agy:
           unseen: The records this process has not seen, or ``None``.
 
         """
-        if (
-            started_with != self.started_with
-            or tuple(records[: len(self.seen.records)]) != self.seen.records
-        ):
+        if started_with != self.started_with:
             return None
-        # Usage and settings records are ours alone; the model never sees them.
-        unseen = [
-            record
-            for record in records[len(self.seen.records) :]
-            if isinstance(
-                record,
-                (
-                    UserMessage,
-                    AgentMessage,
-                    SystemMessage,
-                    SessionContext,
-                    AssistantMessage,
-                    Thinking,
-                    ToolCall,
-                    ToolMessage,
-                    ContextClear,
-                ),
-            )
-        ]
-        if self.held:
-            answered = {
-                record.call_id for record in unseen if isinstance(record, ToolMessage)
-            }
-            # A note that arrives with the results waits for the next user line.
-            results = [
-                r for r in unseen if not isinstance(r, (SystemMessage, SessionContext))
-            ]
-            exact = len(answered) == len(results) and answered == {
-                c.call_id for c in self.held
-            }
-            return unseen if exact else None
-        if unseen and all(
-            isinstance(
-                record,
-                (UserMessage, AgentMessage, SystemMessage, SessionContext),
-            )
-            for record in unseen
-        ):
-            return unseen
-        return None
-
-    async def answer(
-        self,
-        results: Sequence[SessionRecord],
-        *,
-        mount: ToolMount,
-    ) -> bool:
-        """Hand each result to the call it answers.
-
-        Args:
-          results: The results of the calls this process holds.
-          mount: Where those calls wait.
-
-        Returns:
-          answered: ``False`` when a call is no longer waiting.
-
-        """
-        calls = {call.call_id: call for call in self.held}
-        try:
-            for result in results:
-                if isinstance(result, ToolMessage):
-                    await mount.answer(calls[result.call_id], result)
-        except TimeoutError:
-            return False
-        return True
+        added = unseen(records, seen=self.seen)
+        if added is None and self.pending and tuple(records) == self.seen.records:
+            return list[SessionRecord]()
+        return added
 
     async def prompt(self, text: str) -> None:
         """Start a turn.
@@ -634,13 +571,10 @@ class _Agy:
           context_tokens: About how many tokens that conversation fills.
 
         """
-        held = tuple(r for r in response.records if isinstance(r, ToolCall))
-        turns = self._seen.turns if self._seen is not None else 0
-        self._seen = _Seen(
-            records=(*records, *response.records),
-            held=held,
-            # A turn that stops at calls goes on in the next stream.
-            turns=turns if held else turns + 1,
+        self._seen = heard(
+            self._seen,
+            records,
+            response=response,
             context_tokens=context_tokens,
         )
 
@@ -707,21 +641,6 @@ class _Agy:
             return None
         turn.text.append(text)
         return TextChunk(text=text)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _Seen:
-    """What one ``agy`` has heard and said, as of its last reply."""
-
-    records: tuple[SessionRecord, ...]
-    held: tuple[ToolCall, ...]
-    """The calls the last reply made, which wait for results."""
-
-    turns: int
-    """Turns it finished."""
-
-    context_tokens: int
-    """About how many tokens the conversation it holds fills."""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -823,60 +742,6 @@ def _described(tools: Sequence[Tool]) -> list[str]:
         + json_dumps(mutable(tool.schema), separators=(",", ":"), ensure_ascii=False)
         for tool in tools
     ]
-
-
-def _transcript(records: Sequence[SessionRecord]) -> list[str]:
-    lines: list[str] = []
-    for record in records:
-        match record:
-            case ContextClear(summary=str() as summary, history=history):
-                lines.append(f"Summary of the conversation so far:\n{summary}")
-                lines.extend(_transcript(history))
-            case ContextClear(history=history):
-                lines.extend(_transcript(history))
-            # Labeled as a running process hears it (``_prompt_line``).
-            case (
-                UserMessage(content=str() as text) | AgentMessage(content=str() as text)
-            ) if text:
-                lines.append(f"User: {_prompt_line(record)}")
-            case SystemMessage() | SessionContext():
-                if note := _prompt_line(record):
-                    lines.append(note)
-            case AssistantMessage(content=str() as text) if text:
-                lines.append(f"Assistant: {text}")
-            case ToolCall(call_id=call_id, name=name, arguments=arguments):
-                # The id pairs the call with the result line that names it.
-                lines.append(
-                    f"Assistant called {name} as {call_id}: {json_dumps(mutable(arguments))}",
-                )
-            case ToolMessage():
-                lines.append(f"{record.call_id} returned: {record.text()}")
-            case _:
-                continue
-    return lines
-
-
-def _prompt_line(record: SessionRecord) -> str:
-    """Return what a new prompt carries for ``record``: words, or a reminder."""
-    if isinstance(record, UserMessage | AgentMessage):
-        return "\n".join(
-            [labeled_text(record), *(_named(a) for a in record.attachments)],
-        )
-    if isinstance(record, SystemMessage) and record.content is not None:
-        return f"<system-reminder>\n{record.content}\n</system-reminder>"
-    if isinstance(record, SessionContext) and record.text():
-        return f"<system-reminder>\n{record.text()}\n</system-reminder>"
-    return ""
-
-
-def _named(attachment: Attachment) -> str:
-    """Return the line that stands for ``attachment`` in what ``agy`` is sent."""
-    return f"[an {attachment.mime_descriptor} attachment, which agy cannot send]"
-
-
-def _digest(tools: Sequence[Tool]) -> str:
-    offered = [(tool.name, tool.description, mutable(tool.schema)) for tool in tools]
-    return hashlib.sha256(json_dumps(offered).encode()).hexdigest()
 
 
 def _failure(result: Mapping[str, object]) -> Exception:

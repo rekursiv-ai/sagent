@@ -717,6 +717,7 @@ class _CapabilityProfile:
     retries_internally: bool = False
     account_auth: bool = False
     keeps_user_turns_apart: bool = False
+    max_held_call_sec: float = math.inf
     service_tier: frozenset[ServiceTier] | None = None
     """Tiers offered; ``None`` offers every tier the row prices."""
 
@@ -884,6 +885,7 @@ def _model(
         retries_internally=row.retries_internally,
         account_auth=row.account_auth,
         keeps_user_turns_apart=row.keeps_user_turns_apart,
+        max_held_call_sec=row.max_held_call_sec,
         default=ModelSettings(
             thinking_effort=_lowest(
                 "thinking_effort",

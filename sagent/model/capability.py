@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, TypeAliasType, cast, get_args
 
+import math
+
 from sagent.model.context import ContextSize
 from sagent.model.cost import PriceCatalog, ServiceTier
 
@@ -234,6 +236,9 @@ class ModelCapability:
     account_auth: bool = False
     keeps_user_turns_apart: bool = False
     """Whether the API keeps adjacent user turns apart instead of joining them."""
+
+    max_held_call_sec: float = math.inf
+    """How long its transport holds one tool call; infinite when it has no limit."""
 
     def check(self, settings: ModelSettings) -> None:
         """Raise unless this model offers every choice in ``settings``, its size too.

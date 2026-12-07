@@ -50,6 +50,7 @@ from sagent.model.exceptions import ContextOverflowError, DisconnectedError
 from sagent.model.types import CallChunk
 from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
+from sagent.providers.cli_conversation import answer_held
 from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.login import Logins
 from sagent.providers.resources import SharedResources, cli_exit_message
@@ -359,25 +360,29 @@ class AnthropicCLIModel(AsyncResource):
             # Read before ``answer`` clears it: answered calls continue the
             # turn claude is in, and a user line written now would start another.
             held = claude.held if claude is not None else ()
-            if (
-                claude is None
-                or unseen is None
-                or (
-                    held
-                    and not await claude.answer(
-                        unseen,
-                        mount=mount,
-                        limits=self.capability.limits,
-                    )
-                )
-            ):
+            if claude is None or unseen is None:
                 claude = await self._start(
                     request,
                     command=command,
                     started_with=started_with,
                     env=env,
                 )
-            elif not held:
+            elif held:
+                await answer_held(
+                    [
+                        _shrunk(r, limits=self.capability.limits)
+                        if isinstance(r, ToolMessage)
+                        else r
+                        for r in unseen
+                    ],
+                    held=held,
+                    mount=mount,
+                    cli="claude",
+                )
+                claude.waiting += tuple(
+                    r for r in unseen if isinstance(r, (SystemMessage, SessionContext))
+                )
+            else:
                 told = (*claude.waiting, *unseen)
                 await claude.say(
                     _content(
@@ -622,40 +627,6 @@ class _Claude:
         ):
             return unseen
         return None
-
-    async def answer(
-        self,
-        results: Sequence[SessionRecord],
-        *,
-        mount: ToolMount,
-        limits: ModelLimits,
-    ) -> bool:
-        """Hand each result to the call it answers.
-
-        Args:
-          results: The results of the calls this process holds.
-          mount: Where those calls wait.
-          limits: The model's image limits, which each image is shrunk to.
-
-        Returns:
-          answered: ``False`` when a call never came, as for a tool it lacks.
-
-        """
-        calls = {call.call_id: call for call in self.held}
-        try:
-            for result in results:
-                if isinstance(result, ToolMessage):
-                    await mount.answer(
-                        calls[result.call_id],
-                        _shrunk(result, limits=limits),
-                    )
-        except TimeoutError:
-            return False  # A call the CLI never made, as for a tool it lacks.
-        # The calls stay held until ``saw`` records the turn they continue.
-        self.waiting += tuple(
-            r for r in results if isinstance(r, (SystemMessage, SessionContext))
-        )
-        return True
 
     async def say(self, content: list[dict[str, object]]) -> None:
         stdin = self.process.stdin

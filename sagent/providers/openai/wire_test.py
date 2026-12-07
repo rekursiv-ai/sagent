@@ -380,6 +380,20 @@ def _error(message: str, *, code: str = "", kind: str = "") -> dict[str, object]
         (400, _error("x", code="invalid_api_key"), AuthError),
         (0, _error("x", kind="authentication_error"), AuthError),
         (0, _error("x", kind="permission_error"), AuthError),
+        (400, {"__type": "ThrottlingException", "message": "Slow"}, RateLimitedError),
+        (
+            400,
+            {
+                "__type": "com.amazon.kiro.runtimeservice#ThrottlingException",
+                "message": "Slow",
+            },
+            RateLimitedError,
+        ),
+        (
+            400,
+            {"__type": "TooManyRequestsException", "message": "Slow"},
+            RateLimitedError,
+        ),
         (429, _error("Slow down"), RateLimitedError),
         (0, {"type": "error", "code": "rate_limit_exceeded"}, RateLimitedError),
         (0, _error("x", code="rate_limit"), RateLimitedError),
