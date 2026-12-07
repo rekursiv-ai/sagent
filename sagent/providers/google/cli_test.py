@@ -27,10 +27,8 @@ from sagent.journal.types import (
     AgentMessage,
     AssistantMessage,
     Attachment,
-    ContextClear,
     SessionContext,
     SystemMessage,
-    Thinking,
     ToolCall,
     ToolMessage,
     UncategorizedToolResult,
@@ -45,6 +43,12 @@ from sagent.model.exceptions import (
 )
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers import cli_login
+from sagent.providers.cli_conversation import (
+    answer_held,
+    prompt_line,
+    tool_digest,
+    transcript,
+)
 from sagent.providers.google import cli
 from sagent.providers.google.api import Google
 from sagent.providers.google.cli import GoogleCLI, GoogleCLIModel
@@ -56,7 +60,6 @@ if TYPE_CHECKING:
     from asyncio.subprocess import Process
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from sagent.journal.types import SessionRecord
     from sagent.model.capability import ThinkingEffort
     from sagent.providers.types import ToolMount
     from sagent.tools.types import ToolContext
@@ -412,23 +415,25 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     )
     addition = (result,) if held else (UserMessage(content="and now?"),)
     unseen = Mock(return_value=addition if eligible else None)
-    answered_call = AsyncMock(return_value=answered)
+    answered_call = AsyncMock(side_effect=None if answered else TimeoutError)
     prompted = AsyncMock()
     remembered = Mock()
     previous_read = Mock(side_effect=_reply)
     fresh_read = Mock(side_effect=_reply)
+    held_call = ToolCall(call_id="c1", name="Echo")
     old = Mock(
-        held=(ToolCall(call_id="c1", name="Echo"),) if held else (),
+        held=(held_call,) if held else (),
         unseen=unseen,
         answer=answered_call,
         prompt=prompted,
         read=previous_read,
         saw=remembered,
+        pending=(),
     )
     fresh_remembered = Mock()
     fresh = Mock(read=fresh_read, saw=fresh_remembered)
     offered = Mock()
-    mount = Mock(offer=offered)
+    mount = Mock(offer=offered, answer=answered_call)
     model = GoogleCLI(resources=Mock())["gemini-flash"]
     model._agy = old
     model._mount = mount
@@ -439,13 +444,21 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
         return fresh
 
     started = AsyncMock(side_effect=start)
+    stopped = AsyncMock()
     worn_out = Mock(return_value=worn)
     counted = AsyncMock(return_value=17)
     monkeypatch.setattr(model, "_start", started)
+    monkeypatch.setattr(model, "_stop", stopped)
     monkeypatch.setattr(model, "_worn", worn_out)
     monkeypatch.setattr(model, "count", counted)
     request = Request(records=(*_HELLO, *addition), tools=(_Echo(),))
 
+    if held and eligible and not answered:
+        with pytest.raises(RuntimeError, match="refusing to replay"):
+            _ = [event async for event in model._stream(request)]
+        started.assert_not_awaited()
+        stopped.assert_awaited_once_with()
+        return
     chunk, response = [event async for event in model._stream(request)]
 
     assert chunk == TextChunk(text="reply")
@@ -453,14 +466,14 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     assert response.records == (AssistantMessage(content="reply"),)
     assert response.tokens == TokenCount(request=15, response=2, cache_read=10)
     assert response.stop_reason == "end_turn"
-    identity = (cli._digest(request.tools), "gemini-3.8-flash-high")
+    identity = (tool_digest(request.tools), "gemini-3.8-flash-high")
     unseen.assert_called_once_with(request.records, started_with=identity)
     offered.assert_called_once_with(request.tools)
     assert started.await_args_list == (
         [call(request, started_with=identity)] if restart else []
     )
     assert answered_call.await_args_list == (
-        [call(addition, mount=mount)] if held and eligible else []
+        [call(held_call, result)] if held and eligible else []
     )
     assert prompted.await_args_list == (
         [call("and now?")] if not held and not restart else []
@@ -476,6 +489,36 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     expected = [call(request.records, response=response, context_tokens=17)]
     assert remembered.call_args_list == ([] if restart else expected)
     assert fresh_remembered.call_args_list == (expected if restart else [])
+
+
+@pytest.mark.asyncio
+async def test_a_note_with_a_held_result_joins_the_next_agy_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = GoogleCLI(resources=Mock())["gemini-flash"]
+    monkeypatch.setattr(model, "_worn", Mock(return_value=False))
+    held = ToolCall(call_id="c1", name="Echo")
+    note = SystemMessage(content="remember")
+    result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
+    prompted = AsyncMock()
+    session = Mock(
+        held=(held,),
+        unseen=Mock(side_effect=[[note, result], [UserMessage(content="next")]]),
+        prompt=prompted,
+        read=Mock(side_effect=_reply),
+        saw=Mock(),
+        pending=(),
+    )
+    model._agy = session
+    model._mount = Mock(offer=Mock(), answer=AsyncMock())
+
+    _ = [event async for event in model._stream(Request(records=_HELLO))]
+    session.held = ()
+    _ = [event async for event in model._stream(Request(records=_HELLO))]
+
+    prompted.assert_awaited_once_with(
+        "<system-reminder>\nremember\n</system-reminder>\n\nnext",
+    )
 
 
 @pytest.mark.asyncio
@@ -540,189 +583,22 @@ def test_another_system_prompt_cannot_reuse_the_conversation() -> None:
         ),
         context_tokens=0,
     )
+    assert agy.held == ()
     records = (*agy.seen.records, UserMessage(content="again"))
 
     assert agy.unseen(records, started_with=("A", "tools", "model")) == [
         UserMessage(content="again"),
     ]
     assert agy.unseen(records, started_with=("B", "tools", "model")) is None
-
-
-def test_a_fresh_agy_hears_the_whole_conversation_as_a_transcript() -> None:
-    records = (
-        ContextClear(summary="earlier", history=(UserMessage(content="before"),)),
-        ContextClear(history=(UserMessage(content="kept"),)),
-        AgentMessage(content="from a", sender="lead"),
-        AgentMessage(content="anon"),
-        Thinking(content="hmm"),
-        AssistantMessage(content="ok"),
-        ToolCall(call_id="c0", name="Echo", arguments={"text": "x"}),
-        ToolMessage(
-            call_id="c0",
-            state="done",
-            stdout=("x",),
-            result=UncategorizedToolResult(),
-        ),
-        SessionContext(),
-        SessionContext(cwd=Path("/w")),
-        UserMessage(content="go"),
-    )
-
-    assert "\n\n".join(cli._transcript(records)) == (
-        "Summary of the conversation so far:\nearlier\n\n"
-        "User: before\n\nUser: kept\n\nUser: [from lead]: from a\n\nUser: anon\n\n"
-        "Assistant: ok\n\n"
-        'Assistant called Echo as c0: {"text": "x"}\n\nc0 returned: x\n\n'
-        "<system-reminder>\nWorking directory: /w\n</system-reminder>\n\n"
-        "User: go"
-    )
-
-
-def test_the_next_turn_says_each_new_message_its_own_way() -> None:
-    records = (
-        AgentMessage(content="hi", sender="lead"),
-        AgentMessage(content="plain"),
-        SessionContext(),
-        SessionContext(cwd=Path("/w")),
-        UserMessage(content="go"),
-    )
-
-    assert [cli._prompt_line(record) for record in records] == [
-        "[from lead]: hi",
-        "plain",
-        "",
-        "<system-reminder>\nWorking directory: /w\n</system-reminder>",
-        "go",
-    ]
-    agy = cli._Agy(
-        cast("Process", object()),
-        home=Path("/nowhere"),
-        started_with=(),
-        quiet_sec=1.0,
-    )
-    agy.saw(
-        _HELLO,
-        response=Response(
-            records=(AssistantMessage(content="one"),),
-            stop_reason="end_turn",
-        ),
-        context_tokens=0,
-    )
-    assert agy.unseen((*agy.seen.records, *records), started_with=()) == list(records)
-
-
-def test_a_history_it_never_said_cannot_reuse_the_conversation() -> None:
-    """Only results it waits for, or new user lines, go to a running ``agy``."""
-    agy = cli._Agy(
-        Mock(),
-        home=Path("/nowhere"),
-        started_with=(),
-        quiet_sec=GoogleCLIModel.quiet_sec,
-    )
-    agy.saw(
-        _HELLO,
-        response=Response(
-            records=(AssistantMessage(content="one"),),
-            stop_reason="end_turn",
-        ),
-        context_tokens=0,
-    )
-    records = (
-        *agy.seen.records,
-        AssistantMessage(content="put in"),
-        UserMessage(content="again"),
-    )
-
-    assert agy.unseen(records, started_with=()) is None
-
-
-@pytest.mark.parametrize(
-    ("additions", "accepted"),
-    [
-        (
-            (
-                ToolMessage(
-                    call_id="c1",
-                    state="done",
-                    stdout=("x",),
-                    result=UncategorizedToolResult(),
-                ),
-            ),
-            True,
-        ),
-        (
-            (
-                SystemMessage(content="note"),
-                ToolMessage(
-                    call_id="c1",
-                    state="done",
-                    stdout=("x",),
-                    result=UncategorizedToolResult(),
-                ),
-                SessionContext(cwd=Path("/work")),
-            ),
-            True,
-        ),
-        (
-            (
-                ToolMessage(
-                    call_id="wrong",
-                    state="done",
-                    result=UncategorizedToolResult(),
-                ),
-            ),
-            False,
-        ),
-        ((), False),
-        (
-            (
-                ToolMessage(
-                    call_id="c1",
-                    state="done",
-                    result=UncategorizedToolResult(),
-                ),
-                ToolMessage(
-                    call_id="c1",
-                    state="done",
-                    result=UncategorizedToolResult(),
-                ),
-            ),
-            False,
-        ),
-        (
-            (
-                ToolMessage(
-                    call_id="c1",
-                    state="done",
-                    result=UncategorizedToolResult(),
-                ),
-                UserMessage(content="and this"),
-            ),
-            False,
-        ),
-    ],
-    ids=["exact", "notes", "wrong-call", "missing", "duplicate", "new-message"],
-)
-def test_a_held_turn_accepts_only_its_exact_results_and_notes(
-    additions: tuple[SessionRecord, ...],
-    accepted: bool,
-) -> None:
-    agy = cli._Agy(
-        Mock(),
-        home=Path("/nowhere"),
-        started_with=(),
-        quiet_sec=GoogleCLIModel.quiet_sec,
-    )
-    agy.saw(
-        _HELLO,
-        response=Response(
-            records=(ToolCall(call_id="c1", name="Echo"),),
-            stop_reason="tool_use",
-        ),
-        context_tokens=0,
-    )
-    assert agy.unseen((*agy.seen.records, *additions), started_with=()) == (
-        list(additions) if accepted else None
+    assert agy.unseen(agy.seen.records, started_with=("A", "tools", "model")) is None
+    agy.pending = (SystemMessage(content="remember"),)
+    assert agy.unseen(agy.seen.records, started_with=("A", "tools", "model")) == []
+    assert (
+        agy.unseen(
+            (UserMessage(content="rewritten"),),
+            started_with=("A", "tools", "model"),
+        )
+        is None
     )
 
 
@@ -748,13 +624,13 @@ def test_an_image_is_named_not_sent() -> None:
     person = UserMessage(content="look", attachments=(image,))
     signed = AgentMessage(sender="lead", content="see", attachments=(image,))
     unsigned = AgentMessage(content="here", attachments=(image,))
-    assert cli._transcript((person, signed, unsigned)) == [
+    assert transcript((person, signed, unsigned), cli="agy") == [
         f"User: look\n{named}",
         f"User: [from lead]: see\n{named}",
         f"User: here\n{named}",
     ]
     # A line to a running ``agy`` names it too, whoever sent the line.
-    assert [cli._prompt_line(line) for line in (person, signed, unsigned)] == [
+    assert [prompt_line(line, cli="agy") for line in (person, signed, unsigned)] == [
         f"look\n{named}",
         f"[from lead]: see\n{named}",
         f"here\n{named}",
@@ -886,7 +762,7 @@ async def test_stream_forwards_pacing_and_stops_a_failed_or_cancelled_turn(
     stopped.assert_awaited_once_with()
     started.assert_awaited_once_with(
         request,
-        started_with=("rules", cli._digest(request.tools), "gemini-3.8-flash-high"),
+        started_with=("rules", tool_digest(request.tools), "gemini-3.8-flash-high"),
     )
     offered.assert_called_once_with(request.tools)
     mounted.assert_awaited_once_with()
@@ -1018,26 +894,29 @@ async def test_answer_forwards_only_results_in_record_order(late: bool) -> None:
     )
     answered = AsyncMock(side_effect=TimeoutError if late else None)
 
-    assert await agy.answer(
+    if late:
+        with pytest.raises(RuntimeError, match="refusing to replay"):
+            await answer_held(
+                (first_result,),
+                held=(first, second),
+                mount=Mock(answer=answered),
+                cli="agy",
+            )
+        return
+    await answer_held(
         (
             SystemMessage(content="note"),
             second_result,
             SessionContext(cwd=Path("/work")),
             first_result,
         ),
+        held=(first, second),
         mount=Mock(answer=answered),
-    ) is (not late)
+        cli="agy",
+    )
 
     expected = [call(second, second_result), call(first, first_result)]
     assert answered.await_args_list == (expected[:1] if late else expected)
-
-
-def test_a_tool_schema_changes_the_session_identity() -> None:
-    original = _Echo()
-    wider = _Echo(schema=MappingProxyType({"type": "object"}))
-
-    assert cli._digest((original,)) == cli._digest((_Echo(),))
-    assert cli._digest((original,)) != cli._digest((wider,))
 
 
 @pytest.mark.asyncio
@@ -1274,37 +1153,6 @@ def test_a_tool_schema_keeps_its_characters(tmp_path: Path) -> None:
     assert 'Input schema: {"title":"café"}' in agent.read_text()
 
 
-@pytest.mark.parametrize(
-    ("record", "prompt_line"),
-    [
-        (
-            UserMessage(
-                attachments=(Attachment(mime_descriptor="image/png", data=b""),),
-            ),
-            "\n[an image/png attachment, which agy cannot send]",
-        ),
-        (AgentMessage(sender="lead"), "[from lead]: "),
-        (AgentMessage(), ""),
-    ],
-)
-def test_a_message_with_no_words_says_none(
-    record: UserMessage,
-    prompt_line: str,
-) -> None:
-    assert cli._prompt_line(record) == prompt_line
-
-
-def test_a_person_who_is_not_the_session_s_user_is_named_as_an_agent_is() -> None:
-    bob = UserMessage(sender="bob", content="hi")
-
-    assert cli._prompt_line(bob) == "[from user bob]: hi"
-    # A fresh process hears the line as a running one does: one label, one way.
-    assert cli._transcript((bob, UserMessage(content="mine"))) == [
-        "User: [from user bob]: hi",
-        "User: mine",
-    ]
-
-
 @pytest.mark.asyncio
 async def test_a_request_counts_as_its_parts_joined() -> None:
     model = GoogleCLI()["gemini-flash"]
@@ -1379,6 +1227,17 @@ def test_an_attachment_costs_only_the_line_naming_it() -> None:
     assert model.attachment_tokens(picture) == int(
         len(named) / model.capability.approx_chars_per_token,
     )
+
+
+def test_attachment_tokens_uses_agy_for_the_placeholder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    picture = Attachment(mime_descriptor="image/png", data=b"not sent")
+    line = Mock(return_value="x")
+    monkeypatch.setattr(cli, "attachment_line", line)
+    model = GoogleCLI()["gemini-flash"]
+    assert model.attachment_tokens(picture) == 0
+    line.assert_called_once_with(picture, cli="agy")
 
 
 @pytest.mark.asyncio

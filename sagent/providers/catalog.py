@@ -25,6 +25,8 @@ import re
 
 from sagent.model.capability import ModelCapability, ModelSettingName, ModelSettings
 from sagent.model.exceptions import UnknownModelError, UnknownProviderError
+from sagent.providers.amazon.api import Amazon
+from sagent.providers.amazon.cli import KiroCLI
 from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.anthropic.cli import AnthropicCLI
 from sagent.providers.azure.api import Azure
@@ -122,6 +124,8 @@ def listings() -> tuple[Listed, ...]:
         OpenAISub,
         Google,
         GoogleCLI,
+        Amazon,
+        KiroCLI,
         DashScope,
         MiniMax,
         Moonshot,

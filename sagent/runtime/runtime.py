@@ -1743,6 +1743,7 @@ class Runtime:
         next_wake = schedule.delay_sec_until_next_wake(
             now - watch.started,
             cache_left_sec=cache_left,
+            call_left_sec=self._held_call_left_sec(watch, now),
         )
         forced = next_wake.fires_even_without_new_output
         watch.cached = (
@@ -1771,6 +1772,10 @@ class Runtime:
     def _cache_bound(self, watch: _Watch, now: float) -> float:
         """Return how long a wake of ``watch``'s call may wait for the prompt cache's sake."""
         return math.inf if watch.every_sec is not None else self._cache_left(now)
+
+    def _held_call_left_sec(self, watch: _Watch, now: float) -> float:
+        """Return how long the model's transport still holds ``watch``'s call."""
+        return self.model.capability.max_held_call_sec - (now - watch.started)
 
     # Past its lifetime the cache is cold already, and no wake can keep it.
     def _cache_left(self, now: float) -> float:

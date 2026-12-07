@@ -478,13 +478,37 @@ def test_the_tokens_split_the_cached_prompt_from_the_uncached() -> None:
         "output_tokens": 50,
     }
     reader.feed(_completed(usage=usage))
-    tokens = reader.response().tokens
-    assert tokens == TokenCount(
+    response = reader.response()
+    assert response.tokens == TokenCount(
         request=100,
         response=50,
         cache_write=300,
         cache_read=600,
     )
+    assert response.unreported == ("cache_write_1h",)
+
+
+def test_kiro_usage_aliases_and_the_served_model_are_read() -> None:
+    reader = _reader()
+    reader.feed(
+        _completed(
+            model="amazon-ergo",
+            usage={
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "input_token_details": {"cache_read": 4, "cache_creation": 1},
+            },
+        ),
+    )
+    response = reader.response()
+    assert response.tokens == TokenCount(
+        request=5,
+        response=2,
+        cache_write=1,
+        cache_read=4,
+    )
+    assert response.model == "amazon-ergo"
+    assert response.unreported == ("cache_write_1h",)
 
 
 @pytest.mark.parametrize(
@@ -718,11 +742,61 @@ def test_reasoning_with_a_summary_alone_is_kept() -> None:
     assert reader.response().records == (Thinking(summary="Why.", reasoning_id="rs"),)
 
 
-def test_a_reply_that_reports_no_usage_used_nothing() -> None:
+@pytest.mark.parametrize(
+    "usage",
+    [None, {"kiro:credits": {"value": 0.125, "unit": "credit"}}],
+    ids=["absent", "credits-only"],
+)
+def test_a_reply_without_token_usage_used_nothing(
+    usage: dict[str, object] | None,
+) -> None:
     reader = _reader()
-    reader.feed(_completed())
+    reader.feed(_completed(usage=usage))
 
-    assert reader.response().tokens == TokenCount()
+    response = reader.response()
+    assert response.tokens == TokenCount()
+    assert response.unreported == (
+        "request",
+        "response",
+        "cache_write",
+        "cache_write_1h",
+        "cache_read",
+    )
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (
+            {"input_tokens": 5},
+            ("response", "cache_write", "cache_write_1h", "cache_read"),
+        ),
+        (
+            {"output_tokens": 2},
+            ("request", "cache_write", "cache_write_1h", "cache_read"),
+        ),
+        (
+            {"input_tokens": 5, "output_tokens": 2},
+            ("cache_write", "cache_write_1h", "cache_read"),
+        ),
+        (
+            {
+                "input_tokens": 5,
+                "output_tokens": 2,
+                "input_token_details": {"cache_read": 0},
+            },
+            ("cache_write", "cache_write_1h"),
+        ),
+    ],
+)
+def test_each_token_meter_the_provider_omitted_is_unreported(
+    usage: dict[str, object],
+    expected: tuple[str, ...],
+) -> None:
+    reader = _reader()
+    reader.feed(_completed(usage=usage))
+
+    assert reader.response().unreported == expected
 
 
 def test_each_delta_names_the_record_its_item_becomes() -> None:

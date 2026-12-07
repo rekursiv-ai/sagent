@@ -170,6 +170,10 @@ class Response:
     """The model the server says served the reply where the reader captures it;
     ``""`` when unavailable. The model asked for may differ: a router picks its own."""
 
+    unreported: tuple[str, ...] = ()
+    """The ``tokens`` meters the provider did not report, as ``TokenCount`` names
+    them; each reads ``0`` in ``tokens`` but is unknown, not measured."""
+
     measurement: RequestMeasurement | None = field(default=None, compare=False)
     """The exact request's measured prompt, captured by the caller before streaming."""
 
