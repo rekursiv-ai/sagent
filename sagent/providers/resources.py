@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from asyncio.subprocess import Process
     from collections.abc import Mapping, Sequence
 
+    import ssl
+
     from wesearch.fetch.gate import Gate
 
     import httpx2
@@ -192,6 +194,7 @@ class SharedResources(AsyncResource):
     def __init__(self) -> None:
         self.gate: Gate = FileGate()
         self._http: httpx2.AsyncClient | None = None
+        self._http_contexts: dict[ssl.SSLContext, httpx2.AsyncClient] = {}
         self._pools: dict[str, SubprocessPool] = {}
         self._tool_server: McpToolServer | None = None
 
@@ -203,6 +206,26 @@ class SharedResources(AsyncResource):
             # timeout is the stream's idle allowance, not the turn's length.
             self._http = httpx2.AsyncClient(timeout=httpx2.Timeout(600.0, connect=30.0))
         return self._http
+
+    def http_with_context(self, context: ssl.SSLContext | None) -> httpx2.AsyncClient:
+        """Return the shared client for one TLS context, opened on first use.
+
+        Args:
+          context: The TLS options to use; ``None`` selects the default client.
+
+        Returns:
+          client: The same client on every call with that context, closed here.
+
+        """
+        if context is None:
+            return self.http
+        client = self._http_contexts.get(context)
+        if client is None:
+            client = self._http_contexts[context] = httpx2.AsyncClient(
+                timeout=httpx2.Timeout(600.0, connect=30.0),
+                verify=context,
+            )
+        return client
 
     def process_pool(self, name: str) -> SubprocessPool:
         """Return the pool of processes named ``name``."""
@@ -224,8 +247,14 @@ class SharedResources(AsyncResource):
         self._pools = {}
         tool_server, self._tool_server = self._tool_server, None
         http, self._http = self._http, None
+        contexts: dict[ssl.SSLContext, httpx2.AsyncClient] = self._http_contexts
+        self._http_contexts = {}
         await close_all(
-            [*pools.values(), *(c for c in (tool_server, http) if c is not None)],
+            [
+                *pools.values(),
+                *contexts.values(),
+                *(c for c in (tool_server, http) if c is not None),
+            ],
         )
 
 

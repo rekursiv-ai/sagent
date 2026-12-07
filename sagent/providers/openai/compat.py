@@ -38,6 +38,8 @@ from sagent.types import AsyncResource
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping
 
+    import ssl
+
     import httpx2
 
     from sagent.journal.types import Attachment
@@ -134,6 +136,18 @@ class OpenAICompatible(HasModels, AsyncResource):
     def resources(self) -> ProviderResources:
         """Return what this provider shares with others."""
         return self._resources
+
+    @property
+    def http(self) -> httpx2.AsyncClient:
+        """Return the shared client for this provider's TLS options."""
+        context = self.ssl_context()
+        if context is None or not isinstance(self.resources, SharedResources):
+            return self.resources.http
+        return self.resources.http_with_context(context)
+
+    def ssl_context(self) -> ssl.SSLContext | None:
+        """Return custom TLS options, or ``None`` for the shared default."""
+        return None
 
     @property
     def usage(self) -> tuple[UsageWindow, ...]:
@@ -297,8 +311,11 @@ class OpenAICompatible(HasModels, AsyncResource):
         # the account they name, and a login lent anew for each ask would lend twice.
         first = [await self.credentials()]
         gate, key = self.resources.gate, self.gate_key(model, credentials=first[0])
+        attempt_number = 0
 
         async def attempt() -> AsyncIterator[dict[str, object]]:
+            nonlocal attempt_number
+            attempt_number += 1
             async with (
                 self._reply(
                     self.path,
@@ -308,6 +325,7 @@ class OpenAICompatible(HasModels, AsyncResource):
                         "accept": "text/event-stream",  # pragma: no mutate -- HTTP ignores case.
                     },
                     credentials=first.pop() if first else None,
+                    attempt=attempt_number,
                 ) as response
             ):
                 await observed(gate, key, wire.rate_limits(response.headers))
@@ -323,6 +341,34 @@ class OpenAICompatible(HasModels, AsyncResource):
             recheck_quota=recheck_quota,
         ):
             yield event
+
+    def outgoing(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+        headers: Mapping[str, str],
+        attempt: int = 1,
+    ) -> httpx2.Request:
+        """Return one POST ready for this provider's shared client.
+
+        Args:
+          url: Where the request goes.
+          body: The JSON posted.
+          headers: Credentials and other headers.
+          attempt: The one-based attempt number.
+
+        Returns:
+          request: The POST with the default JSON content type.
+
+        """
+        del attempt
+        return self.http.build_request(
+            "POST",
+            url,
+            content=json_dumps(body),
+            headers=headers,
+        )
 
     async def reply(
         self,
@@ -344,6 +390,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         body: Mapping[str, object],
         headers: Mapping[str, str],
         credentials: Mapping[str, str] | None = None,
+        attempt: int = 1,
     ) -> AsyncGenerator[httpx2.Response]:
         """Open the reply to ``body``, renewing the login once on a 401."""
         renewable = True
@@ -351,11 +398,21 @@ class OpenAICompatible(HasModels, AsyncResource):
             while True:
                 sent = await self.credentials() if credentials is None else credentials
                 credentials = None
-                async with self.resources.http.stream(
-                    "POST",
-                    f"{(await self.endpoint()).rstrip('/')}{path}",
-                    content=json_dumps(body),
-                    headers={**sent, **headers, "content-type": "application/json"},
+                url = f"{(await self.endpoint()).rstrip('/')}{path}"
+                async with contextlib.aclosing(
+                    await self.http.send(
+                        self.outgoing(
+                            url,
+                            body=body,
+                            headers={
+                                **sent,
+                                **headers,
+                                "content-type": "application/json",
+                            },
+                            attempt=attempt,
+                        ),
+                        stream=True,
+                    ),
                 ) as response:
                     self._usage = wire.rate_limits(response.headers) or self._usage
                     self.answered(headers, response.headers)

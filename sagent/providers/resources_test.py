@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, call
 
 import asyncio
+import ssl
 
 import httpx2
 import pytest
@@ -345,6 +346,30 @@ async def test_closing_continues_after_a_process_has_already_gone(
     assert released.await_count == 2
     assert {args.args[0] for args in released.await_args_list} == {first, second}
     assert pool._live == set()
+
+
+@pytest.mark.asyncio
+async def test_http_with_context_reuses_and_closes_each_tls_variant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default_close, variant_close = AsyncMock(), AsyncMock()
+    default, variant = Mock(aclose=default_close), Mock(aclose=variant_close)
+    clients = Mock(side_effect=[default, variant])
+    monkeypatch.setattr(httpx2, "AsyncClient", clients)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    shared = SharedResources()
+
+    assert shared.http_with_context(None) is default
+    assert shared.http_with_context(context) is variant
+    assert shared.http_with_context(context) is variant
+    await shared.aclose()
+
+    assert clients.call_args_list == [
+        call(timeout=httpx2.Timeout(600.0, connect=30.0)),
+        call(timeout=httpx2.Timeout(600.0, connect=30.0), verify=context),
+    ]
+    variant_close.assert_awaited_once_with()
+    default_close.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, override
+from unittest.mock import Mock
+
+import ssl
 
 from treekle import ReadError, json_dumps, json_loads
 
@@ -30,7 +33,7 @@ from sagent.providers.openai.compat import (
 from sagent.providers.resources import SharedResources
 from sagent.providers.table import ModelTable
 from sagent.providers.testing import paused_backoff
-from sagent.providers.types import UsageWindow
+from sagent.providers.types import ProviderResources, UsageWindow
 
 
 if TYPE_CHECKING:
@@ -229,6 +232,32 @@ class _ResponsesVendor(ResponsesCompatible):
     url: ClassVar[str] = "https://api.vendor.test/v1"
     key_variable: ClassVar[str] = "VENDOR_API_KEY"
     temperature: ClassVar[float | None] = 0.5
+
+
+def test_http_falls_back_to_a_resources_client_without_tls_variants() -> None:
+    resources = Mock(spec=ProviderResources)
+    client = httpx2.AsyncClient()
+    resources.http = client
+    vendor = _Vendor(resources=resources)
+
+    assert vendor.http is client
+    assert vendor.ssl_context() is None
+
+
+def test_http_uses_the_shared_variant_for_a_custom_tls_context() -> None:
+    class Custom(_Vendor):
+        @override
+        def ssl_context(self) -> ssl.SSLContext:
+            return self._context
+
+        def __init__(self, *, resources: SharedResources) -> None:
+            super().__init__(resources=resources)
+            self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    shared = SharedResources()
+    vendor = Custom(resources=shared)
+
+    assert vendor.http is shared.http_with_context(vendor.ssl_context())
 
 
 def test_a_responses_vendor_speaks_the_responses_protocol() -> None:

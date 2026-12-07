@@ -560,7 +560,7 @@ async def test_kiro_runs_as_our_agent_in_a_home_of_its_own(
     (work / "settings").mkdir(parents=True)
     (work / "agents").mkdir()
     (work / "identities").mkdir()
-    signed_in = work / "xdg-data" / "kiro-cli" / "data.sqlite3"
+    signed_in = work / ".local/share" / "kiro-cli" / "data.sqlite3"
     signed_in.parent.mkdir(parents=True)
     signed_in.write_text("login")
     (signed_in.parent / "bun").mkdir()
@@ -789,8 +789,24 @@ def test_a_named_account_signs_in_beside_its_kiro_home(
     work = KiroCLI(account="rekursiv")
     assert work.kiro_home == tmp_path / ".kiro-rekursiv"
     assert work.signed_in == (
-        tmp_path / ".kiro-rekursiv" / "xdg-data" / "kiro-cli" / "data.sqlite3"
+        tmp_path / ".kiro-rekursiv" / ".local/share" / "kiro-cli" / "data.sqlite3"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("headless", [False, True])
+async def test_login_delegates_to_the_shared_account_store(
+    monkeypatch: pytest.MonkeyPatch,
+    headless: bool,
+) -> None:
+    signed = AsyncMock()
+    monkeypatch.setattr("sagent.providers.amazon.cli.kiro_login.sign_in", signed)
+    provider = KiroCLI(account="work")
+    if headless:
+        await provider.login(headless=True)
+    else:
+        await provider.login()
+    signed.assert_awaited_once_with("work", headless=headless)
 
 
 @pytest.mark.asyncio
