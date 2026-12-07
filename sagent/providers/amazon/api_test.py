@@ -54,6 +54,9 @@ async def test_the_api_provider_serves_ergo_from_its_catalog(
     assert await provider.credentials() == {"authorization": "Bearer test-key"}
     monkeypatch.setenv("AMAZON_BASE_URL", "http://loopback/v1")
     assert await Amazon().endpoint() == "http://loopback/v1"
+    monkeypatch.setenv("AMAZON_BASE_URL", "")
+    provider._region = "eu-central-1"
+    assert await provider.endpoint() == "https://runtime.eu-central-1.kiro.dev/v1"
 
 
 def test_encode_sends_only_the_measured_kiro_request_fields() -> None:

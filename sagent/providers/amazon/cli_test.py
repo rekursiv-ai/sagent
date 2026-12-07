@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, Mock, call
 import asyncio
 import os
 import stat
-import subprocess
 import tempfile
 import time
 
@@ -42,7 +41,7 @@ from sagent.model.types import Request, Response, TextChunk
 from sagent.providers.amazon import cli
 from sagent.providers.amazon.cli import KiroCLI, KiroCLIModel
 from sagent.providers.catalog import ModelCatalog
-from sagent.providers.cli_conversation import answer_held, tool_digest
+from sagent.providers.cli_conversation import Turn, answer_held, tool_digest
 from sagent.providers.resources import SharedResources
 from sagent.runtime import runtime
 from sagent.tools.display import ToolDisplay
@@ -145,8 +144,8 @@ async def _turn(
     session: cli._Kiro,
     *,
     mount: object = None,
-) -> tuple[list[TextChunk], cli._Turn]:
-    turn = cli._Turn()
+) -> tuple[list[TextChunk], Turn]:
+    turn = Turn()
     chunks = [
         c async for c in session.read(turn, mount=cast("ToolMount", mount or Mock()))
     ]
@@ -256,7 +255,7 @@ async def test_a_call_holds_the_turn_until_its_result_continues_it(
         _text("calling"),
         _update("tool_call", toolCallId="t1", status="pending", title="Echo"),
     )
-    turn = cli._Turn()
+    turn = Turn()
     stream = session.read(turn, mount=mount)
     assert await anext(stream) == TextChunk(text="calling")
     calls.put_nowait(call)
@@ -627,7 +626,7 @@ async def test_kiro_runs_as_our_agent_in_a_home_of_its_own(
         assert env["KIRO_HOME"] == str(home / ".kiro")
         # The sign-in lives under XDG_DATA_HOME, not KIRO_HOME (measured, 3.8.2).
         assert env["XDG_DATA_HOME"] == str(home / ".local" / "share")
-        # One extracted runtime, shared and warmed outside any timed turn.
+        # One extracted runtime, shared across turns.
         assert env["KIRO_RUNTIME_DIR"] == str(cache_dir() / "kiro-cli")
         assert acquired.await_args.kwargs["prestart"] is False
         assert (session.session_id, session.served) == ("s9", "ergo-served")
@@ -728,59 +727,6 @@ def test_a_home_with_no_login_links_none(
     assert not (home / ".local").exists()
 
 
-def test_a_warm_up_waits_thirty_seconds_and_never_raises_on_exit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ran = Mock(return_value=subprocess.CompletedProcess(["kiro-cli"], 3))
-    monkeypatch.setattr(subprocess, "run", ran)
-    _ = cli.kiro_warm(tmp_path)
-    assert ran.call_args is not None
-    assert ran.call_args.kwargs["timeout"] == 30.0
-    assert ran.call_args.kwargs["check"] is False
-
-
-def test_a_warm_up_stops_a_server_that_outstays_its_time(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    script = tmp_path / "bin" / "kiro-cli"
-    script.parent.mkdir()
-    script.write_text("#!/bin/sh\nexec sleep 5\n")
-    script.chmod(0o700)
-    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
-    assert 0.05 <= cli.kiro_warm(tmp_path / "runtime", timeout_sec=0.05) < 2.0
-
-
-def test_a_warm_up_sends_only_initialize_with_the_runtime_dir_set(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capfd: pytest.CaptureFixture[str],
-) -> None:
-    """Measured on 3.8.2: an ACP initialize extracts the runtime; --version does not."""
-    said = tmp_path / "said"
-    script = tmp_path / "bin" / "kiro-cli"
-    script.parent.mkdir()
-    script.write_text(
-        f'#!/bin/sh\necho "$*|$KIRO_RUNTIME_DIR" > {said}\ncat >> {said}\n'
-        # A failed or chatty server warms all the same, and says nothing here.
-        "echo noise\necho noise >&2\nexit 3\n",
-    )
-    script.chmod(0o700)
-    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
-    runtime = tmp_path / "runtime"
-    assert 0.0 <= cli.kiro_warm(runtime) < 5.0
-    assert capfd.readouterr() == ("", "")
-    first, sent = said.read_text().splitlines()
-    assert first == f"acp|{runtime}"
-    assert json_loads(sent) == {
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "initialize",
-        "params": {"protocolVersion": 1, "clientCapabilities": {}},
-    }
-
-
 def test_a_named_account_signs_in_beside_its_kiro_home(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -819,7 +765,7 @@ async def test_stream_is_paced_by_its_login_and_stops_a_failed_turn(
     account: str | None,
     key: str,
 ) -> None:
-    async def read(turn: cli._Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+    async def read(turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
         del turn, mount
         yield TextChunk(text="partial")
         raise RateLimitedError("slow")
@@ -882,7 +828,7 @@ async def test_stream_reuses_only_a_session_that_can_continue(
         pending=(),
     )
     fresh = Mock(read=Mock(side_effect=_reply), saw=fresh_saw)
-    model._kiro = old
+    model._session = old
     started = AsyncMock(return_value=fresh)
     monkeypatch.setattr(model, "_start", started)
     monkeypatch.setattr(model, "_worn", Mock(return_value=worn))
@@ -916,7 +862,7 @@ async def test_a_held_result_continues_the_same_kiro_process(
         saw=saw,
         pending=(),
     )
-    model._kiro = session
+    model._session = session
     model._mount = mount
     started = AsyncMock()
     monkeypatch.setattr(model, "_start", started)
@@ -948,7 +894,7 @@ async def test_a_note_with_a_held_result_joins_the_next_kiro_prompt(
         saw=Mock(),
         pending=(),
     )
-    model._kiro = session
+    model._session = session
     model._mount = Mock(offer=Mock(), answer=AsyncMock())
 
     _ = [event async for event in model._stream(Request(records=_HELLO))]
@@ -1082,7 +1028,7 @@ async def test_stopping_tolerates_a_home_already_gone(tmp_path: Path) -> None:
         resources=Mock(process_pool=Mock(return_value=Mock(release=released))),
     )["ergo-1.0"]
     process = _process(stdin=_Pipe(), stdout=asyncio.StreamReader())
-    model._kiro = cli._Kiro(
+    model._session = cli._Kiro(
         process,
         home=tmp_path / "already-gone",
         started_with=(),
@@ -1090,7 +1036,7 @@ async def test_stopping_tolerates_a_home_already_gone(tmp_path: Path) -> None:
     )
     await model._stop()
     released.assert_awaited_once_with(process)
-    assert model._kiro is None
+    assert model._session is None
 
 
 @pytest.mark.asyncio
@@ -1220,7 +1166,7 @@ async def test_a_provider_closes_only_resources_it_made(
     assert closed.await_count == int(owned)
 
 
-async def _reply(turn: cli._Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+async def _reply(turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
     del mount
     turn.text.append("reply")
     turn.tokens = TokenCount(request=1)

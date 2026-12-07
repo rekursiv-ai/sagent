@@ -24,8 +24,6 @@ Typical usage example:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Final, override
@@ -37,25 +35,18 @@ import tempfile
 
 from treekle import ReadError, from_plain, json_dumps, json_loads, mutable
 
-from sagent.journal.types import AssistantMessage, Attachment, SessionRecord, ToolCall
+from sagent.journal.types import Attachment, ToolCall
 from sagent.model.cost import TokenCount
-from sagent.model.exceptions import (
-    AuthError,
-    DisconnectedError,
-    RateLimitedError,
-    RefusedError,
-)
+from sagent.model.exceptions import AuthError, RateLimitedError, RefusedError
 from sagent.model.types import Response, TextChunk
 from sagent.providers import google
 from sagent.providers.cli_conversation import (
-    Seen,
-    answer_held,
+    Conversation,
+    ConversationModel,
+    Turn,
     attachment_line,
-    heard,
-    prompt_line,
     tool_digest,
     transcript,
-    unseen,
 )
 from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.google import wire
@@ -70,7 +61,6 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from types import ModuleType
 
-    from sagent.model.capability import ModelCapability, ModelSettings
     from sagent.model.types import Request
     from sagent.providers.types import ProviderResources, ToolMount, UsageWindow
     from sagent.tools.types import Tool
@@ -199,59 +189,12 @@ class GoogleCLI(HasModels, AsyncResource):
         self._started.add(model)
 
 
-class GoogleCLIModel(AsyncResource):
+class GoogleCLIModel(ConversationModel[GoogleCLI]):
     """One Gemini model, reached through one running ``agy`` at a time."""
 
-    respawn_turns: ClassVar[int] = 100
-    """Turns one ``agy`` serves before a fresh one replaces it."""
-
-    respawn_fraction: ClassVar[float] = 0.5
-    """Share of the window a conversation may fill before ``agy`` is replaced."""
-
-    quiet_sec: ClassVar[float] = 600.0
-    """How long ``agy`` may say nothing before the turn counts as dropped."""
-
-    def __init__(
-        self,
-        *,
-        provider: GoogleCLI,
-        capability: ModelCapability,
-        settings: ModelSettings,
-    ) -> None:
-        self._provider = provider
-        self._capability = capability
-        self._settings = settings
-        self._mount: ToolMount | None = None
-        self._agy: _Agy | None = None
-
-    @property
-    def provider(self) -> GoogleCLI:
-        """Return the provider serving this model."""
-        return self._provider
-
-    @property
-    def capability(self) -> ModelCapability:
-        """Return every setting this model offers."""
-        return self._capability
-
-    @property
-    def settings(self) -> ModelSettings:
-        """Return the settings chosen."""
-        return self._settings
-
-    @settings.setter
-    def settings(self, settings: ModelSettings) -> None:
-        """Choose ``settings``; raise unless the capability offers each choice."""
-        self._capability.check(settings)
-        self._settings = settings
+    cli: ClassVar[str] = "agy"
 
     @override
-    async def aclose(self) -> None:
-        await self._stop()
-        mount, self._mount = self._mount, None
-        if mount is not None:
-            await self.provider.resources.tool_server.unmount(mount)
-
     async def count(self, request: Request) -> int:
         """Return an estimate of the tokens ``request`` would send; ``agy`` cannot count.
 
@@ -304,60 +247,17 @@ class GoogleCLIModel(AsyncResource):
         ):
             yield event
 
-    async def _stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
-        """Yield one turn of ``agy``'s, unpaced."""
-        records = tuple(request.records)
-        mount = await self._mounted()
-        mount.offer(request.tools)
-        # A process serves one system prompt, one tool set, one model and effort.
-        started_with = (*request.system, tool_digest(request.tools), self._model_id())
-        turn = _Turn()
-        try:
-            agy = self._agy
-            added = (
-                agy.unseen(records, started_with=started_with)
-                if agy is not None
-                else None
-            )
-            # Read before answering, which empties it: answered calls continue
-            # the turn in flight, and a new prompt would start another.
-            continuing = agy is not None and bool(agy.held)
-            if agy is None or added is None or (not continuing and self._worn(agy)):
-                agy = await self._start(request, started_with=started_with)
-            elif continuing:
-                agy.pending = (
-                    *agy.pending,
-                    *await answer_held(added, held=agy.held, mount=mount, cli="agy"),
-                )
-            else:
-                await agy.prompt(
-                    "\n\n".join(
-                        line
-                        for record in (*agy.pending, *added)
-                        if (line := prompt_line(record, cli="agy"))
-                    ),
-                )
-                agy.pending = ()
-            async for chunk in agy.read(turn, mount=mount):
-                yield chunk
-            response = turn.response(capability=self.capability)
-        except BaseException:
-            # The process is mid-turn, so its conversation no longer matches.
-            await self._stop()
-            raise
-        agy.saw(records, response=response, context_tokens=await self.count(request))
-        yield response
+    @override
+    def _started_with(self, request: Request) -> tuple[str, ...]:
+        return (*request.system, tool_digest(request.tools), self._model_id())
 
+    @override
     def _model_id(self) -> str:
         """Return the id ``agy`` takes: the model's, suffixed by its effort."""
         model = self.capability.wire_model_id or self.capability.model_id
         return f"{model}-{self.settings.thinking_effort}"
 
-    async def _mounted(self) -> ToolMount:
-        if self._mount is None:
-            self._mount = await self.provider.resources.tool_server.mount()
-        return self._mount
-
+    @override
     async def _start(self, request: Request, *, started_with: tuple[str, ...]) -> _Agy:
         """Start a fresh ``agy`` in a home of its own, and tell it the conversation."""
         await self._stop()
@@ -377,15 +277,15 @@ class GoogleCLIModel(AsyncResource):
         env |= {"HOME": str(home), "USERPROFILE": str(home)}
         pool = self.provider.resources.process_pool("agy")
         process = await pool.acquire(argv, env=env, prestart=False)
-        self._agy = _Agy(
+        session = self._session = _Agy(
             process,
             home=home,
             started_with=started_with,
             quiet_sec=self.quiet_sec,
         )
         self.provider.started(self)
-        await self._agy.prompt("\n\n".join(transcript(request.records, cli="agy")))
-        return self._agy
+        await session.prompt("\n\n".join(transcript(request.records, cli="agy")))
+        return session
 
     def command(self, workdir: Path) -> list[str]:
         """Return the command line that starts ``agy`` in ``workdir``.
@@ -415,8 +315,9 @@ class GoogleCLIModel(AsyncResource):
             self._model_id(),
         ]
 
+    @override
     async def _stop(self) -> None:
-        agy, self._agy = self._agy, None
+        agy, self._session = self._session, None
         if self._mount is not None:
             self._mount.cancel()
         if agy is not None:
@@ -424,19 +325,8 @@ class GoogleCLIModel(AsyncResource):
             await self.provider.resources.process_pool("agy").release(agy.process)
             await asyncio.to_thread(shutil.rmtree, agy.home, ignore_errors=True)
 
-    # A long-lived ``agy`` accretes state of its own (caches, a context it
-    # compresses at will); a fresh one between turns, told the conversation,
-    # starts clean before its window fills.
-    def _worn(self, agy: _Agy) -> bool:
-        """Whether ``agy`` has served enough turns, or context, to retire."""
-        window = self.capability.limits.max_request_tokens
-        return (
-            agy.seen.turns >= self.respawn_turns
-            or agy.seen.context_tokens > window * self.respawn_fraction
-        )
 
-
-class _Agy:
+class _Agy(Conversation):
     """One running ``agy``, its home, and the conversation it has seen."""
 
     def __init__(
@@ -447,60 +337,24 @@ class _Agy:
         started_with: tuple[str, ...],
         quiet_sec: float,
     ) -> None:
-        self.process = process
-        self.home = home
-        self._quiet_sec = quiet_sec
-        self.started_with = started_with
-        self._seen: Seen | None = None
-        self.pending: tuple[SessionRecord, ...] = ()
-        self._line: asyncio.Task[bytes] | None = None
-        self._call: asyncio.Task[ToolCall] | None = None
+        super().__init__(
+            process,
+            home=home,
+            cli="agy",
+            started_with=started_with,
+            quiet_sec=quiet_sec,
+        )
         # What the stream in flight has cost so far. A step reports its own call
         # before its stream ends; the compactor reads a reply's count as the
         # context's size, so a turn's calls summed would overstate it.
         self._spent = TokenCount()
-        # Whether ``agy`` said it is calling our tools and the call has not yet
-        # reached our server: only then is our server waited on beside its output.
-        self._expecting = False
 
-    @property
-    def seen(self) -> Seen:
-        """Return what this process has heard and said, as of its last reply."""
-        # A process that never replied is stopped, so none is asked this.
-        assert isinstance(self._seen, Seen)
-        return self._seen
+    @override
+    @override
+    async def cancel(self) -> None:
+        """Let the current turn end without a protocol cancel."""
 
-    @property
-    def held(self) -> tuple[ToolCall, ...]:
-        """Return the calls its last reply made, which wait for results."""
-        return self.seen.held
-
-    def unseen(
-        self,
-        records: Sequence[SessionRecord],
-        *,
-        started_with: tuple[str, ...],
-    ) -> Sequence[SessionRecord] | None:
-        """Return what ``records`` adds for this process; ``None`` if it cannot take it.
-
-        It takes the results of the calls it holds, or, holding none, new
-        user messages. Anything else needs a process that hears it all anew.
-
-        Args:
-          records: The whole conversation the next turn answers.
-          started_with: What a process for that turn would be started with.
-
-        Returns:
-          unseen: The records this process has not seen, or ``None``.
-
-        """
-        if started_with != self.started_with:
-            return None
-        added = unseen(records, seen=self.seen)
-        if added is None and self.pending and tuple(records) == self.seen.records:
-            return list[SessionRecord]()
-        return added
-
+    @override
     async def prompt(self, text: str) -> None:
         """Start a turn.
 
@@ -523,7 +377,8 @@ class _Agy:
         message = await cli_exit_message("agy stdin write failed", process=self.process)
         raise RuntimeError(message)
 
-    async def read(self, turn: _Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+    @override
+    async def read(self, turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
         """Collect ``turn`` until it ends or the model calls our tools.
 
         Args:
@@ -556,74 +411,7 @@ class _Agy:
                 if chunk is not None:
                     yield chunk
 
-    def saw(
-        self,
-        records: Sequence[SessionRecord],
-        *,
-        response: Response,
-        context_tokens: int,
-    ) -> None:
-        """Record that this process heard ``records`` and replied ``response``.
-
-        Args:
-          records: The conversation it was asked to answer.
-          response: Its reply, which may stop at calls.
-          context_tokens: About how many tokens that conversation fills.
-
-        """
-        self._seen = heard(
-            self._seen,
-            records,
-            response=response,
-            context_tokens=context_tokens,
-        )
-
-    def close(self) -> None:
-        """Stop waiting on the process and on our server."""
-        for task in (self._line, self._call):
-            if task is not None:
-                task.cancel()
-
-    async def _next(self, mount: ToolMount) -> dict[str, object] | ToolCall:
-        """Return the next line from ``agy``, or a call that reached our server."""
-        # A call is taken only once ``agy`` has said it is making one, so every
-        # word the model wrote before the call is read first.
-        stdout = self.process.stdout
-        assert isinstance(stdout, asyncio.StreamReader)
-        # Kept across calls: a read cancelled midway could drop part of a line.
-        if self._line is None:
-            self._line = asyncio.ensure_future(stdout.readline())
-        waiting: set[asyncio.Future[bytes] | asyncio.Future[ToolCall]] = {self._line}
-        if self._expecting:
-            if self._call is None:
-                self._call = asyncio.ensure_future(mount.called())
-            waiting.add(self._call)
-        # A model that goes quiet this long has dropped the turn.
-        done, _ = await asyncio.wait(
-            waiting,
-            timeout=self._quiet_sec,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not done:
-            raise DisconnectedError(f"agy went quiet for {self._quiet_sec:g} seconds")
-        if self._line not in done and self._call is not None:
-            call, self._call = self._call.result(), None
-            self._expecting = False
-            return call
-        raw, self._line = self._line.result(), None
-        if not raw:
-            message = await cli_exit_message(
-                "agy stdout closed before its answer",
-                process=self.process,
-            )
-            raise DisconnectedError(message)
-        # A line that is no JSON, as a warning, says nothing to us.
-        try:
-            return json_loads(raw, dict[str, object])
-        except ValueError:
-            return {}
-
-    def _step(self, step: Mapping[str, object], *, turn: _Turn) -> TextChunk | None:
+    def _step(self, step: Mapping[str, object], *, turn: Turn) -> TextChunk | None:
         """Take one ``step_update``; return the text it adds, if any."""
         usage = _object(step.get("usage"))
         if usage:
@@ -641,42 +429,6 @@ class _Agy:
             return None
         turn.text.append(text)
         return TextChunk(text=text)
-
-
-@dataclass(slots=True, kw_only=True)
-class _Turn:
-    """One stream's share of a turn: its words, and its tokens once it ends."""
-
-    text: list[str] = field(default_factory=list[str])
-    calls: list[ToolCall] = field(default_factory=list[ToolCall])
-    tokens: TokenCount = field(default_factory=TokenCount)
-    """This stream's steps', held at a call or ending the turn."""
-
-    def response(self, *, capability: ModelCapability) -> Response:
-        """Return this stream's reply, costed.
-
-        Args:
-          capability: The model replying, whose prices cost the reply.
-
-        Returns:
-          response: The text and calls, and their tokens and cost.
-
-        """
-        records: list[AssistantMessage | ToolCall] = []
-        if self.text:
-            records.append(AssistantMessage(content="".join(self.text)))
-        records.extend(self.calls)
-        return Response(
-            records=tuple(records),
-            tokens=self.tokens,
-            spend=capability.prices[
-                "auto",
-                self.tokens.prompt,
-                datetime.now(UTC).date(),
-            ]
-            * self.tokens,
-            stop_reason="tool_use" if self.calls else "end_turn",
-        )
 
 
 def _furnish(

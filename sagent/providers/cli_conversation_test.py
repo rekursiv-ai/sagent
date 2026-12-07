@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 from unittest.mock import AsyncMock, Mock, call
+
+import asyncio
 
 import pytest
 
@@ -23,22 +25,31 @@ from sagent.journal.types import (
     UncategorizedToolResult,
     UserMessage,
 )
-from sagent.model.types import Response
+from sagent.model.cost import TokenCount
+from sagent.model.exceptions import DisconnectedError
+from sagent.model.types import Request, Response, TextChunk
+from sagent.providers.amazon.cli import KiroCLI
 from sagent.providers.cli_conversation import (
+    Conversation,
+    ConversationModel,
     Seen,
+    Turn,
     answer_held,
     heard,
+    line_object,
     prompt_line,
     tool_digest,
     transcript,
     unseen,
 )
+from sagent.providers.types import ToolMount
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
+from sagent.tools.types import Tool, ToolOutput, ToolStreamingResult, whole_output
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from asyncio.subprocess import Process
+    from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 
     from treekle import PlainTree
 
@@ -255,6 +266,375 @@ def test_a_tool_schema_changes_the_digest() -> None:
 
     assert tool_digest((original,)) == tool_digest((_Echo(),))
     assert tool_digest((original,)) != tool_digest((wider,))
+
+
+def test_turn_accumulates_and_costs_a_reply() -> None:
+    capability = KiroCLI.models()["ergo-1.0"]
+    call = ToolCall(call_id="c1", name="Echo")
+    empty = Turn().response(capability=capability)
+    full = Turn(
+        text=["one", " two"],
+        calls=[call],
+        tokens=TokenCount(request=1),
+        served="served",
+        unreported=("request",),
+    ).response(capability=capability)
+
+    assert empty.records == ()
+    assert empty.stop_reason == "end_turn"
+    assert full.records == (AssistantMessage(content="one two"), call)
+    assert full.stop_reason == "tool_use"
+    assert full.model == "served"
+    assert full.unreported == ("request",)
+
+
+def test_line_object_accepts_only_json_objects() -> None:
+    assert line_object(b'{"x": 1}') == {"x": 1}
+    assert line_object(b"warning") == {}
+    assert line_object(b"[1]") == {}
+
+
+@pytest.mark.asyncio
+async def test_conversation_tracks_its_history_and_pending_notes() -> None:
+    session = _conversation()
+    call = ToolCall(call_id="c1", name="Echo")
+    session.saw(
+        _HELLO,
+        response=Response(records=(call,), stop_reason="tool_use"),
+        context_tokens=7,
+    )
+
+    assert session.home == Path("/nowhere")
+    assert session.held == (call,)
+    assert session.seen.context_tokens == 7
+    assert session.unseen(session.seen.records, started_with=("other",)) is None
+    assert session.unseen(session.seen.records, started_with=()) is None
+    session.pending = (SystemMessage(content="remember"),)
+    assert session.unseen(session.seen.records, started_with=()) == []
+    session.pending = ()
+    result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
+    assert session.unseen((*session.seen.records, result), started_with=()) == [result]
+    await session.cancel()
+
+
+@pytest.mark.asyncio
+async def test_conversation_reads_objects_warnings_and_eof() -> None:
+    stdout = asyncio.StreamReader()
+    session = _conversation(stdout)
+    stdout.feed_data(b'warning\n{"x": 1}\n')
+    assert await session._next(Mock()) == {}
+    assert await session._next(Mock()) == {"x": 1}
+    stdout.feed_eof()
+    with pytest.raises(DisconnectedError, match="fake stdout closed"):
+        await session._next(Mock())
+
+
+@pytest.mark.asyncio
+async def test_conversation_takes_a_call_and_closes_both_waiters() -> None:
+    session = _conversation()
+    call = ToolCall(call_id="c1", name="Echo")
+    called = AsyncMock(return_value=call)
+    session._expecting = True
+    assert await session._next(Mock(called=called)) is call
+    assert session._call is None
+    assert not session._expecting
+
+    session._call = asyncio.ensure_future(_pending_call())
+    tasks: list[Awaitable[object]] = [
+        task for task in (session._line, session._call) if task is not None
+    ]
+    session.close()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_conversation_quiet_is_a_disconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session = _conversation()
+    waited = AsyncMock(return_value=(set(), set()))
+    monkeypatch.setattr(asyncio, "wait", waited)
+    with pytest.raises(DisconnectedError, match="fake went quiet"):
+        await session._next(Mock())
+
+
+@pytest.mark.asyncio
+async def test_model_settings_and_shutdown() -> None:
+    model, _, mount, tool_server = _model()
+    assert model.provider.section == "kiro-cli"
+    assert model.capability.model_id == "ergo-1.0"
+    assert model.settings.thinking_effort == "none"
+    assert model.cli == "fake"
+    assert isinstance(model._turn(), Turn)
+    model.settings = model.settings
+    with pytest.raises(ValueError, match="thinking_effort"):
+        model.settings = replace(model.settings, thinking_effort="high")
+
+    model._mount = mount
+    await model.aclose()
+    assert model.stopped == 1
+    assert tool_server.unmounted == [mount]
+
+    other, _, _, other_server = _model()
+    await other.aclose()
+    assert other.stopped == 1
+    assert other_server.unmounted == []
+
+
+@pytest.mark.asyncio
+async def test_model_starts_and_reuses_one_mount() -> None:
+    model, fresh, mount, _ = _model()
+    request = Request(system=("rules",), records=_HELLO)
+
+    events = [event async for event in model._stream(request)]
+
+    assert events[0] == TextChunk(text="reply")
+    assert isinstance(events[-1], Response)
+    assert model.started == [("rules", tool_digest(()), "fake", "none")]
+    assert mount.offered == [()]
+    assert fresh.seen.context_tokens == 17
+    assert await model._mounted() is mount
+
+
+@pytest.mark.asyncio
+async def test_model_continues_with_pending_notes_and_held_results() -> None:
+    model, old, mount, _ = _model()
+    request = Request(records=_HELLO)
+    old.started_with = model._started_with(request)
+    old.saw(
+        _HELLO,
+        response=Response(
+            records=(AssistantMessage(content="one"),),
+            stop_reason="end_turn",
+        ),
+        context_tokens=1,
+    )
+    old.pending = (SystemMessage(content="remember"),)
+    model._session = old
+    records = (*old.seen.records, UserMessage(content="next"))
+
+    _ = [event async for event in model._stream(replace(request, records=records))]
+
+    assert old.prompts == ["<system-reminder>\nremember\n</system-reminder>\n\nnext"]
+
+    held = ToolCall(call_id="c1", name="Echo")
+    old.saw(
+        records,
+        response=Response(records=(held,), stop_reason="tool_use"),
+        context_tokens=1,
+    )
+    result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
+    _ = [
+        event
+        async for event in model._stream(
+            replace(request, records=(*old.seen.records, result)),
+        )
+    ]
+    assert mount.answered == [(held, result)]
+
+
+@pytest.mark.asyncio
+async def test_model_restarts_for_changed_history_and_a_worn_session() -> None:
+    model, old, _, _ = _model()
+    old.started_with = ("other",)
+    old.saw(
+        _HELLO,
+        response=Response(
+            records=(AssistantMessage(content="one"),),
+            stop_reason="end_turn",
+        ),
+        context_tokens=1,
+    )
+    model._session = old
+    _ = [event async for event in model._stream(Request(records=_HELLO))]
+    assert model.started
+
+    worn, old_worn, _, _ = _model()
+    request = Request(records=_HELLO)
+    old_worn.started_with = worn._started_with(request)
+    old_worn._seen = Seen(records=_HELLO, held=(), turns=100, context_tokens=0)
+    worn._session = old_worn
+    _ = [event async for event in worn._stream(request)]
+    assert worn.started
+
+
+@pytest.mark.asyncio
+async def test_model_stops_a_failed_turn() -> None:
+    model, old, _, _ = _model()
+    request = Request(records=_HELLO)
+    old.started_with = model._started_with(request)
+    old.saw(
+        _HELLO,
+        response=Response(
+            records=(AssistantMessage(content="one"),),
+            stop_reason="end_turn",
+        ),
+        context_tokens=1,
+    )
+    old.error = RuntimeError("broken")
+    model._session = old
+
+    with pytest.raises(RuntimeError, match="broken"):
+        _ = [
+            event
+            async for event in model._stream(
+                replace(
+                    request,
+                    records=(*old.seen.records, UserMessage(content="next")),
+                ),
+            )
+        ]
+    assert model.stopped == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("turns", "context", "expected"),
+    [(99, 0, False), (100, 0, True), (0, 500, False), (0, 501, True)],
+)
+async def test_model_retires_a_session_at_its_limits(
+    turns: int,
+    context: int,
+    expected: bool,
+) -> None:
+    model, session, _, _ = _model()
+    model._capability = replace(
+        model.capability,
+        limits=replace(model.capability.limits, max_request_tokens=1_000),
+    )
+    session._seen = Seen(records=(), held=(), turns=turns, context_tokens=context)
+    assert model._worn(session) is expected
+
+
+async def _pending_call() -> ToolCall:
+    await asyncio.Event().wait()
+    raise AssertionError("unreachable")
+
+
+def _conversation(stdout: asyncio.StreamReader | None = None) -> _ProcessConversation:
+    return _ProcessConversation(
+        Mock(stdout=stdout or asyncio.StreamReader(), returncode=0),
+        home=Path("/nowhere"),
+        cli="fake",
+        started_with=(),
+        quiet_sec=0.001,
+    )
+
+
+class _ProcessConversation(Conversation):
+    def __init__(
+        self,
+        process: Process,
+        *,
+        home: Path,
+        cli: str,
+        started_with: tuple[str, ...],
+        quiet_sec: float,
+    ) -> None:
+        super().__init__(
+            process,
+            home=home,
+            cli=cli,
+            started_with=started_with,
+            quiet_sec=quiet_sec,
+        )
+        self.prompts: list[str] = []
+        self.error: RuntimeError | None = None
+
+    @override
+    async def cancel(self) -> None:
+        return None
+
+    @override
+    async def prompt(self, text: str) -> None:
+        self.prompts.append(text)
+
+    @override
+    async def read(self, turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+        del mount
+        if self.error is not None:
+            raise self.error
+        turn.text.append("reply")
+        yield TextChunk(text="reply")
+
+
+class _Model(ConversationModel[KiroCLI]):
+    cli = "fake"
+
+    def __init__(self, provider: KiroCLI, fresh: _ProcessConversation) -> None:
+        capability, settings = provider.models().resolve("ergo-1.0")
+        super().__init__(provider=provider, capability=capability, settings=settings)
+        self.fresh = fresh
+        self.started: list[tuple[str, ...]] = []
+        self.stopped = 0
+
+    @override
+    async def count(self, request: Request) -> int:
+        del request
+        return 17
+
+    @override
+    def _model_id(self) -> str:
+        return "fake"
+
+    @override
+    async def _start(
+        self,
+        request: Request,
+        *,
+        started_with: tuple[str, ...],
+    ) -> _ProcessConversation:
+        del request
+        self.started.append(started_with)
+        self._session = self.fresh
+        return self.fresh
+
+    @override
+    async def _stop(self) -> None:
+        self.stopped += 1
+        self._session = None
+
+
+@dataclass(slots=True, kw_only=True)
+class _Mount:
+    offered: list[tuple[Tool, ...]] = field(default_factory=list[tuple["Tool", ...]])
+    answered: list[tuple[ToolCall, ToolMessage]] = field(
+        default_factory=list[tuple[ToolCall, ToolMessage]],
+    )
+    cancelled: int = 0
+    url: str = "http://127.0.0.1:9/mount-token"
+
+    def offer(self, tools: Sequence[Tool]) -> None:
+        self.offered.append(tuple(tools))
+
+    async def called(self) -> ToolCall:
+        raise AssertionError("not used")
+
+    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
+        self.answered.append((call, result))
+
+    def cancel(self) -> None:
+        self.cancelled += 1
+
+
+@dataclass(slots=True, kw_only=True)
+class _ToolServer:
+    mounted: _Mount
+    unmounted: list[ToolMount] = field(default_factory=list[ToolMount])
+
+    async def mount(self) -> _Mount:
+        return self.mounted
+
+    async def unmount(self, mount: ToolMount) -> None:
+        self.unmounted.append(mount)
+
+
+def _model() -> tuple[_Model, _ProcessConversation, _Mount, _ToolServer]:
+    mount = _Mount()
+    tool_server = _ToolServer(mounted=mount)
+    fresh = _conversation()
+    model = _Model(KiroCLI(resources=Mock(tool_server=tool_server)), fresh)
+    return model, fresh, mount, tool_server
 
 
 class _Echo:
