@@ -297,20 +297,185 @@ def test_the_trigger_is_the_largest_body_whose_summary_fits() -> None:
         runtime=Mock(system=()),
     )
     compactor = SummaryCompactor(agent)
-    room = 1_000_000 - compactor._prompt_tokens()
+    room = 950_000 - compactor._prompt_tokens()
     trigger = int(compactor.trigger_tokens())
 
     assert trigger + summary_tokens(trigger) <= room
     assert trigger + 1 + summary_tokens(trigger + 1) > room
 
 
-def test_a_1m_window_compacts_at_95_percent_and_holds_5_percent_for_the_summary() -> (
-    None
-):
+def test_the_trigger_leaves_the_reply_room_a_summary_needs() -> None:
+    """Past 95% of a 1M window the vendor caps a reply at one token."""
+    model = ScriptedProvider(capability=_capability(window=1_048_576))["scripted"]
+    compactor = SummaryCompactor(Mock(spec=Agent, model=model, runtime=Mock(system=())))
+    trigger = int(compactor.trigger_tokens())
+    fixed = compactor._system_tokens() + compactor._prompt_tokens()
+
+    assert compactor_module._room(model, trigger + fixed) >= summary_tokens(trigger)
+
+
+def test_a_request_the_window_accepts_without_reply_room_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """997,350 tokens on a 1,048,576 window left the summary one token."""
+    model = ScriptedProvider(capability=_capability(window=1_048_576))["scripted"]
+    compactor = SummaryCompactor(Mock(spec=Agent, model=model, runtime=Mock(system=())))
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=997_350))
+    request = Request(system=(), records=())
+
+    assert not compactor._fits_request(model, request)
+
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=900_000))
+    assert compactor._fits_request(model, request)
+
+
+@pytest.mark.parametrize(
+    ("window", "held", "fits"),
+    [(1, 2, False), (1_000, 999, True), (1_000, 1_000, True), (1_000, 1_001, False)],
+    ids=["one-token-window", "below", "at", "above"],
+)
+def test_a_truncating_vendor_fits_up_to_its_whole_window(
+    monkeypatch: pytest.MonkeyPatch,
+    window: int,
+    held: int,
+    fits: bool,
+) -> None:
+    """A vendor that stops the reply itself needs no 5% reserve."""
+    capability = replace(
+        _capability(window=window),
+        limits=ModelLimits(
+            max_request_tokens=window,
+            max_response_tokens=8_000,
+            truncates_at_context=True,
+        ),
+    )
+    model = ScriptedProvider(capability=capability)["scripted"]
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=Mock(system=())),
+        summary_tokens=lambda _: 0.0,
+    )
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=held))
+
+    assert compactor._fits_request(model, Request(system=(), records=())) is fits
+
+
+def test_a_replacement_is_sized_without_a_reply_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The size is the replacement's, not the room a capped reply would leave."""
+    model = ScriptedProvider(capability=_capability())["scripted"]
+    calls: list[tuple[tuple[ModelContextEvent, ...], int | None]] = []
+
+    def record_request(
+        *,
+        context: Sequence[ModelContextEvent] | None = None,
+        after: Sequence[SessionRecord] = (),
+        max_response_tokens: int | None = None,
+    ) -> Request:
+        del after
+        calls.append(
+            (tuple(context) if context is not None else (), max_response_tokens),
+        )
+        return Request(system=(), records=())
+
+    runtime = Mock(system=(), request=record_request)
+    compactor = SummaryCompactor(Mock(spec=Agent, model=model, runtime=runtime))
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=10))
+    monkeypatch.setattr(compactor, "_size", Mock(return_value=0))
+    monkeypatch.setattr(compactor, "_prompt_tokens", Mock(return_value=0))
+    replacement = (_user("x"),)
+
+    assert compactor._fits_replacement(replacement, ())
+
+    assert calls == [(replacement, 0)]
+
+
+@dataclass(slots=True, kw_only=True)
+class _FitCase:
+    window: int
+    held: int
+    fits: bool
+    context: int = 0
+    pending: int = 0
+    prompt: int = 0
+    reserve: int = 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _FitCase(window=1_000, held=900, fits=True),
+        _FitCase(window=1, held=2, fits=False),
+        _FitCase(window=1_000, held=1_000, fits=True),
+        _FitCase(window=1_000, context=4_000, held=1_500, fits=False),
+        _FitCase(window=1_000, context=4_000, held=900, prompt=200, fits=False),
+        _FitCase(window=1_000, held=900, prompt=100, reserve=100, fits=False),
+    ],
+    ids=[
+        "below",
+        "one-token-window",
+        "at-the-input",
+        "input-bound-fails",
+        "prompt-past-the-input",
+        "summary-past-the-window",
+    ],
+)
+def test_a_replacement_fits_when_its_input_and_its_summary_do(
+    monkeypatch: pytest.MonkeyPatch,
+    case: _FitCase,
+) -> None:
+    capability = replace(
+        _capability(window=case.window, context=case.context),
+        limits=ModelLimits(
+            max_request_tokens=case.window,
+            max_response_tokens=8_000,
+            max_context_tokens=case.context,
+            truncates_at_context=True,
+        ),
+    )
+    model = ScriptedProvider(capability=capability)["scripted"]
+    runtime = Mock(system=(), request=Mock(return_value=Request(system=(), records=())))
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=runtime),
+        summary_tokens=lambda _: float(case.reserve),
+    )
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=case.held))
+    monkeypatch.setattr(compactor, "_size", Mock(return_value=case.pending))
+    monkeypatch.setattr(compactor, "_prompt_tokens", Mock(return_value=case.prompt))
+
+    assert compactor._fits_replacement((), ()) is case.fits
+
+
+def test_a_body_with_nothing_to_summarize_reserves_no_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``held - pending`` at zero is an empty body, not a one-token one."""
+    capability = replace(
+        _capability(window=1_000),
+        limits=ModelLimits(
+            max_request_tokens=1_000,
+            max_response_tokens=8_000,
+            truncates_at_context=True,
+        ),
+    )
+    model = ScriptedProvider(capability=capability)["scripted"]
+    runtime = Mock(system=(), request=Mock(return_value=Request(system=(), records=())))
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=runtime),
+        summary_tokens=lambda body: 0.0 if body == 0 else 1_001.0,
+    )
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=10))
+    monkeypatch.setattr(compactor, "_size", Mock(return_value=10))
+    monkeypatch.setattr(compactor, "_prompt_tokens", Mock(return_value=0))
+
+    assert compactor._fits_replacement((), ())
+
+
+def test_a_1m_window_compacts_at_90_percent_and_reserves_the_summarys_room() -> None:
     trigger = _trigger(window=1_000_000)
 
-    assert summary_tokens(trigger) > 48_000
-    assert 0.95 * 1_000_000 < trigger < 0.96 * 1_000_000
+    assert summary_tokens(trigger) > 46_000
+    assert 0.90 * 1_000_000 < trigger < 0.91 * 1_000_000
 
 
 def _trigger(*, window: int, response: int = 0, context: int = 0) -> float:
@@ -344,12 +509,22 @@ def test_the_reply_limit_holds_back_none_of_the_window() -> None:
     assert _trigger(window=1_000_000, response=128_000) == _trigger(window=1_000_000)
 
 
-def test_a_shared_window_holds_back_the_summarys_room() -> None:
-    """With output apart, input alone bounds it; shared, the summary needs room."""
+def test_a_shared_window_holds_back_the_summary_and_the_estimates_room() -> None:
+    """Shared, the summary and the estimate share one window; apart, input alone bounds it."""
+    capability = _capability(window=272_000, context=1_050_000)
+    compactor = SummaryCompactor(
+        Mock(
+            spec=Agent,
+            model=ScriptedProvider(capability=capability)["scripted"],
+            runtime=Mock(system=()),
+        ),
+    )
+    fixed = compactor._system_tokens() + compactor._prompt_tokens()
     shared = _trigger(window=272_000)
     apart = _trigger(window=272_000, context=1_050_000)
 
-    assert apart - shared == pytest.approx(summary_tokens(shared), abs=2)
+    assert shared + fixed + summary_tokens(shared) == pytest.approx(258_400, abs=2)
+    assert apart + fixed == 272_000
 
 
 def test_with_output_apart_the_input_limit_alone_bounds_the_trigger() -> None:
@@ -381,15 +556,17 @@ def test_the_system_prompt_comes_out_of_the_trigger() -> None:
     assert plain_held - prompted_held == pytest.approx(system, abs=2)
 
 
-def test_the_models_chosen_size_is_a_smaller_window() -> None:
+def test_the_chosen_size_bounds_the_input_while_the_window_bounds_the_reply() -> None:
     model = ScriptedProvider(capability=_capability(window=1_000_000))["scripted"]
     agent = Mock(spec=Agent, model=model, runtime=Mock(system=()))
     model.settings = replace(
         model.settings,
         context_size=model.capability.prices[272_000],
     )
+    compactor = SummaryCompactor(agent)
+    fixed = compactor._system_tokens() + compactor._prompt_tokens()
 
-    assert SummaryCompactor(agent).trigger_tokens() == _trigger(window=272_000)
+    assert compactor.trigger_tokens() + fixed == 272_000
 
 
 def test_a_one_token_size_is_a_size() -> None:
@@ -3687,10 +3864,11 @@ def test_without_the_skill_tool_no_skill_is_restored() -> None:
 async def test_a_payload_exactly_the_target_is_left_whole(tmp_path: Path) -> None:
     provider, agent = _tiny(tmp_path, _Answer(summary="q"))
     compactor = _unreserved(agent)
+    target = 2_000 * 95 // 100
     probe = await _compact(compactor, agent, _HISTORY)
     request = agent.runtime.request(context=probe.replacement, max_response_tokens=0)
     fixed = agent.runtime.token_accounting.estimate_request(request, model=agent.model)
-    extra = 2_000 - fixed - compactor._prompt_tokens()
+    extra = target - fixed - compactor._prompt_tokens()
     provider.replies.clear()
     provider.replies.append(_Answer(summary="q" * (1 + extra * 4)))
     provider.requests.clear()
@@ -3699,7 +3877,7 @@ async def test_a_payload_exactly_the_target_is_left_whole(tmp_path: Path) -> Non
 
     request = agent.runtime.request(context=splice.replacement, max_response_tokens=0)
     held = agent.runtime.token_accounting.estimate_request(request, model=agent.model)
-    assert held + compactor._prompt_tokens() == 2_000
+    assert held + compactor._prompt_tokens() == target
     assert len(provider.requests) == 1
 
 
@@ -3756,8 +3934,9 @@ async def test_an_audits_request_and_its_summary_fit_the_window(
     tmp_path: Path,
     offset: int,
 ) -> None:
-    """As the trigger requires: ``B + s + p ≤ R`` and ``B + s + p + S(B) ≤ C``."""
+    """As the trigger requires: ``B + s + p ≤ R`` and ``B + s + p + S(B) ≤ 0.95C``."""
     window = 4_000
+    ceiling = window * 95 // 100
     provider, agent, compactor = _auditing(
         tmp_path,
         *[_Answer(summary="s")] * 2,
@@ -3782,8 +3961,8 @@ async def test_an_audits_request_and_its_summary_fit_the_window(
     lines = session.removesuffix("\n</session>").splitlines()
     held = sum(map(len, lines)) / 4
     fixed = (len(provider.requests[-1].system[0]) + len(body)) / 4
-    assert held + fixed <= window
-    assert held + fixed + summary_tokens(held) <= window
+    assert held + fixed <= ceiling
+    assert held + fixed + summary_tokens(held) <= ceiling
 
 
 @pytest.mark.asyncio
@@ -4091,10 +4270,11 @@ async def test_the_largest_fitting_prefix_reserves_summary_output(
         records=[*_records(history[: selected + 1]), first.records[-1]],
     )
     accounting = agent.runtime.token_accounting
-    assert accounting.estimate_request(first, model=agent.model) + reserve <= 4_000
-    assert accounting.estimate_request(larger, model=agent.model) + reserve > 4_000
+    ceiling = 4_000 * 95 // 100
+    assert accounting.estimate_request(first, model=agent.model) + reserve <= ceiling
+    assert accounting.estimate_request(larger, model=agent.model) + reserve > ceiling
     assert all(
-        accounting.estimate_request(r, model=agent.model) + reserve <= 4_000
+        accounting.estimate_request(r, model=agent.model) + reserve <= ceiling
         for r in provider.requests
     )
 
