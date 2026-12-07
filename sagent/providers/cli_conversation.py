@@ -36,7 +36,7 @@ from sagent.journal.types import (
     UserMessage,
     labeled_text,
 )
-from sagent.model.cost import TokenCount
+from sagent.model.cost import CREDIT_USD, TokenCost, TokenCount
 from sagent.model.exceptions import DisconnectedError
 from sagent.model.types import Response
 from sagent.providers.resources import cli_exit_message
@@ -94,6 +94,7 @@ class Turn:
     calls: list[ToolCall] = field(default_factory=list[ToolCall])
     tokens: TokenCount = field(default_factory=TokenCount)
     unreported: tuple[str, ...] = ()
+    credits: float | None = None
     served: str = ""
 
     def response(self, *, capability: ModelCapability) -> Response:
@@ -118,10 +119,12 @@ class Turn:
                 self.tokens.prompt,
                 datetime.now(UTC).date(),
             ]
-            * self.tokens,
+            * self.tokens
+            + TokenCost(request=(self.credits or 0.0) * CREDIT_USD),
             stop_reason="tool_use" if self.calls else "end_turn",
             model=self.served,
             unreported=self.unreported,
+            credits=self.credits,
         )
 
 

@@ -59,6 +59,7 @@ async def retried[T](
     key: str,
     retries: int = 4,
     recheck_quota: bool = False,
+    advise_cap_sec: float | None = None,
 ) -> AsyncIterator[T]:
     """Yield what ``stream`` yields, starting it again after a short early failure.
 
@@ -75,6 +76,10 @@ async def retried[T](
       retries: The most attempts started again; ``0`` for a stream that cannot
         be, as one a process holds the conversation of.
       recheck_quota: Clear this key's cached hold once for a user-requested retry.
+      advise_cap_sec: The longest wait to trust from this endpoint's rate
+        limits; ``None`` trusts what they advise. A provider whose throttles
+        overstate their wait caps it, so the shared hold ends when the account
+        serves again.
 
     Yields:
       event: Each event of the attempt that streams.
@@ -98,10 +103,13 @@ async def retried[T](
             await asyncio.to_thread(gate.reset, key)
             return
         except RateLimitedError as failure:
+            capped = failure.capped(cap_sec=advise_cap_sec)
             # The hold or cooldown is the backoff: the next admission sits it out.
-            await _limited(gate, key, failure)
-            if attempt == retries or failure.retry_after_sec > 30.0:
-                raise
+            await _limited(gate, key, capped)
+            if attempt == retries or capped.retry_after_sec > 30.0:
+                if capped is failure:
+                    raise
+                raise capped from failure
             attempt += 1
             continue
         except RetryableError as failure:

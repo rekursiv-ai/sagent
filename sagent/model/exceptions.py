@@ -70,6 +70,20 @@ class RateLimitedError(RetryableError):
         super().__init__(message, retry_after_sec=retry_after_sec)
         self.limit = limit
 
+    def capped(self, *, cap_sec: float | None) -> RateLimitedError:
+        """Return this error with its advised wait capped to ``cap_sec``.
+
+        Args:
+          cap_sec: The longest wait to trust; ``None`` trusts the advice.
+
+        Returns:
+          failure: This error where the advice is within the cap, else a copy.
+
+        """
+        if cap_sec is None or self.retry_after_sec <= cap_sec:
+            return self
+        return RateLimitedError(str(self), retry_after_sec=cap_sec, limit=self.limit)
+
 
 class OverloadedError(RetryableError):
     """The vendor's servers are busy or failing."""

@@ -231,6 +231,36 @@ async def test_a_cancelled_sign_in_stops_the_cli(
     _assert_gone(int(_read(f"{cli}.pid")))
 
 
+@pytest.mark.asyncio
+async def test_a_tty_sign_in_passes_the_terminal_to_the_cli(tmp_path: Path) -> None:
+    cli = _cli(tmp_path, 'printf "%s" "$*" > "$0.args"', "echo 'menu shown'")
+    shown: list[str] = []
+
+    await cli_sign_in(
+        cli,
+        "login",
+        browser=True,
+        show=shown.append,
+        grace_sec=_GRACE_SEC,
+        tty=True,
+    )
+
+    assert _read(f"{cli}.args") == "login"
+    assert shown == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_tty_sign_in_says_its_exit(tmp_path: Path) -> None:
+    with pytest.raises(AuthError, match=r"^cli sign-in failed \(exit 3\)\.$"):
+        await cli_sign_in(
+            _cli(tmp_path, "exit 3"),
+            browser=False,
+            show=_unseen,
+            grace_sec=_GRACE_SEC,
+            tty=True,
+        )
+
+
 def _cli(tmp_path: Path, *lines: str) -> str:
     """Return a CLI named ``cli`` that runs ``lines`` in the shell."""
     path = tmp_path / "cli"

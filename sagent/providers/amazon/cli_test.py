@@ -131,8 +131,12 @@ def _text(text: str) -> dict[str, object]:
     return _update("agent_message_chunk", content={"type": "text", "text": text})
 
 
-def _completed(**summary: int) -> dict[str, object]:
-    meta = {"kind": "turn_completion", "promptTurnSummaries": [summary]}
+def _completed(*, usage: float | None = None) -> dict[str, object]:
+    """Return a ``turn_completion`` reporting ``usage`` credits, as Kiro 3.8.2 does."""
+    summaries: list[dict[str, object]] = (
+        [] if usage is None else [{"unit": "credit", "usage": usage}]
+    )
+    meta = {"kind": "turn_completion", "promptTurnSummaries": summaries}
     return _update("session_info_update", _meta={"kiro": meta})
 
 
@@ -175,7 +179,7 @@ async def test_a_turn_streams_its_text_and_takes_its_usage_and_served_model(
             configOptions=[{"id": "model", "currentValue": "ergo-1.0-b"}],
         ),
         _text("day"),
-        _completed(inputTokens=30, outputTokens=5, cacheReadInputTokens=20),
+        _completed(usage=0.5),
         _answered(3),
     )
     chunks, turn = await _turn(session)
@@ -184,10 +188,17 @@ async def test_a_turn_streams_its_text_and_takes_its_usage_and_served_model(
     response = turn.response(capability=KiroCLI.models()["ergo-1.0"])
     assert response.records == (AssistantMessage(content="good day"),)
     assert response.stop_reason == "end_turn"
-    assert response.tokens == TokenCount(request=30, response=5, cache_read=20)
-    assert response.unreported == ()
+    assert response.tokens == TokenCount()
+    assert response.unreported == (
+        "request",
+        "response",
+        "cache_write",
+        "cache_write_1h",
+        "cache_read",
+    )
+    assert response.credits == 0.5
     assert response.model == "ergo-1.0-b"
-    assert response.spend.total == pytest.approx((30 + 15 + 0.6) / 1e6)
+    assert response.spend.total == pytest.approx(0.5 * 0.04)
 
 
 @pytest.mark.parametrize(
@@ -211,16 +222,23 @@ async def test_an_update_that_names_no_model_keeps_the_one_served(
 
 
 @pytest.mark.asyncio
-async def test_a_usage_field_kiro_leaves_out_is_unreported_not_zero(
+async def test_a_credit_summary_is_a_charge_not_a_token_count(
     kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
 ) -> None:
     session, stdout, _ = kiro
     await session.prompt("hi")
-    _feed(stdout, _text("x"), _completed(outputTokens=5), _answered(3))
+    _feed(stdout, _text("x"), _completed(usage=0.25), _answered(3))
     _, turn = await _turn(session)
     response = turn.response(capability=KiroCLI.models()["ergo-1.0"])
-    assert response.tokens == TokenCount(response=5)
-    assert response.unreported == ("request", "cache_read")
+    assert response.tokens == TokenCount()
+    assert response.credits == 0.25
+    assert response.unreported == (
+        "request",
+        "response",
+        "cache_write",
+        "cache_write_1h",
+        "cache_read",
+    )
     assert response.model == ""
 
 
@@ -229,14 +247,47 @@ async def test_a_turn_with_no_completion_reports_no_usage(
     kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
 ) -> None:
     session, stdout, _ = kiro
+    assert session._prompt_id is None
     await session.prompt("hi")
     _feed(stdout, _answered(3))
     _, turn = await _turn(session)
-    assert turn.response(capability=KiroCLI.models()["ergo-1.0"]).unreported == (
+    response = turn.response(capability=KiroCLI.models()["ergo-1.0"])
+    assert response.unreported == (
         "request",
         "response",
+        "cache_write",
+        "cache_write_1h",
         "cache_read",
     )
+    assert response.credits is None
+
+
+@pytest.mark.asyncio
+async def test_a_summary_that_names_no_credit_is_not_a_charge(
+    kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
+) -> None:
+    session, stdout, _ = kiro
+    await session.prompt("hi")
+    summaries: list[dict[str, object]] = [
+        {"unit": "token", "usage": 3},
+        {"unit": "credit", "usage": "x"},
+        {"unit": "credit", "usage": True},
+    ]
+    _feed(
+        stdout,
+        _text("x"),
+        _update(
+            "session_info_update",
+            _meta={
+                "kiro": {"kind": "turn_completion", "promptTurnSummaries": summaries},
+            },
+        ),
+        _answered(3),
+    )
+    _, turn = await _turn(session)
+    response = turn.response(capability=KiroCLI.models()["ergo-1.0"])
+    assert response.credits is None
+    assert response.spend.total == 0.0
 
 
 @pytest.mark.asyncio
@@ -277,12 +328,7 @@ async def test_a_call_holds_the_turn_until_its_result_continues_it(
     await answer_held((result,), held=(call,), mount=mount, cli="kiro-cli")
     answered.assert_awaited_once_with(call, result)
     # The same prompt goes on: its answer settles the turn the call held.
-    _feed(
-        stdout,
-        _text("done"),
-        _completed(inputTokens=1, outputTokens=1, cacheReadInputTokens=0),
-        _answered(3),
-    )
+    _feed(stdout, _text("done"), _completed(usage=0.25), _answered(3))
     chunks, turn = await _turn(session, mount=mount)
     assert chunks == [TextChunk(text="done")]
     assert (
@@ -527,6 +573,84 @@ async def test_kiro_quiet_too_long_is_a_disconnect(tmp_path: Path) -> None:
     try:
         with pytest.raises(DisconnectedError, match=r"quiet for 0\.001 seconds$"):
             await session._next(Mock())
+    finally:
+        line = session._line
+        session.close()
+        await asyncio.gather(
+            *(t for t in (line,) if t is not None),
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_kiro_s_silence_past_its_answer_bound_is_a_rate_limit(
+    tmp_path: Path,
+) -> None:
+    """A throttled kiro-cli says nothing at all; the turn must not wait quiet_sec."""
+    session = cli._Kiro(
+        _process(stdin=_Pipe(), stdout=asyncio.StreamReader()),
+        home=tmp_path,
+        started_with=(),
+        quiet_sec=1.0,
+        answer_sec=0.01,
+    )
+    try:
+        with pytest.raises(RateLimitedError, match=r"answered nothing within 0\.01"):
+            _ = [chunk async for chunk in session.read(Turn(), mount=Mock())]
+    finally:
+        line = session._line
+        session.close()
+        await asyncio.gather(
+            *(t for t in (line,) if t is not None),
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_first_message_within_the_answer_bound_reads_normally(
+    tmp_path: Path,
+) -> None:
+    stdout = asyncio.StreamReader()
+    session = cli._Kiro(
+        _process(stdin=_Pipe(), stdout=stdout),
+        home=tmp_path,
+        started_with=(),
+        quiet_sec=1.0,
+        answer_sec=0.01,
+    )
+    session.session_id = "s1"
+    session._prompt_id = 3
+    _feed(stdout, _text("hi"), _answered(3))
+
+    chunks, _ = await _turn(session)
+
+    assert chunks == [TextChunk(text="hi")]
+
+
+@pytest.mark.asyncio
+async def test_a_gap_after_the_first_message_uses_the_quiet_bound(
+    tmp_path: Path,
+) -> None:
+    """Only the turn's first message has the answer bound; its gaps keep quiet_sec."""
+    stdout = asyncio.StreamReader()
+    session = cli._Kiro(
+        _process(stdin=_Pipe(), stdout=stdout),
+        home=tmp_path,
+        started_with=(),
+        quiet_sec=1.0,
+        answer_sec=0.01,
+    )
+    session.session_id = "s1"
+    session._prompt_id = 3
+    _feed(stdout, _text("first"))
+    try:
+        stream = session.read(Turn(), mount=Mock())
+        assert await anext(stream) == TextChunk(text="first")
+        await asyncio.sleep(
+            0.05,
+        )  # house-ignore[sleep] -- Outlast answer_sec, stay inside quiet_sec.
+        _feed(stdout, _answered(3))
+        assert [chunk async for chunk in stream] == []
     finally:
         line = session._line
         session.close()
@@ -952,11 +1076,7 @@ async def test_a_fake_kiro_cli_answers_a_whole_turn_through_the_pool(
         {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
         {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}},
     ]
-    turn = [
-        _text("hi"),
-        _completed(inputTokens=4, outputTokens=2, cacheReadInputTokens=1),
-        _answered(3),
-    ]
+    turn = [_text("hi"), _completed(usage=0.5), _answered(3)]
     script = tmp_path / "bin" / "kiro-cli"
     script.parent.mkdir()
     lines = "".join(f"echo '{json_dumps(r)}'\n" for r in turn)
@@ -985,7 +1105,7 @@ async def test_a_fake_kiro_cli_answers_a_whole_turn_through_the_pool(
     assert events[0] == TextChunk(text="hi")
     response = events[-1]
     assert isinstance(response, Response)
-    assert response.tokens == TokenCount(request=4, response=2, cache_read=1)
+    assert response.tokens == TokenCount()
     home, key = said.read_text().strip().split("|")
     assert key == "none"
     assert Path(home).name.startswith("sagent-kiro-")
@@ -1063,12 +1183,12 @@ async def test_lines_that_are_no_turn_s_usage_or_no_json_are_passed_over(
         stdout,
         _update("session_info_update", _meta={"kiro": {"kind": "context_usage"}}),
         _update("agent_message_chunk", content={"type": "image", "text": "no"}),
-        _completed(inputTokens=2, outputTokens=1, cacheReadInputTokens=0),
+        _completed(usage=2.0),
         _answered(3),
     )
     chunks, turn = await _turn(session)
     assert chunks == []
-    assert turn.tokens == TokenCount(request=2, response=1)
+    assert turn.tokens == TokenCount()
 
 
 @pytest.mark.asyncio

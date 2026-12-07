@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, override
 from unittest.mock import Mock
 
 import ssl
+import time
 
 from treekle import ReadError, json_dumps, json_loads
 
@@ -94,6 +95,32 @@ class _CredentialProbe(_Vendor):
     ) -> str:
         self.gate_key_calls.append((model, credentials))
         return "probe"
+
+
+class _Attempting(_Vendor):
+    """Record the attempt number each request carries."""
+
+    def __init__(self, *, resources: SharedResources) -> None:
+        super().__init__(resources=resources)
+        self.attempts: list[int] = []
+
+    @override
+    def outgoing(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+        headers: Mapping[str, str],
+        attempt: int = 1,
+    ) -> httpx2.Request:
+        self.attempts.append(attempt)
+        return super().outgoing(url, body=body, headers=headers, attempt=attempt)
+
+
+class _Capped(_Vendor):
+    """A vendor whose throttles overstate their wait."""
+
+    advised_wait_cap_sec: ClassVar[float | None] = 60.0
 
 
 @pytest.fixture(autouse=True)
@@ -596,6 +623,30 @@ async def test_a_long_advised_wait_is_left_to_the_caller(slept: list[float]) -> 
     assert raised.value.retry_after_sec == 31.0
     assert len(server.requests) == 1
     assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_each_attempt_carries_its_number(slept: list[float]) -> None:
+    server = _Server(
+        replies=[_failed(429, "Slow", headers={"retry-after": "2"}), _ok()],
+    )
+    async with _Served(server) as shared:
+        vendor = _Attempting(resources=shared)
+        assert await _stream(vendor["default"]) != []
+    assert vendor.attempts == [1, 2]
+    assert slept == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_may_distrust_its_throttle_s_advice() -> None:
+    server = _Server(replies=[_failed(429, "Slow", headers={"retry-after": "3599"})])
+    async with _Served(server) as shared:
+        with pytest.raises(RateLimitedError, match="Slow") as raised:
+            await _stream(_Capped(resources=shared)["default"])
+        held = [state.held_until for state in shared.gate.states().values()]
+    assert raised.value.retry_after_sec == 60.0
+    assert len(held) == 1
+    assert held[0] - time.time() <= 61.0
 
 
 @pytest.mark.asyncio

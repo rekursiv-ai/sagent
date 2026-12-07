@@ -1731,6 +1731,30 @@ def test_a_meter_the_provider_left_unreported_is_journaled_as_unknown(
     assert restored.tokens == TokenCount(response=5)
 
 
+def test_a_credit_charge_is_journaled_and_restored(tmp_path: Path) -> None:
+    made = Response(
+        records=(AssistantMessage(content="hi"),),
+        stop_reason="end_turn",
+        credits=0.25,
+        unreported=(
+            "request",
+            "response",
+            "cache_write",
+            "cache_write_1h",
+            "cache_read",
+        ),
+    )
+
+    (_, usage) = agent_module._journaled([made])
+    assert isinstance(usage, TokenUsage)
+    assert usage.info["credits"] == 0.25
+    _, agent = _agent(tmp_path)
+    agent.session.append(AssistantMessage(content="hi"), usage)
+    (restored,) = agent.runtime.tape.context().messages
+    assert isinstance(restored, Response)
+    assert restored.credits == 0.25
+
+
 @pytest.mark.parametrize("served", ["k3.1-pro-2026-11", ""])
 def test_a_reply_journals_the_model_that_served_it_and_resumes_with_it(
     tmp_path: Path,

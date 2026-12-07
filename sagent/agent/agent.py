@@ -1290,6 +1290,7 @@ def _journaled(entries: Iterable[types.ModelContextEvent]) -> list[SessionRecord
                         else {}
                     ),
                     "spend_usd": spend.total,
+                    **({"credits": entry.credits} if entry.credits is not None else {}),
                     "stop_reason": entry.stop_reason,
                     "stop_details": entry.stop_details,
                     # Left out when unavailable: ``""`` would read as known.
@@ -1412,6 +1413,7 @@ def _response(
         stop_details=from_plain(info.get("stop_details"), str, default=""),
         model=from_plain(info.get("model"), str, default=""),
         unreported=from_plain(info.get("unreported"), tuple[str, ...], default=()),
+        credits=from_plain(info.get("credits"), float, default=None),
         measurement=usage.measurement if usage is not None else None,
     )
 

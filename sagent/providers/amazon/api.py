@@ -17,7 +17,7 @@ import uuid
 
 from treekle import from_plain, json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError
+from sagent.model.exceptions import AuthError, RateLimitedError
 from sagent.providers import amazon
 from sagent.providers.amazon import wire
 from sagent.providers.openai import (
@@ -66,6 +66,9 @@ class Amazon(ResponsesCompatible):
     key_variable: ClassVar[str] = "KIRO_API_KEY"
     base_url_variable: ClassVar[str] = "AMAZON_BASE_URL"
     temperature: ClassVar[float | None] = None
+    advised_wait_cap_sec: ClassVar[float | None] = 60.0
+    """A throttle's advice is not the window's end: measured, a 429 advised
+    59m59s and the account served again within minutes, so the next call probes."""
 
     @override
     def __init__(
@@ -207,11 +210,14 @@ class Amazon(ResponsesCompatible):
             ):
                 continue
             if response.status_code >= 400:
-                raise openai_wire.to_exception(
+                failure = openai_wire.to_exception(
                     response.status_code,
                     body=payload,
                     headers=response.headers,
                 )
+                if isinstance(failure, RateLimitedError):
+                    failure = failure.capped(cap_sec=self.advised_wait_cap_sec)
+                raise failure
             profiles = from_plain(payload, _ProfilesResponse).get("profiles")
             if profiles is None or not profiles:
                 raise AuthError("Kiro's ListAvailableProfiles returned no profileArn.")

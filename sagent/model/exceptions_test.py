@@ -48,6 +48,30 @@ def test_no_advised_wait_is_zero() -> None:
     assert DisconnectedError("x").retry_after_sec == 0.0
 
 
+@pytest.mark.parametrize(
+    ("advised", "cap_sec", "waited", "same"),
+    [
+        (3_599.0, 60.0, 60.0, False),
+        (7.0, 60.0, 7.0, True),
+        (3_599.0, None, 3_599.0, True),
+    ],
+    ids=["capped", "within", "untrusted"],
+)
+def test_a_rate_limit_s_advice_is_capped_where_the_server_overstates_it(
+    advised: float,
+    cap_sec: float | None,
+    waited: float,
+    same: bool,
+) -> None:
+    error = RateLimitedError("slow", retry_after_sec=advised, limit="weekly")
+
+    capped = error.capped(cap_sec=cap_sec)
+
+    assert capped.retry_after_sec == waited
+    assert capped.limit == "weekly"
+    assert (capped is error) == same
+
+
 @pytest.mark.parametrize("kind", [RateLimitedError, OverloadedError, DisconnectedError])
 def test_transient_failures_are_retryable(kind: type[RetryableError]) -> None:
     assert isinstance(kind("x"), RetryableError)

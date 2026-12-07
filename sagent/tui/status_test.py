@@ -11,6 +11,7 @@ import asyncio
 import pytest
 
 from sagent.journal.types import (
+    AssistantMessage,
     Cancelled,
     Failed,
     Outcome,
@@ -22,6 +23,7 @@ from sagent.model.capability import ModelCapability
 from sagent.model.cost import TokenCost, TokenCount
 from sagent.model.exceptions import RateLimitedError
 from sagent.model.scripted import ScriptedProvider, reply
+from sagent.model.types import Response
 from sagent.runtime import (
     runtime as runtime_module,
     types,
@@ -150,6 +152,7 @@ def test_count_abbreviates_large_numbers(n: int, text: str) -> None:
 
 def test_nothing_shows_before_the_first_call() -> None:
     line = _status()
+    assert line._streamed == 0
     assert line.frame() == ""
     line(UserMessage(content="hi"))
     assert line.frame() == ""
@@ -157,6 +160,7 @@ def test_nothing_shows_before_the_first_call() -> None:
 
 def test_a_resumed_session_s_spend_shows_from_the_start(clock: _Clock) -> None:
     line = Status(_runtime(), spend=1.25)
+    assert line.held == 0
     assert line.frame() == "[0s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $1.25]"
     _call(line, clock, sec=2.0, event=_complete(spend=0.5))
     assert line.frame() == "[2s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $1.75]"
@@ -173,6 +177,30 @@ def test_an_ended_call_shows_the_sums_without_a_spinner(clock: _Clock) -> None:
     )
     _call(line, clock, sec=83.0, event=_complete(tokens, spend=0.42))
     assert line.frame() == "[1m 23s 12K↑ 3400↓ 9000↟ 210K↡ (91%↡ 117%↔) $0.42]"
+
+
+def test_a_credit_charge_shows_beside_the_dollars(clock: _Clock) -> None:
+    line = _status()
+    response = Response(
+        records=(AssistantMessage(content="x"),),
+        stop_reason="end_turn",
+        credits=0.25,
+    )
+    completed = types.ModelResponseCompleted(outcome=Succeeded(value=response))
+    _call(line, clock, sec=1.0, event=completed)
+    assert line.frame() == "[1s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.00 0.25cr]"
+
+
+def test_a_meter_the_provider_left_unreported_reads_unknown(clock: _Clock) -> None:
+    line = _status()
+    response = Response(
+        records=(AssistantMessage(content="x"),),
+        stop_reason="end_turn",
+        unreported=("request", "cache_read"),
+    )
+    completed = types.ModelResponseCompleted(outcome=Succeeded(value=response))
+    _call(line, clock, sec=1.0, event=completed)
+    assert line.frame() == "[1s –↑ 0↓ 0↟ –↡ (–↡ –↔) $0.00]"
 
 
 def test_the_cache_s_share_and_the_window_s_fill_follow_the_sums(clock: _Clock) -> None:
