@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, override
 
 import math
+import time
 
 from treekle import from_plain, json_dumps, json_loads
 
@@ -269,17 +270,25 @@ async def test_a_profile_discovery_failure_is_classified(
 
 
 @pytest.mark.asyncio
-async def test_profile_discovery_preserves_the_retry_after_header() -> None:
+@pytest.mark.parametrize(("advised", "waited"), [(7, 7.0), (3599, 60.0)])
+async def test_profile_discovery_reads_the_retry_after_and_caps_it(
+    advised: int,
+    waited: float,
+) -> None:
     server = _Server(
         replies=[
-            httpx2.Response(429, content=b"not json", headers={"retry-after": "7"}),
+            httpx2.Response(
+                429,
+                content=b"not json",
+                headers={"retry-after": str(advised)},
+            ),
         ],
     )
     async with _Served(server) as shared:
         model = Amazon(resources=shared)["default"]
         with pytest.raises(RateLimitedError, match="not json") as raised:
             _ = [event async for event in model.stream(replace(Request(), retry=False))]
-    assert raised.value.retry_after_sec == 7.0
+    assert raised.value.retry_after_sec == waited
 
 
 @pytest.mark.asyncio
@@ -290,6 +299,25 @@ async def test_an_aws_throttling_type_is_a_rate_limit() -> None:
         model = Amazon(resources=shared)["default"]
         with pytest.raises(RateLimitedError, match="Slow down"):
             _ = [event async for event in model.stream(replace(Request(), retry=False))]
+
+
+@pytest.mark.asyncio
+async def test_a_throttle_s_advised_hour_holds_only_a_probe() -> None:
+    """Measured: a 429 advised 59m59s and the account served again in minutes."""
+    server = _Server(
+        replies=[
+            _profile(),
+            httpx2.Response(429, content=b"slow", headers={"retry-after": "3599"}),
+        ],
+    )
+    async with _Served(server) as shared:
+        model = Amazon(resources=shared)["default"]
+        with pytest.raises(RateLimitedError, match="slow") as raised:
+            _ = [event async for event in model.stream(replace(Request(), retry=False))]
+        held = [state.held_until for state in shared.gate.states().values()]
+    assert raised.value.retry_after_sec == 60.0
+    assert len(held) == 1
+    assert held[0] - time.time() <= 61.0
 
 
 def _profile() -> httpx2.Response:

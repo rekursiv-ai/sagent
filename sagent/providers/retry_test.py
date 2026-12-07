@@ -321,6 +321,18 @@ async def test_a_rate_limit_naming_no_wait_cools_down(clock: _Clock) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_capped_advice_ends_the_hold_at_the_cap(clock: _Clock) -> None:
+    stream, _ = _script(RateLimitedError("slow", retry_after_sec=3_599.0))
+
+    with pytest.raises(RateLimitedError, match="slow") as raised:
+        await _all(retried(stream, gate=FileGate(), key=_KEY, advise_cap_sec=60.0))
+
+    assert raised.value.retry_after_sec == 60.0
+    assert clock.slept == []
+    assert FileGate().states()[_KEY].held_until - clock.now == 60.0
+
+
+@pytest.mark.asyncio
 async def test_a_success_lifts_the_cooldown(clock: _Clock) -> None:
     stream, _ = _script(RateLimitedError("slow"), ["ok"])
     await _all(_retried(stream))

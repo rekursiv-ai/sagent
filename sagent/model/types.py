@@ -174,6 +174,10 @@ class Response:
     """The ``tokens`` meters the provider did not report, as ``TokenCount`` names
     them; each reads ``0`` in ``tokens`` but is unknown, not measured."""
 
+    credits: float | None = None
+    """The vendor's credit charge for the reply, where it bills credits instead of
+    tokens (Kiro); ``None`` when it named none."""
+
     measurement: RequestMeasurement | None = field(default=None, compare=False)
     """The exact request's measured prompt, captured by the caller before streaming."""
 

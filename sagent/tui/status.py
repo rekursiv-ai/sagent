@@ -14,7 +14,7 @@ Typical usage example:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import time
 
@@ -28,6 +28,12 @@ if TYPE_CHECKING:
 
 
 __all__ = ["Status", "count", "elapsed"]
+
+
+_PROMPT_METERS: Final = frozenset(
+    {"request", "cache_write", "cache_write_1h", "cache_read"},
+)
+"""The meters that sum to the prompt whose cache share is shown."""
 
 
 class Status:
@@ -54,6 +60,10 @@ class Status:
         self.spinner = spinner
         self.tokens = TokenCount()
         self.spend = spend
+        self.credits = 0.0
+        self.unreported: set[str] = set()
+        """Meters a reply this session counted left unreported, which are unknown,
+        not zero."""
         # What the window holds: the last reply's prompt and reply, or what a
         # compaction left.
         self.held = 0
@@ -70,7 +80,10 @@ class Status:
         now = time.monotonic()
         if isinstance(event, types.ModelResponseStarted):
             self._call, self._streamed = now, 0
-        elif isinstance(event, types.ModelResponseTextStreamed):
+        elif (
+            isinstance(event, types.ModelResponseTextStreamed)
+            and self._call is not None
+        ):
             self._streamed += len(event.text)
         # A suspended call has ended too: the wait is the runtime's, not the call's.
         elif isinstance(
@@ -85,6 +98,9 @@ class Status:
                 tokens = response.tokens
                 self.tokens += tokens
                 self.spend += response.spend.total
+                self.unreported |= set(response.unreported)
+                if response.credits is not None:
+                    self.credits += response.credits
                 self.held = tokens.prompt + tokens.response
             if self._call is not None:
                 self.seconds += now - self._call
@@ -155,16 +171,26 @@ class Status:
         t = self.tokens
         settings = rt.model.settings
         window = settings.context_size.tokens
-        cached = f"{t.cache_read / t.prompt if t.prompt else 0:.0%}↡"
-        filled = f" {self.held / window:.0%}↔" if window > 0 else ""
+        prompt_known = not (self.unreported & _PROMPT_METERS)
+        cached = (
+            f"{t.cache_read / t.prompt if t.prompt else 0:.0%}↡"
+            if prompt_known
+            else "–↡"
+        )
+        if window <= 0:
+            filled = ""
+        elif self.unreported:
+            filled = " –↔"
+        else:
+            filled = f" {self.held / window:.0%}↔"
         metrics = (
             f"{elapsed(self.seconds + running)}"
-            f" {count(t.request)}↑"
-            f" {count(t.response + streamed)}↓"
-            f" {count(t.cache_write + t.cache_write_1h)}↟"
-            f" {count(t.cache_read)}↡"
+            f" {self._meter('request', t.request)}↑"
+            f" {self._meter('response', t.response + streamed)}↓"
+            f" {self._meter('cache_write', t.cache_write + t.cache_write_1h)}↟"
+            f" {self._meter('cache_read', t.cache_read)}↡"
             f" ({cached}{filled})"
-            f" ${self.spend:.2f}"
+            f" ${self.spend:.2f}" + (f" {self.credits:.2f}cr" if self.credits else "")
         )
         background = sum(job.status != "running" for job in rt.jobs.values())
         reason = " ".join(
@@ -176,6 +202,10 @@ class Status:
             if part
         )
         return f"[{metrics}{f'; {reason}' if reason else ''}]"
+
+    def _meter(self, name: str, tokens: int) -> str:
+        """Return ``tokens`` as the status shows it; ``–`` where it is unknown."""
+        return "–" if name in self.unreported else count(tokens)
 
     def _wait(self, running: float, *, now: float) -> str:
         """Return what the agent waits on, once that is worth saying."""

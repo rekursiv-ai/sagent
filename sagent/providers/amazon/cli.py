@@ -40,7 +40,6 @@ from treekle import ReadError, from_plain, json_dumps
 
 from sagent.journal.types import ToolCall
 from sagent.lib.userdirs import cache_dir, relocated_base_dir_variables
-from sagent.model.cost import TokenCount
 from sagent.model.exceptions import (
     AuthError,
     DisconnectedError,
@@ -189,9 +188,17 @@ class KiroCLIModel(ConversationModel[KiroCLI]):
 
     cli: ClassVar[str] = "kiro-cli"
 
+    answer_sec: ClassVar[float] = 180.0
+    """How long a turn's first message may take before the account counts as throttled.
+
+    A throttled ``kiro-cli`` answers nothing at all and retries inside itself, so
+    only the direct route's 429 names the wait; without this bound the turn sits
+    until ``quiet_sec`` and reads as a disconnect.
+    """
+
     @override
     def _turn(self) -> Turn:
-        return Turn(unreported=tuple(_METERS.values()))
+        return Turn(unreported=_UNREPORTED)
 
     @override
     async def count(self, request: Request) -> int:
@@ -287,6 +294,7 @@ class KiroCLIModel(ConversationModel[KiroCLI]):
             home=home,
             started_with=started_with,
             quiet_sec=self.quiet_sec,
+            answer_sec=self.answer_sec,
         )
         self.provider.started(self)
         await session.open(cwd=home / "workdir", model=self._model_id())
@@ -337,6 +345,7 @@ class _Kiro(Conversation):
         home: Path,
         started_with: tuple[str, ...],
         quiet_sec: float,
+        answer_sec: float = KiroCLIModel.answer_sec,
     ) -> None:
         super().__init__(
             process,
@@ -345,6 +354,7 @@ class _Kiro(Conversation):
             started_with=started_with,
             quiet_sec=quiet_sec,
         )
+        self._answer_sec = answer_sec
         self.session_id = ""  # pragma: no mutate[truthiness] -- Only truth is read.
         self.served = ""
         """The model Kiro last said the session runs, as it names it."""
@@ -352,7 +362,7 @@ class _Kiro(Conversation):
         # ``initialize`` and ``session/new`` are requests 1 and 2.
         self._asked = 2
         self._prompt_id: int | None = None
-        self._reported: dict[str, int] = {}
+        self._credits: float | None = None
 
     async def open(self, *, cwd: Path, model: str) -> None:
         """Initialize the connection and open the session our agent runs in.
@@ -422,8 +432,20 @@ class _Kiro(Conversation):
           RefusedError: The model refused.
 
         """
+        first = True
         while True:
-            message = await self._next(mount)
+            if first:
+                try:
+                    async with asyncio.timeout(self._answer_sec):
+                        message = await self._next(mount)
+                except TimeoutError:
+                    raise RateLimitedError(
+                        f"kiro-cli answered nothing within {self._answer_sec:g}"
+                        " seconds; the account may be rate limited.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+                    ) from None
+                first = False
+            else:
+                message = await self._next(mount)
             if not isinstance(message, ToolCall) and (
                 failure := _agent_failure(message)
             ):
@@ -472,20 +494,14 @@ class _Kiro(Conversation):
             await stdin.drain()
 
     def _settled(self, message: Mapping[str, object], *, turn: Turn) -> None:
-        """Take the prompt's answer: the turn's end, its usage, or its failure."""
+        """Take the prompt's answer: the turn's end, its credit charge, or its failure."""
         self._prompt_id = None
-        reported = self._reported
-        self._reported = {}
         if "error" in message:
             raise _failure(_object(message["error"]))
         if _object(message.get("result")).get("stopReason") == "refusal":
             raise RefusedError("kiro-cli: the model refused")
-        turn.tokens = TokenCount(
-            request=reported.get("request", 0),
-            response=reported.get("response", 0),
-            cache_read=reported.get("cache_read", 0),
-        )
-        turn.unreported = tuple(m for m in _METERS.values() if m not in reported)
+        turn.unreported = _UNREPORTED
+        turn.credits, self._credits = self._credits, None
         turn.served = self.served
 
     def _update(self, update: Mapping[str, object], *, turn: Turn) -> TextChunk | None:
@@ -526,7 +542,7 @@ class _Kiro(Conversation):
     # "Handle session updates") names but does not spell; check them against a
     # real ``kiro-cli acp``. A meter none reports stays unknown, never zero.
     def _usage(self, meta: Mapping[str, object]) -> None:
-        """Add a ``turn_completion``'s token counts to the prompt's."""
+        """Add a ``turn_completion``'s credit charge to the prompt's."""
         if meta.get("kind") != "turn_completion":
             return
         for summary in from_plain(
@@ -534,10 +550,12 @@ class _Kiro(Conversation):
             list[dict[str, object]],
             default=[],
         ):
-            for name, meter in _METERS.items():
-                value = summary.get(name)
-                if isinstance(value, int):
-                    self._reported[meter] = self._reported.get(meter, 0) + value
+            usage = summary.get("usage")
+            if summary.get("unit") != "credit":
+                continue
+            if isinstance(usage, bool) or not isinstance(usage, (int, float)):
+                continue
+            self._credits = (self._credits or 0.0) + float(usage)
 
     async def _respond(self, message: Mapping[str, object]) -> None:
         """Answer a request ``kiro-cli`` makes of us, so it never waits on one."""
@@ -617,12 +635,14 @@ class _Kiro(Conversation):
         raise DisconnectedError(said)
 
 
-_METERS: Final = {
-    "inputTokens": "request",
-    "outputTokens": "response",
-    "cacheReadInputTokens": "cache_read",
-}
-"""Each usage field a turn's summary may carry, and the meter it counts."""
+_UNREPORTED: Final = (
+    "request",
+    "response",
+    "cache_write",
+    "cache_write_1h",
+    "cache_read",
+)
+"""Every token meter, as Kiro reports credits and no token counts."""
 
 _ACP_SEC: Final = 60.0
 """How long ``kiro-cli`` may take to answer ``initialize`` or ``session/new``."""

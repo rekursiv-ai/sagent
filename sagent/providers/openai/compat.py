@@ -110,6 +110,14 @@ class OpenAICompatible(HasModels, AsyncResource):
     temperature: ClassVar[float | None] = 1.0
     """The sampling temperature every request sends; ``None`` sends none."""
 
+    advised_wait_cap_sec: ClassVar[float | None] = None
+    """The longest wait to trust from this endpoint's rate limits, in seconds.
+
+    ``None`` trusts what the server advises. Set where its throttles were
+    measured to overstate their wait, so a shared hold ends when the account
+    serves again.
+    """
+
     def __init__(
         self,
         *,
@@ -339,6 +347,7 @@ class OpenAICompatible(HasModels, AsyncResource):
             key=key,
             retries=retries,
             recheck_quota=recheck_quota,
+            advise_cap_sec=self.advised_wait_cap_sec,
         ):
             yield event
 

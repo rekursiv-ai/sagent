@@ -764,6 +764,24 @@ def test_a_reply_without_token_usage_used_nothing(
     )
 
 
+def test_a_kiro_credit_charge_is_captured_and_the_tokens_stay_unknown() -> None:
+    reader = _reader()
+    reader.feed(_completed(usage={"kiro:credits": {"value": 0.5, "unit": "credit"}}))
+
+    response = reader.response()
+
+    assert response.credits == 0.5
+    assert response.tokens == TokenCount()
+    assert response.unreported == (
+        "request",
+        "response",
+        "cache_write",
+        "cache_write_1h",
+        "cache_read",
+    )
+    assert response.spend.total == pytest.approx(0.5 * 0.04)
+
+
 @pytest.mark.parametrize(
     ("usage", "expected"),
     [
