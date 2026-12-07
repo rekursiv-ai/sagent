@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 
-__all__ = ["expiry_sec", "home", "read_oidc_token", "sign_in", "signed_in"]
+__all__ = ["expiry_sec", "home", "read_oidc_token", "renew", "sign_in", "signed_in"]
 
 
 def home(account: str | None) -> Path:
@@ -68,12 +68,8 @@ async def sign_in(account: str | None, *, headless: bool) -> None:
         opens, and opens one where it can.
 
     """
-    env = {key: value for key, value in os.environ.items() if key != "KIRO_API_KEY"}
-    logins = Logins(Path.home() / ".kiro" / "settings", own_directory=True)
-    base = logins.path(account).parent
-    env["KIRO_HOME"] = str(base)
-    if account is not None:
-        env |= relocated_base_dir_variables(base)
+    env = _environment(account)
+    logins = Logins(Path.home() / ".kiro" / "settings")
     await _logout(env)
     await cli_sign_in(
         "kiro-cli",
@@ -84,6 +80,36 @@ async def sign_in(account: str | None, *, headless: bool) -> None:
         tty=True,
     )
     await logins.added(account)
+
+
+async def renew(account: str | None) -> None:
+    """Renew the account's access token, by letting its own CLI refresh it.
+
+    Kiro's refresh token rotates, so only ``kiro-cli`` may use it; a ``whoami``
+    refreshes the stored token as it reads the login.
+
+    Args:
+      account: The account to renew; ``None`` for the default.
+
+    Raises:
+      AuthError: ``kiro-cli`` is missing, or could not renew the login.
+
+    """
+    try:
+        async with await Child.start(
+            "kiro-cli",
+            "whoami",
+            env=_environment(account),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        ) as child:
+            await child.process.communicate()
+            status = await child.exited()
+    except OSError:
+        raise AuthError("Kiro's login could not be renewed.") from None
+    if status:
+        raise AuthError("Kiro's login could not be renewed.")
 
 
 def read_oidc_token(path: Path) -> _Token:
@@ -105,7 +131,7 @@ def read_oidc_token(path: Path) -> _Token:
             ).fetchone(),
         )
     if row is None:
-        raise AuthError("Kiro has no login; run kiro-cli login.")
+        raise AuthError("Kiro has no login.")
     value = row[0]
     if not isinstance(value, str):
         raise AuthError("Kiro's stored login is not JSON text.")
@@ -137,3 +163,17 @@ async def _logout(env: Mapping[str, str]) -> None:
         stderr=asyncio.subprocess.PIPE,
     ) as child:
         await child.process.communicate()
+
+
+def _environment(account: str | None) -> dict[str, str]:
+    """Return the environment that points ``kiro-cli`` at the account's store."""
+    env = {key: value for key, value in os.environ.items() if key != "KIRO_API_KEY"}
+    base = (
+        Logins(Path.home() / ".kiro" / "settings", own_directory=True)
+        .path(account)
+        .parent
+    )
+    env["KIRO_HOME"] = str(base)
+    if account is not None:
+        env |= relocated_base_dir_variables(base)
+    return env

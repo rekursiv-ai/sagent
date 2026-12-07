@@ -399,7 +399,7 @@ async def test_kiro_s_own_requests_are_answered_never_left_waiting(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("message", "kind"),
+    ("message", "kind", "said"),
     [
         (
             {
@@ -412,6 +412,7 @@ async def test_kiro_s_own_requests_are_answered_never_left_waiting(
                 },
             },
             RateLimitedError,
+            "slow",
         ),
         (
             {
@@ -424,6 +425,7 @@ async def test_kiro_s_own_requests_are_answered_never_left_waiting(
                 },
             },
             RateLimitedError,
+            "x",
         ),
         (
             {
@@ -432,6 +434,7 @@ async def test_kiro_s_own_requests_are_answered_never_left_waiting(
                 "params": {"message": "Too many requests"},
             },
             RateLimitedError,
+            "Too many requests",
         ),
         (
             {
@@ -440,19 +443,45 @@ async def test_kiro_s_own_requests_are_answered_never_left_waiting(
                 "error": {"code": -32_000, "message": "Authentication required"},
             },
             AuthError,
+            "run `sagent login --provider kiro-cli`",
         ),
-        (_answered(3, stop="refusal"), RefusedError),
+        (
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "error": {"code": -32_000, "message": "Please sign in"},
+            },
+            AuthError,
+            "Please sign in; run `sagent login --provider kiro-cli`",
+        ),
+        (_answered(3, stop="refusal"), RefusedError, "the model refused"),
         (
             {"jsonrpc": "2.0", "id": 3, "error": {"code": -32_603, "message": "boom"}},
             RuntimeError,
+            "kiro-cli: boom",
+        ),
+        (
+            {"jsonrpc": "2.0", "id": 3, "error": {"code": -32_603}},
+            RuntimeError,
+            "kiro-cli: kiro-cli failed",
         ),
     ],
-    ids=["throttling", "retry-type", "notification", "auth", "refusal", "other"],
+    ids=[
+        "throttling",
+        "retry-type",
+        "notification",
+        "auth",
+        "sign-in",
+        "refusal",
+        "other",
+        "no-message",
+    ],
 )
 async def test_a_failed_turn_raises_what_kiro_says(
     kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
     message: dict[str, object],
     kind: type[Exception],
+    said: str,
 ) -> None:
     session, stdout, _ = kiro
     await session.prompt("hi")
@@ -460,6 +489,7 @@ async def test_a_failed_turn_raises_what_kiro_says(
     with pytest.raises(kind) as raised:
         await _turn(session)
     assert type(raised.value) is kind
+    assert said in str(raised.value)
 
 
 @pytest.mark.asyncio
@@ -1224,7 +1254,7 @@ async def test_a_failed_write_says_kiro_exited(failure: type[OSError]) -> None:
         (
             [{"jsonrpc": "2.0", "id": 1, "error": {"message": "please log in"}}],
             AuthError,
-            r"please log in; run kiro-cli login$",
+            r"please log in; run `sagent login --provider kiro-cli`$",
         ),
         ([], DisconnectedError, r"^kiro-cli stdout closed before it answered init"),
     ],

@@ -723,7 +723,7 @@ def _failure(error: Mapping[str, object]) -> Exception:
         return RateLimitedError(message)
     lowered = message.casefold()
     if "authenticat" in lowered or "sign in" in lowered or "log in" in lowered:
-        return AuthError(f"{message}; run kiro-cli login")
+        return AuthError(f"{message}; run `sagent login --provider kiro-cli`")
     return RuntimeError(f"kiro-cli: {message}")
 
 
