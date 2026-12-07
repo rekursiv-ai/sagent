@@ -717,11 +717,13 @@ async def test_a_niced_group_lowers_its_session_s_autogroup(started: list[int]) 
     """The kernel takes one such change per 100ms system-wide: another may win."""
     seen: list[str] = []
     async with asyncio.timeout(3):
-        while not seen or not seen[-1].endswith(" nice 7\n"):
+        while True:
             child = await Child.start("sleep", "30", group=True, nice=7)
             started.append(child.process.pid)
             seen.append(_autogroup(child.process.pid))
             await child.stop()
+            if seen[-1].endswith(" nice 7\n"):
+                break
             await asyncio.sleep(0.1)  # house-ignore[sleep] -- One autogroup per 100 ms.
 
 
