@@ -39,7 +39,6 @@ from sagent.journal.types import (
     ContextClear,
     SessionContext,
     SystemMessage,
-    Thinking,
     ToolCall,
     ToolMessage,
     UserMessage,
@@ -50,7 +49,13 @@ from sagent.model.exceptions import ContextOverflowError, DisconnectedError
 from sagent.model.types import CallChunk
 from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
-from sagent.providers.cli_conversation import answer_held
+from sagent.providers.cli_conversation import (
+    Seen,
+    answer_held,
+    heard,
+    tool_digest,
+    unseen,
+)
 from sagent.providers.cli_login import cli_sign_in
 from sagent.providers.login import Logins
 from sagent.providers.resources import SharedResources, cli_exit_message
@@ -68,7 +73,6 @@ if TYPE_CHECKING:
     from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
     from sagent.model.types import Request, Response, TextChunk
     from sagent.providers.types import ProviderResources, ToolMount, UsageWindow
-    from sagent.tools.types import Tool
 
 
 __all__ = ["AnthropicCLI", "AnthropicCLIModel"]
@@ -349,7 +353,7 @@ class AnthropicCLIModel(AsyncResource):
         command = self.command(request, url=mount.url)
         # A process serves one command line (its prompt and settings), one tool
         # set, one login.
-        started_with = (*command, _digest(request.tools), json_dumps(env))
+        started_with = (*command, tool_digest(request.tools), json_dumps(env))
         try:
             claude = self._claude
             unseen = (
@@ -556,12 +560,21 @@ class _Claude:
     def __init__(self, process: Process, *, started_with: tuple[str, ...]) -> None:
         self.process = process
         self.started_with = started_with
-        # pragma: no mutate start -- ``saw`` sets both before ``unseen`` reads them.
-        self.seen: tuple[SessionRecord, ...] = ()
-        self.held: tuple[ToolCall, ...] = ()
-        # pragma: no mutate end
+        self._seen: Seen | None = None
         self.waiting: tuple[SessionRecord, ...] = ()
         """Notes that came with tool results, for the next user line to carry."""
+
+    @property
+    def seen(self) -> Seen:
+        """Return what this process has heard and said, as of its last reply."""
+        # A process that never replied is stopped, so none is asked this.
+        assert isinstance(self._seen, Seen)
+        return self._seen
+
+    @property
+    def held(self) -> tuple[ToolCall, ...]:
+        """Return the calls its last reply made, which wait for results."""
+        return self.seen.held
 
     def unseen(
         self,
@@ -582,51 +595,9 @@ class _Claude:
           unseen: The records this process has not seen, or ``None``.
 
         """
-        if (
-            started_with != self.started_with
-            or tuple(records[: len(self.seen)]) != self.seen
-        ):
+        if started_with != self.started_with:
             return None
-        # Usage and settings records are ours alone; the model never sees them.
-        unseen = [
-            record
-            for record in records[len(self.seen) :]
-            if isinstance(
-                record,
-                (
-                    UserMessage,
-                    AgentMessage,
-                    SystemMessage,
-                    SessionContext,
-                    AssistantMessage,
-                    Thinking,
-                    ToolCall,
-                    ToolMessage,
-                    ContextClear,
-                ),
-            )
-        ]
-        if self.held:
-            answered = {
-                record.call_id for record in unseen if isinstance(record, ToolMessage)
-            }
-            # A note that arrives with the results waits for the next user line.
-            results = [
-                r for r in unseen if not isinstance(r, (SystemMessage, SessionContext))
-            ]
-            exact = len(answered) == len(results) and answered == {
-                c.call_id for c in self.held
-            }
-            return unseen if exact else None
-        if unseen and all(
-            isinstance(
-                record,
-                (UserMessage, AgentMessage, SystemMessage, SessionContext),
-            )
-            for record in unseen
-        ):
-            return unseen
-        return None
+        return unseen(records, seen=self.seen)
 
     async def say(self, content: list[dict[str, object]]) -> None:
         stdin = self.process.stdin
@@ -707,10 +678,7 @@ class _Claude:
 
     def saw(self, records: Sequence[SessionRecord], *, response: Response) -> None:
         """Record that this process has seen ``records`` and given ``response``."""
-        self.seen = (*records, *response.records)
-        self.held = tuple(
-            record for record in response.records if isinstance(record, ToolCall)
-        )
+        self._seen = heard(self._seen, records, response=response, context_tokens=0)
 
 
 def _content(
@@ -785,11 +753,6 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
 def _ours(call: ToolCall) -> ToolCall:
     """Return ``call`` named as our tool: it reaches the model under the MCP server's name."""
     return replace(call, name=call.name.removeprefix("mcp__sagent__"))
-
-
-def _digest(tools: Sequence[Tool]) -> str:
-    offered = [[tool.name, tool.description, mutable(tool.schema)] for tool in tools]
-    return hashlib.sha256(json_dumps(offered).encode()).hexdigest()
 
 
 def _unified_headers(event: dict[str, object]) -> dict[str, str]:

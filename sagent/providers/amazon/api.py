@@ -155,7 +155,7 @@ class Amazon(ResponsesCompatible):
     @override
     async def endpoint(self) -> str:
         """Return the explicit endpoint, or the runtime in the discovered region."""
-        if self._base_url or os.environ.get(self.base_url_variable) is not None:
+        if self._base_url or os.environ.get(self.base_url_variable) not in (None, ""):
             return await super().endpoint()
         return f"https://runtime.{self._region}.kiro.dev/v1"
 

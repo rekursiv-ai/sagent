@@ -330,6 +330,9 @@ async def test_a_new_user_line_reaches_the_running_claude(
     )
     events = await _stream(model, second)
     assert _response(events).records == (AssistantMessage(content="Again"),)
+    running = model._claude
+    assert running is not None
+    assert (running.seen.turns, running.seen.context_tokens) == (2, 0)
     ((_, said),) = claude.processes()
     assert _text(*said) == ["User: hi", "more\n\n[from lead]: ping\n\nunsigned"]
 

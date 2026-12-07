@@ -13,12 +13,15 @@ Typical usage example:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, ClassVar, override
 
+import asyncio
 import hashlib
 
-from treekle import json_dumps, mutable
+from treekle import json_dumps, json_loads, mutable
 
 from sagent.journal.types import (
     AgentMessage,
@@ -33,22 +36,34 @@ from sagent.journal.types import (
     UserMessage,
     labeled_text,
 )
+from sagent.model.cost import TokenCount
+from sagent.model.exceptions import DisconnectedError
+from sagent.model.types import Response
+from sagent.providers.resources import cli_exit_message
+from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from asyncio.subprocess import Process
+    from collections.abc import AsyncIterator, Sequence
+    from pathlib import Path
 
     from sagent.journal.types import Attachment
-    from sagent.model.types import Response
-    from sagent.providers.types import ToolMount
+    from sagent.model.capability import ModelCapability, ModelSettings
+    from sagent.model.types import Request, TextChunk
+    from sagent.providers.types import Provider, ToolMount
     from sagent.tools.types import Tool
 
 
 __all__ = [
+    "Conversation",
+    "ConversationModel",
     "Seen",
+    "Turn",
     "answer_held",
     "attachment_line",
     "heard",
+    "line_object",
     "prompt_line",
     "tool_digest",
     "transcript",
@@ -69,6 +84,348 @@ class Seen:
 
     context_tokens: int
     """About how many tokens the conversation it holds fills."""
+
+
+@dataclass(slots=True, kw_only=True)
+class Turn:
+    """One stream's share of a turn: its words, calls, usage, and model."""
+
+    text: list[str] = field(default_factory=list[str])
+    calls: list[ToolCall] = field(default_factory=list[ToolCall])
+    tokens: TokenCount = field(default_factory=TokenCount)
+    unreported: tuple[str, ...] = ()
+    served: str = ""
+
+    def response(self, *, capability: ModelCapability) -> Response:
+        """Return this stream's reply, costed.
+
+        Args:
+          capability: The model replying, whose prices cost the reply.
+
+        Returns:
+          response: The text and calls, their tokens and cost, and the model served.
+
+        """
+        records: list[AssistantMessage | ToolCall] = []
+        if self.text:
+            records.append(AssistantMessage(content="".join(self.text)))
+        records.extend(self.calls)
+        return Response(
+            records=tuple(records),
+            tokens=self.tokens,
+            spend=capability.prices[
+                "auto",
+                self.tokens.prompt,
+                datetime.now(UTC).date(),
+            ]
+            * self.tokens,
+            stop_reason="tool_use" if self.calls else "end_turn",
+            model=self.served,
+            unreported=self.unreported,
+        )
+
+
+class Conversation(ABC):
+    """One running CLI process and what it has heard.
+
+    Args:
+      process: The CLI process, with stdin and stdout pipes.
+      home: The process's temporary home.
+      cli: The executable's name, used in disconnect errors.
+      started_with: The prompt and settings this process alone can continue.
+      quiet_sec: How long the CLI may say nothing before it counts as dropped.
+
+    """
+
+    def __init__(
+        self,
+        process: Process,
+        *,
+        home: Path,
+        cli: str,
+        started_with: tuple[str, ...],
+        quiet_sec: float,
+    ) -> None:
+        self.process = process
+        self.home = home
+        self.started_with = started_with
+        self.pending: tuple[SessionRecord, ...] = ()
+        self._cli = cli
+        self._quiet_sec = quiet_sec
+        self._seen: Seen | None = None
+        self._line: asyncio.Task[bytes] | None = None
+        self._call: asyncio.Task[ToolCall] | None = None
+        self._expecting = False
+
+    @property
+    def seen(self) -> Seen:
+        """Return what this process has heard and said, as of its last reply."""
+        assert isinstance(self._seen, Seen)
+        return self._seen
+
+    @property
+    def held(self) -> tuple[ToolCall, ...]:
+        """Return the calls its last reply made, which wait for results."""
+        return self.seen.held
+
+    @abstractmethod
+    async def prompt(self, text: str) -> None:
+        """Start a turn carrying ``text``."""
+
+    @abstractmethod
+    def read(self, turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+        """Read the CLI until the turn ends or it calls our tools."""
+
+    def unseen(
+        self,
+        records: Sequence[SessionRecord],
+        *,
+        started_with: tuple[str, ...],
+    ) -> Sequence[SessionRecord] | None:
+        """Return what ``records`` adds for this process; ``None`` if it cannot take it.
+
+        Args:
+          records: The whole conversation the next turn answers.
+          started_with: What a process for that turn would be started with.
+
+        Returns:
+          unseen: The records this process has not seen, or ``None``.
+
+        """
+        if started_with != self.started_with:
+            return None
+        added = unseen(records, seen=self.seen)
+        if added is None and self.pending and tuple(records) == self.seen.records:
+            return list[SessionRecord]()
+        return added
+
+    def saw(
+        self,
+        records: Sequence[SessionRecord],
+        *,
+        response: Response,
+        context_tokens: int,
+    ) -> None:
+        """Record that this process heard ``records`` and replied ``response``.
+
+        Args:
+          records: The conversation it was asked to answer.
+          response: Its reply, which may stop at calls.
+          context_tokens: About how many tokens that conversation fills.
+
+        """
+        self._seen = heard(
+            self._seen,
+            records,
+            response=response,
+            context_tokens=context_tokens,
+        )
+
+    @abstractmethod
+    async def cancel(self) -> None:
+        """Cancel the turn in flight if the CLI has a cancel operation."""
+
+    def close(self) -> None:
+        """Stop waiting on the process and on our server."""
+        for task in (self._line, self._call):
+            if task is not None:
+                task.cancel()
+
+    async def _next(self, mount: ToolMount) -> dict[str, object] | ToolCall:
+        """Return the next CLI message, or a call that reached our server."""
+        stdout = self.process.stdout
+        assert isinstance(stdout, asyncio.StreamReader)
+        # Kept across calls: a read cancelled midway could drop part of a line.
+        if self._line is None:
+            self._line = asyncio.ensure_future(stdout.readline())
+        waiting: set[asyncio.Future[bytes] | asyncio.Future[ToolCall]] = {self._line}
+        if self._expecting:
+            if self._call is None:
+                self._call = asyncio.ensure_future(mount.called())
+            waiting.add(self._call)
+        done, _ = await asyncio.wait(
+            waiting,
+            timeout=self._quiet_sec,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise DisconnectedError(
+                f"{self._cli} went quiet for {self._quiet_sec:g} seconds",
+            )
+        if self._line not in done and self._call is not None:
+            call, self._call = self._call.result(), None
+            self._expecting = False
+            return call
+        raw, self._line = self._line.result(), None
+        if not raw:
+            said = await cli_exit_message(
+                f"{self._cli} stdout closed before its answer",
+                process=self.process,
+            )
+            raise DisconnectedError(said)
+        return line_object(raw)
+
+
+class ConversationModel[ProviderT: Provider](AsyncResource, ABC):
+    """One model that reuses a running CLI only for turns it can continue."""
+
+    cli: ClassVar[str]
+    """The executable's name, used in prompts and disconnect errors."""
+
+    respawn_turns: ClassVar[int] = 100
+    """Turns one CLI serves before a fresh one replaces it."""
+
+    respawn_fraction: ClassVar[float] = 0.5
+    """Share of the window a conversation may fill before it is replaced."""
+
+    quiet_sec: ClassVar[float] = 600.0
+    """How long the CLI may say nothing before the turn counts as dropped."""
+
+    def __init__(
+        self,
+        *,
+        provider: ProviderT,
+        capability: ModelCapability,
+        settings: ModelSettings,
+    ) -> None:
+        self._provider = provider
+        self._capability = capability
+        self._settings = settings
+        self._mount: ToolMount | None = None
+        self._session: Conversation | None = None
+
+    @property
+    def provider(self) -> ProviderT:
+        """Return the provider serving this model."""
+        return self._provider
+
+    @property
+    def capability(self) -> ModelCapability:
+        """Return every setting this model offers."""
+        return self._capability
+
+    @property
+    def settings(self) -> ModelSettings:
+        """Return the settings chosen."""
+        return self._settings
+
+    @settings.setter
+    def settings(self, settings: ModelSettings) -> None:
+        """Choose ``settings``; raise unless the capability offers each choice."""
+        self._capability.check(settings)
+        self._settings = settings
+
+    @override
+    async def aclose(self) -> None:
+        await self._stop()
+        mount, self._mount = self._mount, None
+        if mount is not None:
+            await self.provider.resources.tool_server.unmount(mount)
+
+    @abstractmethod
+    async def count(self, request: Request) -> int:
+        """Return an estimate of the tokens ``request`` would send."""
+
+    async def _stream(self, request: Request) -> AsyncIterator[TextChunk | Response]:
+        """Yield one CLI turn, unpaced."""
+        records = tuple(request.records)
+        mount = await self._mounted()
+        mount.offer(request.tools)
+        started_with = self._started_with(request)
+        turn = self._turn()
+        try:
+            session = self._session
+            added = (
+                session.unseen(records, started_with=started_with)
+                if session is not None
+                else None
+            )
+            # Read before answering, which empties it: answered calls continue
+            # the prompt in flight, and a new prompt would start another.
+            continuing = session is not None and bool(session.held)
+            if (
+                session is None
+                or added is None
+                or (not continuing and self._worn(session))
+            ):
+                session = await self._start(request, started_with=started_with)
+            elif continuing:
+                session.pending = (
+                    *session.pending,
+                    *await answer_held(
+                        added,
+                        held=session.held,
+                        mount=mount,
+                        cli=self.cli,
+                    ),
+                )
+            else:
+                await session.prompt(
+                    "\n\n".join(
+                        line
+                        for record in (*session.pending, *added)
+                        if (line := prompt_line(record, cli=self.cli))
+                    ),
+                )
+                session.pending = ()
+            async for chunk in session.read(turn, mount=mount):
+                yield chunk
+            response = turn.response(capability=self.capability)
+        except BaseException:
+            # The process is mid-turn, so its conversation no longer matches.
+            await self._stop()
+            raise
+        session.saw(
+            records,
+            response=response,
+            context_tokens=await self.count(request),
+        )
+        yield response
+
+    def _started_with(self, request: Request) -> tuple[str, ...]:
+        """Return the prompt and settings a process can continue."""
+        return (
+            *request.system,
+            tool_digest(request.tools),
+            self._model_id(),
+            self.settings.thinking_effort,
+        )
+
+    def _turn(self) -> Turn:
+        """Return an empty accumulator for one stream."""
+        return Turn()
+
+    @abstractmethod
+    def _model_id(self) -> str:
+        """Return the id the CLI takes."""
+
+    async def _mounted(self) -> ToolMount:
+        if self._mount is None:
+            self._mount = await self.provider.resources.tool_server.mount()
+        return self._mount
+
+    @abstractmethod
+    async def _start(
+        self,
+        request: Request,
+        *,
+        started_with: tuple[str, ...],
+    ) -> Conversation:
+        """Start a fresh CLI and tell it the conversation."""
+
+    @abstractmethod
+    async def _stop(self) -> None:
+        """Stop the current CLI and cancel its tool mount."""
+
+    # A long-lived CLI accretes state of its own; a fresh one between turns,
+    # told the conversation, starts clean before its window fills.
+    def _worn(self, session: Conversation) -> bool:
+        """Whether ``session`` has served enough turns, or context, to retire."""
+        window = self.capability.limits.max_request_tokens
+        return (
+            session.seen.turns >= self.respawn_turns
+            or session.seen.context_tokens > window * self.respawn_fraction
+        )
 
 
 def heard(
@@ -270,6 +627,14 @@ def tool_digest(tools: Sequence[Tool]) -> str:
 def attachment_line(attachment: Attachment, *, cli: str) -> str:
     """Return the line that stands for ``attachment`` in what ``cli`` is sent."""
     return f"[an {attachment.mime_descriptor} attachment, which {cli} cannot send]"
+
+
+def line_object(line: bytes) -> dict[str, object]:
+    """Return one JSON object line, or ``{}`` for a warning or other JSON value."""
+    try:
+        return json_loads(line, dict[str, object])
+    except ValueError:
+        return {}
 
 
 def _note(record: SessionRecord) -> str:

@@ -42,8 +42,9 @@ from sagent.model.exceptions import (
     RefusedError,
 )
 from sagent.model.types import Request, Response, TextChunk
-from sagent.providers import cli_login
+from sagent.providers import cli_conversation, cli_login
 from sagent.providers.cli_conversation import (
+    Turn,
     answer_held,
     prompt_line,
     tool_digest,
@@ -280,7 +281,7 @@ async def test_agy_runs_as_our_agent_in_a_home_of_its_own(
         )
         drained.assert_awaited_once_with()
         with pytest.raises(DisconnectedError, match=r"quiet for 0\.01 seconds$"):
-            await anext(agy.read(cli._Turn(), mount=mount))
+            await anext(agy.read(Turn(), mount=mount))
         gemini = home / ".gemini"
         # ``agy`` lists an MCP tool by name alone; without its schema the model
         # guesses the arguments, or spends a call reading the schema's file.
@@ -337,7 +338,7 @@ async def test_a_turn_streams_the_reply_and_sums_its_step_usage(
     ]
     stdout.feed_data("".join(json_dumps(line) + "\n" for line in lines).encode())
     stdout.feed_eof()
-    turn = cli._Turn()
+    turn = Turn()
 
     assert [chunk async for chunk in agy.read(turn, mount=Mock())] == [
         TextChunk(text="good "),
@@ -369,7 +370,7 @@ def test_missing_or_null_input_tokens_count_as_zero(
         started_with=(),
         quiet_sec=GoogleCLIModel.quiet_sec,
     )
-    turn = cli._Turn()
+    turn = Turn()
     assert agy._step(
         {"step_type": "agent_response", "text_delta": "hi", "usage": usage},
         turn=turn,
@@ -435,12 +436,12 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     offered = Mock()
     mount = Mock(offer=offered, answer=answered_call)
     model = GoogleCLI(resources=Mock())["gemini-flash"]
-    model._agy = old
+    model._session = old
     model._mount = mount
 
     async def start(request: Request, *, started_with: tuple[str, ...]) -> Mock:
         del request, started_with
-        model._agy = fresh
+        model._session = fresh
         return fresh
 
     started = AsyncMock(side_effect=start)
@@ -485,7 +486,7 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     selected = fresh_read if restart else previous_read
     assert selected.call_args is not None
     assert selected.call_args.kwargs == {"mount": mount}
-    assert model._agy is (fresh if restart else old)
+    assert model._session is (fresh if restart else old)
     expected = [call(request.records, response=response, context_tokens=17)]
     assert remembered.call_args_list == ([] if restart else expected)
     assert fresh_remembered.call_args_list == (expected if restart else [])
@@ -509,7 +510,7 @@ async def test_a_note_with_a_held_result_joins_the_next_agy_prompt(
         saw=Mock(),
         pending=(),
     )
-    model._agy = session
+    model._session = session
     model._mount = Mock(offer=Mock(), answer=AsyncMock())
 
     _ = [event async for event in model._stream(Request(records=_HELLO))]
@@ -534,7 +535,7 @@ async def test_stdout_keeps_streaming_while_a_tool_call_has_not_arrived(
         _step("agent_response", text="waiting", usage=(7, 2, 0)),
     ]
     stdout.feed_data("".join(json_dumps(line) + "\n" for line in lines).encode())
-    turn = cli._Turn()
+    turn = Turn()
     stream = agy.read(turn, mount=mount)
     assert await anext(stream) == TextChunk(text="waiting")
     received.assert_awaited_once_with()
@@ -611,10 +612,10 @@ async def test_non_object_lines_are_passed_over(
     agy, stdout = agy_stream
     stdout.feed_data((line + "\n" + json_dumps(_result()) + "\n").encode())
     stdout.feed_eof()
-    turn = cli._Turn()
+    turn = Turn()
 
     assert [chunk async for chunk in agy.read(turn, mount=Mock())] == []
-    assert turn == cli._Turn()
+    assert turn == Turn()
 
 
 def test_an_image_is_named_not_sent() -> None:
@@ -673,7 +674,7 @@ async def test_a_failed_turn_raises_what_agy_says(
     stdout.feed_data(json_dumps(_result(status="ERROR", error=error)).encode() + b"\n")
     stdout.feed_eof()
     with pytest.raises(kind, match=error):
-        _ = [chunk async for chunk in agy.read(cli._Turn(), mount=Mock())]
+        _ = [chunk async for chunk in agy.read(Turn(), mount=Mock())]
 
 
 @pytest.mark.parametrize(
@@ -722,7 +723,7 @@ async def test_stream_forwards_pacing_and_stops_a_failed_or_cancelled_turn(
 ) -> None:
     failure = asyncio.CancelledError() if recheck else RateLimitedError("quota")
 
-    async def read(turn: cli._Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+    async def read(turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
         del turn, mount
         yield TextChunk(text="partial")
         raise failure
@@ -790,7 +791,7 @@ async def test_agy_exiting_before_its_result_is_a_disconnect(
             ).encode(),
         )
     stdout.feed_eof()
-    turn = cli._Turn()
+    turn = Turn()
     stream = agy.read(turn, mount=Mock())
     if text:
         assert await anext(stream) == TextChunk(text=text)
@@ -942,7 +943,7 @@ async def test_steps_that_say_nothing_or_are_no_reply_add_no_text(
     stdout.feed_eof()
     called = AsyncMock()
     answered = AsyncMock()
-    turn = cli._Turn()
+    turn = Turn()
 
     assert [
         chunk
@@ -982,7 +983,7 @@ async def test_closing_lets_go_of_held_calls_and_tolerates_a_home_gone(
     )
     closed = Mock(wraps=agy.close)
     monkeypatch.setattr(agy, "close", closed)
-    model._agy = agy
+    model._session = agy
     provider.started(model)
 
     await provider.aclose()
@@ -992,7 +993,7 @@ async def test_closing_lets_go_of_held_calls_and_tolerates_a_home_gone(
     released.assert_awaited_once_with(process)
     pools.assert_called_once_with("agy")
     unmounted.assert_awaited_once_with(mount)
-    assert model._agy is None
+    assert model._session is None
     assert model._mount is None
 
 
@@ -1186,8 +1187,8 @@ def test_a_stream_is_costed_at_the_card_of_its_utc_date(
             window=1_000,
         ),
     )
-    monkeypatch.setattr(cli, "datetime", _Evening)
-    turn = cli._Turn(tokens=TokenCount(response=1_000_000))
+    monkeypatch.setattr(cli_conversation, "datetime", _Evening)
+    turn = Turn(tokens=TokenCount(response=1_000_000))
 
     assert turn.response(capability=capability).spend.response == 2.0
 
@@ -1322,7 +1323,7 @@ def _result(*, status: str = "SUCCESS", error: str = "") -> dict[str, object]:
     return {"event": "result", "result": result}
 
 
-async def _reply(turn: cli._Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
+async def _reply(turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
     del mount
     turn.text.append("reply")
     turn.tokens = TokenCount(request=15, response=2, cache_read=10)
