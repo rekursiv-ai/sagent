@@ -668,6 +668,73 @@ def test_images_near_the_vendors_byte_ceiling_make_compaction_due(
     assert compactor.should_run() is due
 
 
+def test_the_token_trigger_is_logged_with_its_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    agent = Mock(
+        spec=Agent,
+        model=ScriptedProvider()["scripted"],
+        runtime=Mock(system=(), tape=Tape("s")),
+    )
+    compactor = SummaryCompactor(agent)
+    monkeypatch.setattr(compactor, "_held", lambda: 16)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 16.0)
+
+    with caplog.at_level(logging.INFO, logger="sagent.agent.compaction.compactor"):
+        assert compactor.should_run()
+
+    assert caplog.messages == ["compaction due: 16 tokens of 16"]
+
+
+def test_the_byte_ceiling_is_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    capability = replace(
+        _capability(),
+        limits=ModelLimits(max_request_tokens=32, max_request_bytes=32),
+    )
+    image = Attachment(mime_descriptor="image/png", data=b"\0" * 20)
+    agent = Agent(
+        model=ScriptedProvider(capability=capability)["scripted"],
+        tool_context=ToolContext(cwd=tmp_path),
+    )
+    agent.runtime.system = ()
+    _ = agent.runtime.tape.append_history(_user("", image))
+    compactor = SummaryCompactor(agent)
+    monkeypatch.setattr(compactor, "_held", lambda: 0)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 16.0)
+
+    with caplog.at_level(logging.INFO, logger="sagent.agent.compaction.compactor"):
+        assert compactor.should_run()
+
+    assert caplog.messages == ["compaction due: the request nears its byte ceiling"]
+
+
+def test_an_unreadable_summary_is_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, agent = _agent(tmp_path)
+    agent.runtime.tape.append_history(
+        ContextCompaction(
+            provider="openai",
+            block={"type": "compaction", "encrypted_content": "gAAA"},
+        ),
+    )
+    compactor = SummaryCompactor(agent)
+    monkeypatch.setattr(compactor, "_held", lambda: 0)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 16.0)
+
+    with caplog.at_level(logging.INFO, logger="sagent.agent.compaction.compactor"):
+        assert compactor.should_run()
+
+    assert caplog.messages == ["compaction due: a summary this provider cannot read"]
+
+
 def test_a_window_of_unknown_size_is_never_due(monkeypatch: pytest.MonkeyPatch) -> None:
     agent = Mock(
         spec=Agent,

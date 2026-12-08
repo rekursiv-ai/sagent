@@ -300,7 +300,10 @@ class Stopping(Gated):
 class Summarizer:
     """A compactor that replaces the whole tape with one summary turn."""
 
-    summary: str = "[summary]"
+    summary: str | None = "[summary]"
+    provider: str = ""
+    """Who wrote the summary; ``""`` is our own, which reads as user text."""
+
     hold: bool = False
     error: BaseException | None = None
     release: asyncio.Event = field(default_factory=asyncio.Event)
@@ -334,7 +337,10 @@ class Summarizer:
             ref=mint_ref(),
             mask=full_tape_mask(tape) if self.cover else (),
             insert_after=None,
-            replacement=(ContextCompaction(summary=self.summary), *self.kept),
+            replacement=(
+                ContextCompaction(summary=self.summary, provider=self.provider),
+                *self.kept,
+            ),
             strategy="summary",
             masked_tokens=100,
             replacement_tokens=10,
@@ -3468,6 +3474,20 @@ async def test_this_model_s_own_sealed_summary_goes_out_with_the_turn() -> None:
 
     [request] = h.requests()
     assert own in request.records
+
+
+@pytest.mark.asyncio
+async def test_a_vendor_summary_the_model_can_read_drives_the_turn() -> None:
+    """A compaction that ends the window leaves a turn to continue, as ours does."""
+    summarizer = Summarizer(summary=None, provider="scripted")
+    async with Harness(reply("after"), compactor=summarizer) as h:
+        h.runtime.tape.append_history(_user("go"))
+        h.runtime.tape.append_history(reply("old reply"))
+        h.push(SessionCompact())
+        await h.seen(_compacted)
+        await h.seen(_answered)
+
+    assert len(h.requests()) == 1
 
 
 @pytest.mark.asyncio

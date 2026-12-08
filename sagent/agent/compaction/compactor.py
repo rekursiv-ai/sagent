@@ -212,19 +212,28 @@ class SummaryCompactor:
         :meth:`trigger_tokens`. Its bytes are its text, plus its attachments as
         base64 sends them, against ``byte_share`` of the vendor's
         ``max_request_bytes``: images fill that long before they fill a window.
+        A summary this provider cannot read makes it due at any size. Which test
+        said so is logged, as nothing else records it.
 
         Returns:
           should: Whether to compact before the next model call.
 
         """
-        return (
-            self._held() >= self.trigger_tokens()
-            or self._wire_bytes_due()
-            or any(
-                unreadable(e, provider=self._agent.model.provider.name)
-                for e in self._agent.runtime.tape.context().messages
-            )
-        )
+        held = self._held()
+        trigger = self.trigger_tokens()
+        if held >= trigger:
+            logger.info("compaction due: %d tokens of %.0f", held, trigger)
+            return True
+        if self._wire_bytes_due():
+            logger.info("compaction due: the request nears its byte ceiling")
+            return True
+        if any(
+            unreadable(e, provider=self._agent.model.provider.name)
+            for e in self._agent.runtime.tape.context().messages
+        ):
+            logger.info("compaction due: a summary this provider cannot read")
+            return True
+        return False
 
     # The splice that wrote one is left out, so what it replaced shows again.
     def _restored(

@@ -338,13 +338,19 @@ class StreamReader:
                 return CallChunk(call=call, record=self._record(index))
         elif kind == "message_delta":
             delta = _object(event.get("delta"))
-            self._stop_reason = str(delta.get("stop_reason") or "")
+            reason = str(delta.get("stop_reason") or "")
+            # The API stops a reply at the window under its own name; every reader
+            # of ``stop_reason`` knows a length cut as ``max_tokens``, so the
+            # vendor's word is kept in ``stop_details`` instead.
+            self._stop_reason = (
+                "max_tokens" if reason == "model_context_window_exceeded" else reason
+            )
             details = _object(delta.get("stop_details"))
             self._stop_details = ": ".join(
                 str(details[key])
                 for key in ("category", "explanation")
                 if details.get(key)
-            )
+            ) or (reason if reason != self._stop_reason else "")
             self._usage |= _object(event.get("usage"))
         elif kind == "error":
             raise to_exception(0, body=event)

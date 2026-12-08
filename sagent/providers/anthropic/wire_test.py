@@ -1077,6 +1077,15 @@ def test_the_stop_reason_is_empty_until_the_model_says() -> None:
     assert reader.stop_reason == "max_tokens"
 
 
+def test_a_reply_stopped_at_the_window_is_a_length_cut() -> None:
+    """The API names the window stop its own way; every reader knows ``max_tokens``."""
+    _, reader = _read(_start(), _stop("model_context_window_exceeded"))
+
+    response = reader.response()
+    assert response.stop_reason == "max_tokens"
+    assert response.stop_details == "model_context_window_exceeded"
+
+
 def test_a_refusal_keeps_its_category_and_explanation() -> None:
     details = {
         "type": "refusal",
@@ -1221,6 +1230,22 @@ def test_a_stopped_block_that_makes_no_call_streams_none() -> None:
         {"type": "content_block_stop", "index": 7},
     )
     assert chunks == []
+
+
+def test_a_block_stop_that_names_no_block_ends_the_first() -> None:
+    """An event without an index reads as block 0's, which its call still ends."""
+    chunks, _ = _read(
+        _start(),
+        _block(0, type="tool_use", id="toolu_1", name="Echo"),
+        {"type": "content_block_stop"},
+    )
+
+    assert chunks == [
+        CallChunk(
+            call=ToolCall(call_id="toolu_1", name="Echo", arguments={}),
+            record=0,
+        ),
+    ]
 
 
 def test_a_call_cut_off_by_max_tokens_is_dropped_and_the_text_kept() -> None:

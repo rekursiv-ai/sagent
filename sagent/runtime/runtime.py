@@ -107,7 +107,6 @@ from sagent.runtime.tape import (
     TapeRef,
     calls,
     full_tape_mask,
-    parts_model_turns,
     sent_records,
     unpaired_call_ids,
     unreadable,
@@ -2100,10 +2099,11 @@ class Runtime:
             return True
         if at is None:
             return False
-        last = messages[at]
-        # Our summary is user text, and tells the model how to resume.
-        return isinstance(last, (UserMessage, AgentMessage, ToolMessage)) or (
-            isinstance(last, ContextCompaction) and parts_model_turns(last)
+        # A summary stands for the history it replaced, ours or the vendor's: the
+        # model goes on from it, whichever side the vendor sends its block on.
+        return isinstance(
+            messages[at],
+            (UserMessage, AgentMessage, ToolMessage, ContextCompaction),
         )
 
     def _note(self, note: SystemMessage) -> None:
