@@ -31,6 +31,8 @@ nothing.
 - Threads: ``cap_math_threads`` gives each process one math thread.
 - Stack depth: ``recursion_headroom`` caps how deep a test may recurse.
 - Encoding: ``ascii_locale`` makes the default text encoding ASCII.
+- Garbage: ``young_cycles`` lets a test collect what it made without walking
+  the process's whole heap.
 - Time and services: ``pytest_collection_modifyitems`` turns each resource
   marker into a timeout, family markers, and a skip where the resource is
   absent.
@@ -45,9 +47,10 @@ from functools import cache
 from importlib import machinery
 from itertools import compress, islice, product
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, ClassVar, Final, Protocol, cast
 
 import ast
+import gc
 import inspect
 import locale
 import os
@@ -55,6 +58,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import traceback
 
 from _pytest.mark.expression import Expression
@@ -335,6 +339,43 @@ def ascii_locale() -> Generator[None]:
         yield
     finally:
         locale.setlocale(locale.LC_CTYPE, before)
+
+
+@contextmanager
+def young_cycles() -> Generator[None]:
+    """Keep what the block allocates young, so ``gc.collect(0)`` frees its cycles.
+
+    A test that proves an object is collectible must collect, and a full
+    ``gc.collect()`` walks every unfrozen object in the process: 0.3 s once
+    another test had unfrozen the collected heap, 6.9 s late in a serial run.
+    With automatic collection off, nothing the block makes leaves the young
+    generation, so a young collection inside it frees what a full one would.
+    Only a class, always a cycle, needs this; whatever reference counting frees
+    needs no collection at all.
+
+    The collector is the process's, so blocks in different threads run one at a
+    time and a nested block only counts; the outermost exit collects and restores.
+    A ``gc.collect`` outside any block, or an asyncio task interleaving in this
+    thread, can still promote what a block holds.
+
+    Yields:
+      None: The outermost block's exit runs a last young collection and
+        restores automatic collection as it found it.
+
+    """
+    with _Young.lock:
+        if not _Young.depth:
+            _Young.enabled = gc.isenabled()
+            gc.disable()
+        _Young.depth += 1
+        try:
+            yield
+        finally:
+            _Young.depth -= 1
+            if not _Young.depth:
+                gc.collect(0)
+                if _Young.enabled:
+                    gc.enable()
 
 
 class MarkedItem(Protocol):
@@ -715,6 +756,17 @@ def apply_resource_markers(
 
 class _NumbaConfig(Protocol):
     def reload_config(self) -> None: ...
+
+
+class _Young:
+    """``young_cycles``' state, one per process as the collector is."""
+
+    lock: ClassVar[threading.RLock] = threading.RLock()
+    depth: ClassVar[int] = 0
+    """Blocks entered and not yet left, all in the thread holding ``lock``."""
+
+    enabled: ClassVar[bool] = False
+    """Whether automatic collection was on when the outermost block entered."""
 
 
 # A ``cuda`` test also carries other markers (``slow``, ``gpu_cuda_runtime``), so
