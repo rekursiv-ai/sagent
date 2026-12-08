@@ -19,7 +19,7 @@ import asyncio
 import os
 import sqlite3
 
-from treekle import json_loads
+from treekle import ReadError, json_loads
 
 from sagent.lib.posix.child import Child
 from sagent.lib.userdirs import data_dir, relocated_base_dir_variables
@@ -112,6 +112,7 @@ async def renew(account: str | None) -> None:
         raise AuthError("Kiro's login could not be renewed.")
 
 
+# pragma: no mutate[diagnostic-text] start -- Only a person reads these messages; callers branch on AuthError.
 def read_oidc_token(path: Path) -> _Token:
     """Read the login's token object without opening the database for writing.
 
@@ -121,8 +122,16 @@ def read_oidc_token(path: Path) -> _Token:
     Returns:
       token: The access token, expiry, and profile ARN stored there.
 
+    Raises:
+      AuthError: The store holds no login, cannot be opened at all (a misspelt
+        account names a store ``kiro-cli`` never made), or holds no token.
+
     """
-    with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db:
+    try:
+        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except sqlite3.OperationalError as failure:
+        raise AuthError(f"Kiro has no login in {path}.") from failure
+    with closing(connection) as db:
         row = cast(
             tuple[object, ...] | None,
             db.execute(
@@ -135,9 +144,13 @@ def read_oidc_token(path: Path) -> _Token:
     value = row[0]
     if not isinstance(value, str):
         raise AuthError("Kiro's stored login is not JSON text.")
-    return json_loads(value, _Token)
+    try:
+        return json_loads(value, _Token)
+    except ReadError as failure:
+        raise AuthError("Kiro's stored login is not a token.") from failure
 
 
+# pragma: no mutate end
 def expiry_sec(raw: str) -> float:
     """Return an expiry encoded as epoch seconds or an ISO timestamp."""
     try:
