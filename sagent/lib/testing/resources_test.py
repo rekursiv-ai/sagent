@@ -715,6 +715,32 @@ def test_an_operators_own_toolchain_home_is_kept(
     assert Path(os.environ["CARGO_HOME"]).name == ".cargo"
 
 
+@pytest.mark.parametrize("loaded", [False, True], ids=["unloaded", "loaded"])
+def test_the_hugging_face_token_is_read_from_the_isolated_cache(
+    request: pytest.FixtureRequest,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    loaded: bool,
+) -> None:
+    """A shared ``HF_HOME`` holds another user's 0600 token, which a Hub call reads."""
+    shared = _HubConstants(Path("/shared/huggingface"))
+    if loaded:
+        monkeypatch.setitem(sys.modules, "huggingface_hub.constants", shared)
+    else:
+        monkeypatch.delitem(sys.modules, "huggingface_hub.constants", raising=False)
+    monkeypatch.setenv("HF_TOKEN_PATH", shared.HF_TOKEN_PATH)
+
+    root = _allocate(request, tmp_path_factory, monkeypatch)
+
+    assert isinstance(root, Path)
+    token = root / "cache" / "huggingface" / "token"
+    assert os.environ["HF_TOKEN_PATH"] == str(token)
+    # An unloaded hub reads the variable when it is imported; only a loaded one moves.
+    repointed = (str(token), str(token.with_name("stored_tokens")))
+    assert (repointed == (shared.HF_TOKEN_PATH, shared.HF_STORED_TOKENS_PATH)) is loaded
+
+
 def test_configure_declares_the_exported_opt_out_marker(
     pytestconfig: pytest.Config,
 ) -> None:
@@ -970,6 +996,15 @@ class _NumbaConfig(ModuleType):
 
     def reload_config(self) -> None:
         self.reloads += 1
+
+
+class _HubConstants(ModuleType):
+    """The token paths a loaded ``huggingface_hub.constants`` fixed at import."""
+
+    def __init__(self, hf_home: Path) -> None:
+        super().__init__("huggingface_hub.constants")
+        self.HF_TOKEN_PATH = str(hf_home / "token")
+        self.HF_STORED_TOKENS_PATH = str(hf_home / "stored_tokens")
 
 
 def _unset(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
