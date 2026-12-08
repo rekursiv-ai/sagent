@@ -181,6 +181,27 @@ def test_read_oidc_token_rejects_missing_and_non_text_rows(tmp_path: Path) -> No
         login.read_oidc_token(stored)
 
 
+def test_read_oidc_token_reports_a_store_that_cannot_be_opened(tmp_path: Path) -> None:
+    """An account nobody signed in names a store that was never made."""
+    absent = tmp_path / ".kiro-work" / "data.sqlite3"
+
+    with pytest.raises(AuthError, match="no login"):
+        login.read_oidc_token(absent)
+
+
+def test_read_oidc_token_rejects_a_token_missing_a_field(tmp_path: Path) -> None:
+    """The token is read as a ``_Token``, so the read, not the caller, refuses it."""
+    stored = _oidc_db(tmp_path / "stored.sqlite3")
+    with closing(sqlite3.connect(stored)) as db, db:
+        db.execute(
+            "insert or replace into auth_kv values (?, ?)",
+            ("kirocli:social:token", json_dumps({"access_token": "alt-token"})),
+        )
+
+    with pytest.raises(AuthError, match="stored login"):
+        login.read_oidc_token(stored)
+
+
 def _fake_kiro(home: Path, stored: Path, *, renew_exit: int = 0) -> Path:
     """Return a ``kiro-cli`` that logs its argv and moves the login with the subcommand."""
     script = home / "bin" / "kiro-cli"
