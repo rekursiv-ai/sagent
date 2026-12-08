@@ -209,6 +209,7 @@ def isolate_user_dirs(
     (root / "home").mkdir(mode=0o700)
     monkeypatch.setenv("HOME", str(root / "home"))
     monkeypatch.setenv("USERPROFILE", str(root / "home"))
+    _isolate_hugging_face_token(root / "cache" / "huggingface" / "token", monkeypatch)
     request.config.stash[_LAST_ROOT] = root
     return root
 
@@ -977,6 +978,23 @@ def _is_golden_symbol(module_name: str, symbol: str) -> bool:
     return module_name.rpartition(".")[2] in {"golden", "bfb"} and (
         symbol.startswith("assert_") or symbol == "expect_golden_mismatch"
     )
+
+
+# The token is a per-user credential, and its default sits in ``HF_HOME``, which a host
+# may share: another user's 0600 token there failed every Hub call with PermissionError,
+# and a refresh rewrites the file. ``huggingface_hub`` fixes the path when it is
+# imported, so a process that already loaded it is repointed too.
+def _isolate_hugging_face_token(token: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point Hugging Face's token file into the isolated cache root."""
+    monkeypatch.setenv("HF_TOKEN_PATH", str(token))
+    constants = sys.modules.get("huggingface_hub.constants")
+    if constants is not None:
+        monkeypatch.setattr(constants, "HF_TOKEN_PATH", str(token))
+        monkeypatch.setattr(
+            constants,
+            "HF_STORED_TOKENS_PATH",
+            str(token.with_name("stored_tokens")),
+        )
 
 
 # Not ``userdirs.cache_dir``: some exports ship this module without it, and this is
