@@ -17,7 +17,6 @@ import ast
 import bisect
 import enum
 import functools
-import gc
 import re
 
 
@@ -126,24 +125,16 @@ def reached(
     pending = sorted(modules)
     seen = set(pending)
     graph: dict[str, frozenset[str]] = {}
-    # Parsing makes many objects, and a collection pass over each tree in turn is a
-    # third of the cost; the cache keeps only the names, so nothing cyclic is left.
-    collecting = gc.isenabled()
-    gc.disable()
-    try:
-        while pending:
-            module = pending.pop()
-            imported = names(module)
-            if imported is None:
-                continue
-            graph[module] = imported
-            for name in sorted(imported - seen):
-                if follow(name):
-                    seen.add(name)
-                    pending.append(name)
-    finally:
-        if collecting:
-            gc.enable()
+    while pending:
+        module = pending.pop()
+        imported = names(module)
+        if imported is None:
+            continue
+        graph[module] = imported
+        for name in sorted(imported - seen):
+            if follow(name):
+                seen.add(name)
+                pending.append(name)
     return graph
 
 

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-import gc
-
 import pytest
 
 from sagent.lib.testing.import_graph import (
@@ -237,18 +235,6 @@ def test_reads_each_file_once_per_process(tmp_path: Path) -> None:
     graph = import_graph(["mod"], path=path, follow=_every, counted=Counted.IMPORT_TIME)
 
     assert graph == {"mod": {"first"}}
-
-
-@pytest.mark.parametrize("collecting", [True, False])
-def test_leaves_the_collector_as_it_found_it(collecting: bool, tmp_path: Path) -> None:
-    path = _package(tmp_path, {"mod.py": "import json\n"})
-    was = gc.isenabled()
-    (gc.enable if collecting else gc.disable)()
-    try:
-        import_graph(["mod"], path=path, follow=_every, counted=Counted.IMPORT_TIME)
-        assert gc.isenabled() is collecting
-    finally:
-        (gc.enable if was else gc.disable)()
 
 
 def test_module_source_finds_a_module_a_package_or_nothing(tmp_path: Path) -> None:

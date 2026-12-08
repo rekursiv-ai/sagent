@@ -7,12 +7,15 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING, cast, override
 
+import gc
 import inspect
 import locale
 import os
 import sys
 import textwrap
+import threading
 import traceback
+import weakref
 
 import pytest
 
@@ -27,6 +30,7 @@ from sagent.lib.testing.resources import (
     recursion_headroom,
     resource_marker_aliases,
     resource_marker_timeout,
+    young_cycles,
 )
 from sagent.lib.userdirs import cache_dir, config_dir, data_dir, state_dir
 
@@ -809,15 +813,19 @@ def test_isolation_does_not_scan_prior_test_directories(
 
 def test_isolation_does_not_grow_pytests_numbered_directory_parent(
     request: pytest.FixtureRequest,
-    tmp_path_factory: pytest.TempPathFactory,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    base = tmp_path_factory.getbasetemp()
-    before = set(base.iterdir())
+    # A base of this test's own: listing the session's, which holds every earlier
+    # test's directory, took 0.2 s late in a serial run.
+    factory = cast(
+        pytest.TempPathFactory,
+        cast(object, SimpleNamespace(getbasetemp=lambda: tmp_path)),
+    )
     for _ in range(3):
-        _allocate(request, tmp_path_factory, monkeypatch)
+        _allocate(request, factory, monkeypatch)
 
-    assert len(set(base.iterdir()) - before) <= 1
+    assert len(list(tmp_path.iterdir())) <= 1
 
 
 def test_isolated_roots_are_unique_and_outside_tmp_path(
@@ -1268,6 +1276,95 @@ def test_ascii_locale_restores_the_locale_on_exit() -> None:
         assert locale.setlocale(locale.LC_CTYPE) == "C"
 
     assert locale.setlocale(locale.LC_CTYPE) == before
+
+
+def test_young_cycles_frees_a_cycle_that_outlived_allocations_by_a_young_pass() -> None:
+    with young_cycles():
+        node = _Cycle()
+        dead = weakref.ref(node)
+        # Enough to trigger automatic young passes, which would promote ``node``.
+        _ = [[index] for index in range(10_000)]
+        del node
+        gc.collect(0)
+
+        assert dead() is None
+    assert gc.isenabled()
+
+
+def test_young_cycles_leaves_a_disabled_collector_disabled() -> None:
+    gc.disable()
+    try:
+        with young_cycles():
+            pass
+
+        assert not gc.isenabled()
+    finally:
+        gc.enable()
+
+
+def test_young_cycles_runs_one_threads_block_at_a_time() -> None:
+    events: list[str] = []
+    trying = threading.Event()
+
+    def second() -> None:
+        trying.set()
+        with young_cycles():
+            events.append("second in")
+
+    other = threading.Thread(target=second)
+    with young_cycles():
+        events.append("first in")
+        other.start()
+        assert trying.wait(timeout=5)
+        events.append("first out")
+    other.join(timeout=5)
+
+    assert events == ["first in", "first out", "second in"]
+
+
+def test_young_cycles_keeps_the_collector_off_after_another_threads_block_ends() -> (
+    None
+):
+    """Its exit restored what it found while this thread's block still ran."""
+    first_in, second_trying = threading.Event(), threading.Event()
+
+    def first() -> None:
+        with young_cycles():
+            first_in.set()
+            second_trying.wait(timeout=5)
+
+    other = threading.Thread(target=first)
+    other.start()
+    assert first_in.wait(timeout=5)
+    second_trying.set()
+    with young_cycles():
+        other.join(timeout=5)
+        enabled_inside = gc.isenabled()
+
+    assert not enabled_inside
+    assert gc.isenabled()
+
+
+def test_young_cycles_nested_in_one_thread_collects_only_at_the_outer_exit() -> None:
+    """An inner exit's young pass would promote what the outer block still holds."""
+    with young_cycles():
+        held = _Cycle()
+        dead = weakref.ref(held)
+        with young_cycles():
+            pass
+        assert not gc.isenabled()
+        del held
+        gc.collect(0)
+
+        assert dead() is None
+    assert gc.isenabled()
+
+
+class _Cycle:
+    """An object that refers to itself, so only the cyclic collector frees it."""
+
+    def __init__(self) -> None:
+        self.me = self
 
 
 if __name__ == "__main__":
