@@ -191,6 +191,69 @@ def test_a_credit_charge_shows_beside_the_dollars(clock: _Clock) -> None:
     assert line.frame() == "[1s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.00 0.25cr]"
 
 
+def _kiro() -> Response:
+    """Return the reply Kiro gives: no token meter reported, a credit charge."""
+    return Response(
+        records=(AssistantMessage(content="x"),),
+        stop_reason="end_turn",
+        spend=TokenCost(request=0.01),
+        unreported=(
+            "request",
+            "response",
+            "cache_write",
+            "cache_write_1h",
+            "cache_read",
+        ),
+        credits=0.25,
+    )
+
+
+def _other(line: Status) -> None:
+    """Switch ``line``'s runtime to another model, its capability otherwise kept."""
+    model = line.runtime.model
+    line.runtime.model = ScriptedProvider(
+        capability=replace(model.capability, model_id="other"),
+    )["other"]
+
+
+def test_a_model_switch_starts_the_meters_and_credits_over(clock: _Clock) -> None:
+    """Kiro bills credits and no token meter; the model switched to reports both."""
+    line = _status()
+    _call(
+        line,
+        clock,
+        sec=1.0,
+        event=types.ModelResponseCompleted(outcome=Succeeded(value=_kiro())),
+    )
+    assert line.frame() == "[1s –↑ –↓ –↟ –↡ (–↡ –↔) $0.01 0.25cr]"
+    _other(line)
+    assert line.frame() == "[1s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.01]"
+    _call(line, clock, sec=2.0, event=_complete(TokenCount(request=5), spend=0.1))
+    assert line.frame() == "[3s 5↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.11]"
+
+
+def test_a_reply_from_the_model_switched_away_from_counts_only_its_spend(
+    clock: _Clock,
+) -> None:
+    """The call still runs on the model it started on; its meters are that model's."""
+    line = _status()
+    line(types.ModelResponseStarted())
+    _other(line)
+    clock.mono += 1.0
+    line(types.ModelResponseCompleted(outcome=Succeeded(value=_kiro())))
+    assert line.frame() == "[1s 0↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.01]"
+
+
+def test_a_context_size_change_keeps_the_meters(clock: _Clock) -> None:
+    """A size is the same model's, under a new object: its sums go on."""
+    line = _status()
+    _call(line, clock, sec=1.0, event=_complete(TokenCount(request=5), spend=0.1))
+    line.runtime.model = ScriptedProvider(capability=line.runtime.model.capability)[
+        "scripted"
+    ]
+    assert line.frame() == "[1s 5↑ 0↓ 0↟ 0↡ (0%↡ 0%↔) $0.10]"
+
+
 def test_a_meter_the_provider_left_unreported_reads_unknown(clock: _Clock) -> None:
     line = _status()
     response = Response(
