@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 
 from treekle import PlainTree, ReadError, json_dumps, json_loads
 
@@ -24,9 +25,11 @@ import pytest
 
 from sagent.journal.jsonl import record_line
 from sagent.journal.types import TokenUsage, UserMessage
+from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench import cli
 from sagent.scripts.swebench.cli import (
     Agent,
+    Lockstep,
     Mirrors,
     Task,
     Usage,
@@ -70,14 +73,14 @@ class _Git:
     printed: str = ""
     """What every agent prints."""
 
+    attempts: list[tuple[int, str]] = field(default_factory=list)
+    """The first agent calls' exit codes and output, in turn; then ``code``, ``printed``."""
+
     meet: threading.Barrier | None = None
     """When set, every agent call waits here until as many have started."""
 
     meet_sec: float = 5.0
     """How long an agent call waits at ``meet`` before the barrier breaks."""
-
-    images: set[str] = field(default_factory=set)
-    """The Docker images already on the host."""
 
     crash: str = ""
     """A command word that makes the call raise, as a killed or broken run would."""
@@ -98,8 +101,6 @@ class _Git:
             raise OSError(self.crash)
         if self.fail and self.fail in argv:
             return 1
-        if argv[:3] == ["docker", "image", "inspect"]:
-            return 0 if argv[3] in self.images else 1
         if argv[:2] in (["git", "clone"], ["git", "init"]):
             Path(argv[-1]).mkdir(parents=True)
         if output is not None and argv[0] == "git":
@@ -107,12 +108,16 @@ class _Git:
         for arg in argv:
             if arg.startswith("--output="):
                 _ = Path(arg.removeprefix("--output=")).write_bytes(self.patch)
-        if argv[0] in ("sh", "claude", "codex", "agy"):
+        if argv[0] in ("nice", "env"):
+            with self.lock:
+                code, printed = (
+                    self.attempts.pop(0) if self.attempts else (self.code, self.printed)
+                )
             if output is not None:
-                _ = output.write_text(self.printed)
+                _ = output.write_text(printed)
             if self.meet is not None:
                 _ = self.meet.wait(timeout=self.meet_sec)
-            return self.code
+            return code
         return 0
 
     def argvs(self) -> list[list[str]]:
@@ -121,11 +126,13 @@ class _Git:
 
 def _solve(
     tmp_path: Path,
-    git: _Git,
+    git: cli.Runner,
     *tasks: Task,
     model: str | None = None,
     jobs: int = 1,
     agent: Agent = "sagent",
+    hold_sec: float = 0.0,
+    lockstep: Lockstep | None = None,
 ) -> int:
     return solve(
         agent,
@@ -137,6 +144,9 @@ def _solve(
         effort="medium",
         timeout_sec=5.0,
         jobs=jobs,
+        hide=[tmp_path / "hidden"],
+        hold_sec=hold_sec,
+        lockstep=lockstep,
         run=git,
     )
 
@@ -341,7 +351,32 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
         (["git", "for-each-ref"], checkout, "", 600.0, preflight),
         (["git", "log", "--all", "--oneline", "abc.."], checkout, "", 600.0, preflight),
         (
-            argv,
+            [
+                "nice",
+                "-n",
+                "19",
+                "bwrap",
+                # A run out of time kills bwrap; all the agent started dies with it.
+                "--die-with-parent",
+                "--unshare-pid",
+                "--dev-bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                str(tmp_path / "hidden"),
+                "--bind",
+                str(checkout),
+                str(checkout),
+                "--bind",
+                str(log),
+                str(log),
+                "--chdir",
+                str(checkout),
+                "--",
+                *argv,
+            ],
             checkout,
             prompt(_TASK) if agent == "sagent-noskills" else "",
             5.0,
@@ -351,7 +386,11 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
         (["git", "diff", "--cached", "--binary", diff], checkout, "", 600.0, None),
     ]
     (line,) = (tmp_path / "out" / agent / "predictions.jsonl").read_text().splitlines()
-    assert json_loads(line, dict[str, object]) == {
+    predicted = json_loads(line, dict[str, object])
+    wall_sec = predicted.pop("wall_sec")
+    assert isinstance(wall_sec, float)
+    assert 0.0 <= wall_sec < 5.0
+    assert predicted == {
         "instance_id": "o__r-1",
         "model_name_or_path": agent,
         "model_patch": "diff --git a/x b/x\n",
@@ -441,6 +480,346 @@ def test_a_run_that_failed_with_no_patch_is_left_for_a_rerun(
         f"{agent}: o__r-1 failed with exit {code}, no patch kept",
     ]
     assert _solve(tmp_path, _Git(), agent=agent) == 1
+
+
+_LIMITED = "sagent.model.exceptions.RateLimitedError: 5-hour usage limit\n"
+
+
+@pytest.mark.parametrize(
+    ("agent", "printed"),
+    [
+        ("sagent", _LIMITED),
+        (
+            "kiro",
+            json_dumps(
+                {"type": "runError", "data": {"errorType": "ThrottlingException"}},
+            )
+            + "\n",
+        ),
+        (
+            "kiro",
+            json_dumps({"type": "runError", "data": {"retryErrorType": "THROTTLING"}})
+            + "\n",
+        ),
+    ],
+    ids=["sagent", "kiro-throttling-exception", "kiro-retry-throttling"],
+)
+def test_a_run_ended_by_a_rate_limit_is_held_then_tried_afresh(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    agent: Agent,
+    printed: str,
+) -> None:
+    """A run cut short by its account's limit is no attempt, even if it left a patch."""
+    git = _Git(attempts=[(1, printed)], code=0, printed="done\n")
+
+    with caplog.at_level(logging.WARNING, logger=cli.__name__):
+        assert _solve(tmp_path, git, agent=agent, hold_sec=0.25) == 1
+
+    logs = tmp_path / "out" / agent / "logs"
+    (line,) = (tmp_path / "out" / agent / "predictions.jsonl").read_text().splitlines()
+    assert json_loads(line, dict[str, object])["exit_code"] == 0
+    assert (logs / "o__r-1" / "stdout.txt").read_text() == "done\n"
+    # The cut-short attempt's log is kept beside the one that counts.
+    assert (logs / "o__r-1.attempt-1" / "stdout.txt").read_text() == printed
+    assert caplog.messages == [
+        f"{agent}: o__r-1 ended on a rate limit; held 0 s before it runs again",
+    ]
+
+
+def test_a_held_agent_waits_out_its_hold_before_the_next_try(tmp_path: Path) -> None:
+    git = _Git(attempts=[(1, _LIMITED)], code=0)
+    starts: list[float] = []
+
+    def timed(
+        argv: Sequence[str],
+        cwd: Path,
+        stdin: str,
+        timeout_sec: float,
+        output: Path | None,
+    ) -> int:
+        if argv[0] == "nice":
+            starts.append(time.monotonic())
+        return git(argv, cwd, stdin, timeout_sec, output)
+
+    assert (
+        solve(
+            "sagent",
+            [_TASK],
+            out=tmp_path / "out",
+            mirrors=Mirrors(root=tmp_path / "mirrors"),
+            work=tmp_path / "work",
+            model=None,
+            effort="low",
+            timeout_sec=5.0,
+            jobs=1,
+            hide=[],
+            hold_sec=0.2,
+            lockstep=None,
+            run=timed,
+        )
+        == 1
+    )
+    first, second = starts
+    assert second - first >= 0.2
+
+
+def test_a_kimi_run_ended_on_its_quota_is_read_from_kimi_s_own_log(
+    tmp_path: Path,
+) -> None:
+    """Kimi prints only that its turn failed; its own log says the quota ran out."""
+    git = _Git(code=0)
+    calls = [0]
+
+    def quota_once(
+        argv: Sequence[str],
+        cwd: Path,
+        stdin: str,
+        timeout_sec: float,
+        output: Path | None,
+    ) -> int:
+        if argv[0] != "nice":
+            return git(argv, cwd, stdin, timeout_sec, output)
+        calls[0] += 1
+        if calls[0] > 1:
+            return git(argv, cwd, stdin, timeout_sec, output)
+        assert output is not None
+        kimi_log = output.parent / ".kimi-code" / "logs" / "kimi-code.log"
+        kimi_log.parent.mkdir(parents=True)
+        _ = kimi_log.write_text("WARN errorName=quota_exhausted statusCode=429\n")
+        _ = output.write_text("error: failed to run prompt\n")
+        return 1
+
+    assert (
+        solve(
+            "kimi",
+            [_TASK],
+            out=tmp_path / "out",
+            mirrors=Mirrors(root=tmp_path / "mirrors"),
+            work=tmp_path / "work",
+            model=None,
+            effort="high",
+            timeout_sec=5.0,
+            jobs=1,
+            hide=[],
+            hold_sec=0.0,
+            lockstep=None,
+            run=quota_once,
+        )
+        == 1
+    )
+    assert calls == [2]
+
+
+@pytest.mark.parametrize(
+    ("code", "printed"),
+    [(0, _LIMITED), (1, "some other failure\n"), (124, "no limit met\n")],
+    ids=["finished-after-a-limit", "failed-otherwise", "timed-out-unlimited"],
+)
+def test_only_a_run_that_ended_on_a_limit_is_tried_again(
+    tmp_path: Path,
+    code: int,
+    printed: str,
+) -> None:
+    """A limit the agent rode out to the end is its own; so is a plain timeout."""
+    git = _Git(code=code, printed=printed)
+
+    assert _solve(tmp_path, git, hold_sec=0.0) == 1
+
+    assert sum(a[0] == "nice" for a in git.argvs()) == 1
+
+
+def test_a_run_out_of_time_after_a_kiro_429_is_tried_again(tmp_path: Path) -> None:
+    """Kiro retries a 429 on its own for minutes; the time it waits is the limit's."""
+    git = _Git(code=0)
+    calls = [0]
+
+    def throttled_once(
+        argv: Sequence[str],
+        cwd: Path,
+        stdin: str,
+        timeout_sec: float,
+        output: Path | None,
+    ) -> int:
+        if argv[0] != "nice":
+            return git(argv, cwd, stdin, timeout_sec, output)
+        calls[0] += 1
+        if calls[0] > 1:
+            return git(argv, cwd, stdin, timeout_sec, output)
+        assert output is not None
+        kiro_log = output.parent / ".kiro" / "logs" / "20261209T1" / "kiro.log"
+        kiro_log.parent.mkdir(parents=True)
+        _ = kiro_log.write_text(
+            json_dumps({"message": 'q.create_response.http_error {"statusCode":429}'})
+            + "\n",
+        )
+        _ = output.write_text("")
+        return 124
+
+    assert _solve(tmp_path, throttled_once, agent="kiro") == 1
+
+    assert calls == [2]
+    (line,) = (tmp_path / "out" / "kiro" / "predictions.jsonl").read_text().splitlines()
+    assert json_loads(line, dict[str, object])["exit_code"] == 0
+
+
+def test_a_rerun_sets_an_earlier_attempt_s_log_aside(tmp_path: Path) -> None:
+    """A fresh session file: sagent never resumes the conversation a dead run began."""
+    logs = tmp_path / "out" / "sagent" / "logs"
+    for name in ("o__r-1", "o__r-1.attempt-1"):
+        (logs / name).mkdir(parents=True)
+        _ = (logs / name / "session.jsonl").write_text(name)
+
+    assert _solve(tmp_path, _Git()) == 1
+
+    assert not (logs / "o__r-1" / "session.jsonl").exists()
+    assert (logs / "o__r-1.attempt-1" / "session.jsonl").read_text() == (
+        "o__r-1.attempt-1"
+    )
+    assert (logs / "o__r-1.attempt-2" / "session.jsonl").read_text() == "o__r-1"
+
+
+def test_no_agent_starts_a_task_before_the_other_has_started_the_one_before() -> None:
+    step = Lockstep(agents=("kimi", "sagent"), tasks=("t0", "t1", "t2"))
+    started = threading.Event()
+
+    def ahead() -> None:
+        step.start("kimi", "t1")
+        started.set()
+
+    step.start("kimi", "t0")
+    worker = threading.Thread(target=ahead)
+    worker.start()
+    assert not started.wait(timeout=0.05)
+    step.start("sagent", "t0")
+    worker.join(timeout=5.0)
+    assert started.is_set()
+
+
+def test_a_task_an_agent_already_solved_counts_as_started() -> None:
+    step = Lockstep(agents=("kimi", "sagent"), tasks=("t0", "t1"))
+    step.skip("sagent", {"t0", "elsewhere"})
+    step.start("kimi", "t0")
+    step.start("kimi", "t1")
+
+
+def test_an_agent_that_stopped_stops_the_ones_waiting_on_it() -> None:
+    step = Lockstep(agents=("kimi", "sagent"), tasks=("t0", "t1"))
+    raised: list[BaseException] = []
+
+    def ahead() -> None:
+        try:
+            step.start("kimi", "t1")
+        except RuntimeError as error:
+            raised.append(error)
+
+    worker = threading.Thread(target=ahead)
+    worker.start()
+    step.abandon("sagent")
+    worker.join(timeout=5.0)
+    assert [str(e) for e in raised] == ["sagent stopped; kimi keeps step with it"]
+
+
+def test_an_agent_in_lockstep_claims_each_task_before_it_runs(tmp_path: Path) -> None:
+    """With its partner stopped, an agent runs the first task and starts no second."""
+    step = Lockstep(agents=("kimi", "sagent"), tasks=("a-0", "a-1"))
+    step.abandon("sagent")
+    git = _Git()
+
+    with pytest.raises(RuntimeError, match="sagent stopped"):
+        _ = _solve(tmp_path, git, *_sized_tasks(a=2), agent="kimi", lockstep=step)
+
+    assert sum(a[0] == "nice" for a in git.argvs()) == 1
+
+
+def test_a_task_an_agent_starts_lets_its_partner_start_the_next(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    step = Lockstep(agents=("kimi", "sagent"), tasks=("a-0", "a-1"))
+
+    with caplog.at_level(logging.INFO, logger=cli.__name__):
+        assert (
+            _solve(tmp_path, _Git(), _sized_tasks(a=1)[0], agent="kimi", lockstep=step)
+            == 1
+        )
+
+    started = threading.Event()
+
+    def partner() -> None:
+        step.start("sagent", "a-1")
+        started.set()
+
+    # A daemon: were kimi's a-0 unclaimed, the partner would wait forever.
+    threading.Thread(target=partner, daemon=True).start()
+    assert started.wait(timeout=5.0)
+    assert caplog.messages == ["kimi: a-0 exit 7, 19-byte patch"]
+
+
+def test_a_task_solved_before_lets_the_partner_past_it(tmp_path: Path) -> None:
+    step = Lockstep(agents=("kimi", "sagent"), tasks=("a-0", "a-1"))
+    root = tmp_path / "out" / "sagent"
+    root.mkdir(parents=True)
+    _ = (root / "predictions.jsonl").write_text(
+        json_dumps({"instance_id": "a-0"}) + "\n",
+    )
+    tasks = _sized_tasks(a=2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # sagent's solve records its earlier a-0, then waits on kimi for a-1.
+        sagent = pool.submit(_solve, tmp_path, _Git(), *tasks, lockstep=step)
+        step.start("kimi", "a-0")
+        step.start("kimi", "a-1")
+        assert sagent.result(timeout=5.0) == 1
+
+
+@pytest.mark.parametrize("lockstep", [True, False])
+def test_a_run_keeps_its_agents_in_step_only_when_asked(
+    tmp_path: Path,
+    lockstep: bool,
+) -> None:
+    with patch.object(cli, "solve", return_value=0) as solve_tasks:
+        _ = _run_all(
+            tmp_path,
+            _Git(),
+            _sized_tasks(a=2),
+            agents=["sagent", "kimi"],
+            lockstep=lockstep,
+        )
+    given = [
+        cast(Lockstep | None, c.kwargs["lockstep"]) for c in solve_tasks.call_args_list
+    ]
+    steps = {id(s) for s in given}
+    step = given[-1]
+    if not lockstep:
+        assert step is None
+        return
+    assert isinstance(step, Lockstep)
+    assert len(steps) == 1
+    assert (list(step.agents), list(step.tasks)) == (["sagent", "kimi"], ["a-0", "a-1"])
+
+
+def test_an_agent_that_crashes_stops_its_partner_in_a_run(tmp_path: Path) -> None:
+    def solving(agent: Agent, *args: object, **kwargs: object) -> int:
+        del args
+        step = kwargs["lockstep"]
+        assert isinstance(step, Lockstep)
+        if agent == "kimi":
+            raise OSError("kimi crashed")
+        step.start("sagent", "a-0")
+        step.start("sagent", "a-1")
+        return 2
+
+    with (
+        patch.object(cli, "solve", side_effect=solving),
+        pytest.raises((OSError, RuntimeError)),
+    ):
+        _ = _run_all(
+            tmp_path,
+            _Git(),
+            _sized_tasks(a=2),
+            agents=["sagent", "kimi"],
+            lockstep=True,
+        )
 
 
 def test_no_predictions_do_not_launch_the_grader(tmp_path: Path) -> None:
@@ -545,7 +924,7 @@ def test_an_agent_solves_jobs_tasks_at_once(tmp_path: Path) -> None:
 
     lines = (tmp_path / "out" / "sagent" / "predictions.jsonl").read_text().splitlines()
     assert sorted(
-        json_loads(s, dict[str, str | int])["instance_id"] for s in lines
+        str(json_loads(s, dict[str, object])["instance_id"]) for s in lines
     ) == ["a-0", "a-1", "b-0"]
 
 
@@ -599,6 +978,9 @@ def test_a_checkout_its_agent_removed_is_no_error(tmp_path: Path) -> None:
             effort="low",
             timeout_sec=5.0,
             jobs=1,
+            hide=[],
+            hold_sec=0.0,
+            lockstep=None,
             run=removing,
         )
         == 1
@@ -653,8 +1035,9 @@ def test_every_agent_solves_at_once_then_is_graded(
 ) -> None:
     monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path)
     git = _Git()
+    monkeypatch.setattr(cli, "_kiro_warm", Mock(return_value=0.0))
     out = tmp_path / "out"
-    meet = threading.Barrier(5)
+    meet = threading.Barrier(len(cli.AGENTS))
 
     def solving(*args: object, **kwargs: object) -> int:
         del args, kwargs
@@ -663,14 +1046,8 @@ def test_every_agent_solves_at_once_then_is_graded(
     with patch.object(cli, "solve", side_effect=solving) as solve_tasks:
         codes = _run_all(tmp_path, git, [_TASK], agents=cli.AGENTS)
 
-    assert codes == {
-        "sagent": 0,
-        "claude": 0,
-        "codex": 0,
-        "agy": 0,
-        "sagent-noskills": 0,
-    }
-    assert solve_tasks.call_count == 5
+    assert codes == dict.fromkeys(cli.AGENTS, 0)
+    assert solve_tasks.call_count == len(cli.AGENTS)
     calls = {cast(Agent, call.args[0]): call for call in solve_tasks.call_args_list}
     assert set(calls) == set(cli.AGENTS)
     for agent in cli.AGENTS:
@@ -688,10 +1065,14 @@ def test_every_agent_solves_at_once_then_is_graded(
             "effort": "high",
             "timeout_sec": 5.0,
             "jobs": 1,
+            # Another agent's checkout, log, or mirror is out of every agent's reach.
+            "hide": [tmp_path / "hidden", tmp_path / "mirrors", tmp_path / "work", out],
+            "hold_sec": 0.0,
+            "lockstep": None,
             "run": git,
         }
     grades = {c[0][13]: c for c in git.calls if "--run_id" in c[0]}
-    assert sorted(grades) == ["agy", "claude", "codex", "sagent", "sagent-noskills"]
+    assert sorted(grades) == sorted(cli.AGENTS)
     argv, cwd, stdin, timeout_sec, output = grades["codex"]
     assert (stdin, timeout_sec) == ("", 24 * 3600.0)
     assert argv == [
@@ -717,12 +1098,14 @@ def test_every_agent_solves_at_once_then_is_graded(
 
 def _run_all(
     tmp_path: Path,
-    git: _Git,
+    git: cli.Runner,
     tasks: Sequence[Task],
     *,
     agents: Sequence[cli.Agent] = cli.DEFAULT_AGENTS,
     models: Mapping[cli.Agent, str] | None = None,
     jobs: int = 1,
+    lockstep: bool = False,
+    grade: bool = True,
 ) -> dict[cli.Agent, int]:
     for agent in agents:
         root = tmp_path / "out" / agent
@@ -738,57 +1121,44 @@ def _run_all(
         effort="high",
         timeout_sec=5.0,
         jobs=jobs,
+        hide=[tmp_path / "hidden"],
+        hold_sec=0.0,
+        lockstep=lockstep,
+        grade=grade,
         dataset="d",
         workers=2,
         runner=git,
     )
 
 
-def _imaged(*names: str) -> list[Task]:
-    return [
-        Task(
-            instance_id=n,
-            repo="o/r",
-            base_commit="c",
-            problem_statement="p",
-            image=f"img-{n}",
-        )
-        for n in names
-    ]
+def test_a_run_told_not_to_grade_solves_and_grades_nothing(tmp_path: Path) -> None:
+    """Solving waits on no grader; a later run grades what is solved."""
+    git = _Git()
+    with patch.object(cli, "solve", return_value=1) as solve_tasks:
+        codes = _run_all(tmp_path, git, [_TASK], agents=["sagent"], grade=False)
+    assert codes == {"sagent": 0}
+    assert solve_tasks.call_count == 1
+    assert git.calls == []
 
 
-def test_each_batch_is_graded_for_every_agent_then_its_new_images_removed(
+def test_each_batch_is_graded_for_every_agent_and_no_image_is_removed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """An image pulled once stays: pulling it again is what Docker Hub rate-limits."""
     monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path)
-    git = _Git(images={"img-b"})
+    git = _Git()
 
     with patch.object(cli, "solve", return_value=0):
-        _ = _run_all(tmp_path, git, _imaged("a", "b", "c"))
+        _ = _run_all(tmp_path, git, _sized_tasks(a=3))
 
-    steps = [
-        a[a.index("--run_id") + 1 :] if "--run_id" in a else a
-        for a in git.argvs()
-        if a[0] in ("uvx", "docker") and a[1] != "image"
-    ]
-    assert steps == [
-        ["sagent", "--instance_ids", "a", "b"],
-        ["claude", "--instance_ids", "a", "b"],
-        ["codex", "--instance_ids", "a", "b"],
-        ["docker", "rmi", "img-a"],
-        ["sagent", "--instance_ids", "c"],
-        ["claude", "--instance_ids", "c"],
-        ["codex", "--instance_ids", "c"],
-        ["docker", "rmi", "img-c"],
-    ]
-    out = tmp_path / "out"
-    devnull = Path(os.devnull)
-    docker = [c for c in git.calls if c[0][0] == "docker"]
-    assert docker[:3] == [
-        (["docker", "image", "inspect", "img-a"], out, "", 600.0, devnull),
-        (["docker", "image", "inspect", "img-b"], out, "", 600.0, devnull),
-        (["docker", "rmi", "img-a"], out, "", 600.0, devnull),
+    assert [a[a.index("--run_id") + 1 :] for a in git.argvs()] == [
+        ["sagent", "--instance_ids", "a-0", "a-1"],
+        ["claude", "--instance_ids", "a-0", "a-1"],
+        ["codex", "--instance_ids", "a-0", "a-1"],
+        ["sagent", "--instance_ids", "a-2"],
+        ["claude", "--instance_ids", "a-2"],
+        ["codex", "--instance_ids", "a-2"],
     ]
 
 
@@ -849,22 +1219,6 @@ def test_a_run_passes_the_job_limit_to_each_solver(tmp_path: Path) -> None:
     assert solve_tasks.call_args.kwargs["jobs"] == 2
 
 
-def test_a_batch_that_fails_to_grade_still_removes_its_images(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path)
-    git = _Git(crash="--run_id")
-
-    with (
-        patch.object(cli, "solve", return_value=1),
-        pytest.raises(OSError, match="--run_id"),
-    ):
-        _ = _run_all(tmp_path, git, _imaged("a"))
-
-    assert git.argvs()[-1] == ["docker", "rmi", "img-a"]
-
-
 def test_a_checkout_is_removed_when_its_agent_crashes(tmp_path: Path) -> None:
     with pytest.raises(OSError, match="sh"):
         _ = _solve(tmp_path, _Git(crash="sh"))
@@ -911,6 +1265,8 @@ def test_what_each_agent_spent_is_read_from_its_own_log(tmp_path: Path) -> None:
         cost_usd=0.75,
         input_tokens=300,
         output_tokens=30,
+        cache_read_tokens=2,
+        turns=2,
     )
     assert usage("claude", tmp_path / "claude" / "logs" / "i") == Usage(
         cost_usd=0.75,
@@ -1027,14 +1383,24 @@ def test_the_report_is_a_row_per_agent(tmp_path: Path) -> None:
 
     text = report(tmp_path, agents=("sagent", "claude", "codex", "sagent-noskills"))
 
-    assert text.splitlines() == [
-        "| agent           | resolved | graded | rate | $/task | in/task | out/task |",
-        "|-----------------|----------|--------|------|--------|---------|----------|",
-        "| sagent          |        2 |      3 |  67% | $1.000 |   1000k |     1.0k |",
-        "| claude          |        1 |      1 | 100% | $0.500 |    500k |     1.1k |",
-        "| codex           |        - |      0 |    - |      - |       - |        - |",
-        "| sagent-noskills |        0 |      1 |   0% |      ? |       ? |        ? |",
+    rows = [[c.strip() for c in r.split("|")[1:8]] for r in text.splitlines()]
+    assert rows[0] == [
+        "agent",
+        "resolved",
+        "graded",
+        "rate",
+        "$/task",
+        "in/task",
+        "out/task",
     ]
+    assert rows[2:] == [
+        ["sagent", "2", "3", "67%", "$1.000", "1000k", "1.0k"],
+        ["claude", "1", "1", "100%", "$0.500", "500k", "1.1k"],
+        ["codex", "-", "0", "-", "-", "-", "-"],
+        ["sagent-noskills", "0", "1", "0%", "?", "?", "?"],
+    ]
+    # Every row is as wide as the header, however many columns follow.
+    assert len({len(r.split("|")) for r in text.splitlines()}) == 1
 
 
 @pytest.mark.parametrize("logged", [False, True], ids=["no-log", "no-price"])
@@ -1103,7 +1469,6 @@ def test_tasks_are_read_from_the_dataset_named_and_sampled(
                 "repo": "o/r",
                 "base_commit": "c",
                 "problem_statement": "p",
-                "image": f"img{n}" if n else None,
             }
             for n in range(3)
         ]
@@ -1115,16 +1480,47 @@ def test_tasks_are_read_from_the_dataset_named_and_sampled(
     drawn = cli._tasks("d", instances=(), sample=2, seed=0)
 
     assert asked == [("d", "test")] * 3
-    assert [t.instance_id for t in every] == ["i0", "i1", "i2"]
-    assert [t.instance_id for t in named] == ["i0", "i2"]
-    assert drawn == cli.stratified(every, 2, seed=0)
-    assert every[0] == Task(
-        instance_id="i0",
-        repo="o/r",
-        base_commit="c",
-        problem_statement="p",
+    listed = [
+        Task(instance_id=f"i{n}", repo="o/r", base_commit="c", problem_statement="p")
+        for n in range(3)
+    ]
+    # Run in the seed's order, the same for every agent and every rerun.
+    assert every == cli.shuffled(listed, seed=0)
+    assert named == cli.shuffled([listed[0], listed[2]], seed=0)
+    assert drawn == cli.shuffled(cli.stratified(listed, 2, seed=0), seed=0)
+
+
+def test_a_shuffle_is_the_same_for_a_seed_and_differs_across_seeds() -> None:
+    tasks = _sized_tasks(a=8)
+
+    first = cli.shuffled(tasks, seed=3)
+
+    assert first == cli.shuffled(tasks, seed=3)
+    assert first == cli.shuffled(list(reversed(tasks)), seed=3)
+    assert first != cli.shuffled(tasks, seed=4)
+    assert first != tasks
+    assert sorted(first, key=tasks.index) == tasks
+
+
+def test_the_order_command_prints_each_task_in_the_order_a_run_takes(
+    scratch: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    del scratch
+    tasks = _sized_tasks(a=2, b=1)
+    with (
+        patch.object(cli, "_tasks", return_value=tasks) as read,
+        patch.object(cli, "run") as execute,
+    ):
+        assert cli.main(["order", "--sample=500", "--seed=7"]) == 0
+    read.assert_called_once_with(
+        "SWE-bench/SWE-bench_Verified",
+        instances=[],
+        sample=500,
+        seed=7,
     )
-    assert [t.image for t in every] == ["", "img1", "img2"]
+    execute.assert_not_called()
+    assert capsys.readouterr().out == "a-0\na-1\nb-0\n"
 
 
 def test_a_command_says_how_it_ended_and_keeps_what_it_printed(tmp_path: Path) -> None:
@@ -1335,6 +1731,10 @@ def test_the_bare_command_runs_the_default_agents_where_report_finds_them(
         "effort": "medium",
         "timeout_sec": 1800.0,
         "jobs": 2,
+        "hide": [],
+        "hold_sec": 900.0,
+        "lockstep": False,
+        "grade": True,
         "dataset": "SWE-bench/SWE-bench_Verified",
         "workers": 2,
         "runner": cli._run,
@@ -1344,33 +1744,20 @@ def test_the_bare_command_runs_the_default_agents_where_report_finds_them(
     assert capsys.readouterr().out == f"{out}\nthe report\n" * 3
 
 
-def test_a_run_removes_new_images_while_system_exit_unwinds(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_the_solve_command_runs_as_run_does_but_grades_nothing(
+    scratch: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(cli, "_DOCKER_SOCKET", tmp_path)
-    git = _Git()
-    killed = SystemExit(128 + signal.SIGTERM)
     with (
-        patch.object(cli, "solve", return_value=0) as solve_tasks,
-        patch.object(cli, "_grade", side_effect=killed) as grade,
-        pytest.raises(SystemExit) as exited,
+        patch.object(cli, "_tasks", return_value=[_TASK]),
+        patch.object(cli, "run", return_value={}) as execute,
+        patch.object(cli, "report", return_value="the report"),
     ):
-        _ = _run_all(tmp_path, git, _imaged("a"), agents=["codex"])
-    assert exited.value is killed
-    assert solve_tasks.call_count == 1
-    grade.assert_called_once_with(
-        "codex",
-        ["a"],
-        out=tmp_path / "out",
-        dataset="d",
-        workers=2,
-        run=git,
-    )
-    assert git.argvs() == [
-        ["docker", "image", "inspect", "img-a"],
-        ["docker", "rmi", "img-a"],
-    ]
+        assert cli.main(["solve", "--pair=kimi", f"--mirrors={scratch}"]) == 0
+    (call,) = execute.call_args_list
+    assert call.args == (["sagent", "kimi"], [_TASK])
+    assert call.kwargs["grade"] is False
+    assert capsys.readouterr().out.endswith("the report\n")
 
 
 def test_a_report_names_only_the_agents_asked(
@@ -1431,6 +1818,9 @@ def test_a_run_passes_every_flag_on_and_says_where_it_runs(
                         "--jobs=3",
                         "--workers=4",
                         f"--mirrors={scratch / 'm'}",
+                        f"--hide={scratch}",
+                        "--hold-sec=60",
+                        "--lockstep",
                     ],
                 )
                 == 0
@@ -1462,6 +1852,10 @@ def test_a_run_passes_every_flag_on_and_says_where_it_runs(
         "effort": "medium",
         "timeout_sec": 9.0,
         "jobs": 3,
+        "hide": [scratch],
+        "hold_sec": 60.0,
+        "lockstep": True,
+        "grade": True,
         "dataset": "SWE-bench/SWE-bench_Verified",
         "workers": 4,
         "runner": cli._run,
@@ -1478,6 +1872,650 @@ def test_each_pair_is_a_provider_cli_and_sagent_on_that_provider_s_model() -> No
         "neon": {"sagent": "google-cli/gemini-neon-4.0", "agy": "gemini-4-neon"},
         "opus": {"sagent": "anthropic-cli/opus-5.5", "claude": "claude-opus-5-5"},
         "sol": {"sagent": "openai-sub/sol-6.2", "codex": "gpt-6.2-sol"},
+        "deepseek": {"sagent": "deepseek/deepseek-flash-4.1", "dsh": "deepseek-flash"},
+        "kimi": {"sagent": "kimi-code/kimi-pro-3.1", "kimi": "k3.1-pro"},
+        "ergo": {"sagent": "kiro-cli/ergo-1.0", "kiro": "amazon-ergo"},
+    }
+    # DeepSeek's catalog refuses medium, so a pair names its own effort; Ergo
+    # offers none, which is the one effort that sends no flag at all.
+    assert cli.PAIR_EFFORTS == {"deepseek": "high", "kimi": "high", "ergo": "none"}
+
+
+@pytest.mark.parametrize(
+    ("pair", "effort"),
+    [("deepseek", "high"), ("kimi", "high"), ("ergo", "none"), ("sol", "low")],
+)
+def test_a_pair_s_own_effort_replaces_the_shared_one(
+    scratch: Path,
+    pair: str,
+    effort: str,
+) -> None:
+    with (
+        patch.object(cli, "_tasks", return_value=[_TASK]),
+        patch.object(cli, "run", return_value={}) as execute,
+        patch.object(cli, "report", return_value=""),
+    ):
+        assert cli.main([f"--pair={pair}", "--effort=low", f"--mirrors={scratch}"]) == 0
+    (call,) = execute.call_args_list
+    assert call.kwargs["effort"] == effort
+    out = cast(Path, call.kwargs["out"])
+    assert out.name == f"n50-seed0-{effort}-pair-{pair}"
+
+
+def test_the_new_clis_run_headless_each_signed_in_apart(tmp_path: Path) -> None:
+    assert command(
+        "dsh",
+        _TASK,
+        log=tmp_path,
+        model="deepseek-flash",
+        effort="high",
+    ) == [
+        "dsh",
+        "--profile",
+        "headless",
+        # dsh's headless profile takes no --model: its profile names the model.
+        "--json",
+        "--permission-mode",
+        "workspace-write",
+        "--approval-policy",
+        "never",
+        prompt(_TASK),
+    ]
+    # With no model named, the CLI's own default stands.
+    unnamed = command("kimi", _TASK, log=tmp_path, model=None, effort="high")
+    assert not any(word.startswith("KIMI_MODEL_NAME=") for word in unnamed)
+    # Key mode, account B's key inherited; a home of its own per task.
+    assert command("kimi", _TASK, log=tmp_path, model="k3.1-pro", effort="high") == [
+        "env",
+        "-u",
+        "KIMI_CODE_API_KEY",
+        f"KIMI_CODE_HOME={tmp_path / '.kimi-code'}",
+        "KIMI_MODEL_PROVIDER_TYPE=kimi",
+        "KIMI_MODEL_BASE_URL=https://api.kimi.ai/coding/v1",
+        "KIMI_MODEL_NAME=k3.1-pro",
+        "KIMI_MODEL_THINKING_EFFORT=high",
+        "KIMI_DISABLE_TELEMETRY=true",
+        "KIMI_CODE_NO_AUTO_UPDATE=true",
+        "kimi",
+        "--prompt",
+        prompt(_TASK),
+        "--output-format",
+        "stream-json",
+    ]
+    # A HOME with no stored login, so account B's KIRO_API_KEY bills; Ergo takes
+    # no effort, so none is sent.
+    assert command("kiro", _TASK, log=tmp_path, model="amazon-ergo", effort="none") == [
+        "env",
+        "-u",
+        "KIRO_HOME",
+        f"HOME={tmp_path}",
+        f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}",
+        "kiro-cli",
+        "chat",
+        "--v3",
+        "--no-interactive",
+        "--trust-all-tools",
+        "--model",
+        "amazon-ergo",
+        "--output-format",
+        "stream-json",
+        prompt(_TASK),
+    ]
+
+
+def test_the_kiro_arm_shares_the_warmed_runtime(tmp_path: Path) -> None:
+    argv = command("kiro", _TASK, log=tmp_path, model="m", effort="none")
+    assert f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}" in argv
+    assert argv.index(f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}") < argv.index(
+        "kiro-cli",
+    )
+
+
+@pytest.mark.parametrize(
+    ("agents", "models", "warmed"),
+    [
+        (["kiro"], {}, True),
+        (["sagent"], {"sagent": "kiro-cli/ergo-1.0"}, True),
+        (["sagent", "codex"], {"sagent": "openai-sub/sol-6.2"}, False),
+    ],
+    ids=["kiro-arm", "sagent-on-kiro", "no-kiro"],
+)
+def test_a_run_with_kiro_warms_its_runtime_once_before_any_solve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agents: list[Agent],
+    models: dict[Agent, str],
+    warmed: bool,
+) -> None:
+    """The runtime's extraction is no task's: a timed turn never pays for it."""
+    order: list[str] = []
+    git = _Git()
+
+    def warm(out: Path, *, run: cli.Runner) -> float:
+        assert run is git
+        order.append(f"warm {out}")
+        return 3.5
+
+    def solving(agent: Agent, *args: object, **kwargs: object) -> int:
+        del args, kwargs
+        order.append(f"solve {agent}")
+        return 0
+
+    monkeypatch.setattr(cli, "_kiro_warm", warm)
+    with patch.object(cli, "solve", side_effect=solving):
+        _ = _run_all(tmp_path, git, [], agents=agents, models=models)
+    warm_line = f"warm {tmp_path / 'out'}"
+    assert order[:1] == ([warm_line] if warmed else [f"solve {agents[0]}"])
+    assert order.count(warm_line) == int(warmed)
+    kept = tmp_path / "out" / "kiro-warm.json"
+    assert kept.exists() is warmed
+    if warmed:
+        assert json_loads(kept.read_text(), dict[str, float]) == {"kiro_warm_sec": 3.5}
+
+
+def test_kiro_is_warmed_by_an_acp_initialize_into_the_shared_runtime(
+    tmp_path: Path,
+) -> None:
+    """An ``initialize`` extracts the runtime and starts no session, so spends nothing."""
+    git = _Git()
+
+    assert 0.0 <= cli._kiro_warm(tmp_path, run=git) < 5.0
+
+    initialize: dict[str, PlainTree] = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}},
+    }
+    assert git.calls == [
+        (
+            ["env", f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}", "kiro-cli", "acp"],
+            tmp_path,
+            json_dumps(initialize) + "\n",
+            30.0,
+            Path(os.devnull),
+        ),
+    ]
+
+
+def test_the_kiro_warm_up_is_kept_where_no_output_exists_yet(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def warm(out: Path, *, run: cli.Runner) -> float:
+        del run
+        assert out.is_dir()
+        return 1.0
+
+    monkeypatch.setattr(cli, "_kiro_warm", warm)
+    out = tmp_path / "deep" / "out"
+    with patch.object(cli, "solve", return_value=0):
+        codes = run(
+            ["kiro"],
+            [],
+            out=out,
+            mirrors=Mirrors(root=tmp_path / "mirrors"),
+            work=tmp_path / "work",
+            models={},
+            effort="medium",
+            timeout_sec=5.0,
+            jobs=1,
+            hide=[],
+            hold_sec=0.0,
+            lockstep=False,
+            grade=True,
+            dataset="d",
+            workers=2,
+            runner=_Git(),
+        )
+    assert codes == {"kiro": 0}
+    assert json_loads((out / "kiro-warm.json").read_text(), dict[str, float]) == {
+        "kiro_warm_sec": 1.0,
+    }
+
+
+def test_every_agent_starts_at_once_however_many_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "_kiro_warm", Mock(return_value=0.0))
+    # More than ThreadPoolExecutor's default cap of 32 workers.
+    agents: list[Agent] = [*cli.AGENTS] * (33 // len(cli.AGENTS) + 1)
+    meet = threading.Barrier(len(agents))
+
+    def solving(*args: object, **kwargs: object) -> int:
+        del args, kwargs
+        return meet.wait(timeout=5.0)
+
+    with patch.object(cli, "solve", side_effect=solving) as solve_tasks:
+        _ = run(
+            agents,
+            [],
+            out=tmp_path / "out",
+            mirrors=Mirrors(root=tmp_path / "mirrors"),
+            work=tmp_path / "work",
+            models={},
+            effort="high",
+            timeout_sec=5.0,
+            jobs=1,
+            hide=[],
+            hold_sec=0.0,
+            lockstep=False,
+            grade=True,
+            dataset="d",
+            workers=2,
+            runner=_Git(),
+        )
+    assert solve_tasks.call_count == len(agents)
+
+
+def test_a_fake_kiro_cli_sees_its_own_home_and_account_b_s_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    said = tmp_path / "said"
+    script = tmp_path / "bin" / "kiro-cli"
+    script.parent.mkdir()
+    script.write_text(
+        f'#!/bin/sh\necho "$HOME|$KIRO_API_KEY|${{KIRO_HOME:-unset}}" > {said}\n',
+    )
+    script.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("KIRO_API_KEY", "key-b")
+    monkeypatch.setenv("KIRO_HOME", str(tmp_path / "account-a"))
+    log = tmp_path / "log"
+    log.mkdir()
+    argv = command("kiro", _TASK, log=log, model="m", effort="medium")
+    assert cli._run(argv, tmp_path, "", 5.0, None) == 0
+    assert said.read_text().strip() == f"{log}|key-b|unset"
+
+
+def test_a_fake_kimi_sees_its_own_key_and_never_sagent_s(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each arm bills its own Kimi account; sagent's key in the run never reaches kimi."""
+    said = tmp_path / "said"
+    script = tmp_path / "bin" / "kimi"
+    script.parent.mkdir()
+    script.write_text(
+        f'#!/bin/sh\necho "$KIMI_MODEL_API_KEY|${{KIMI_CODE_API_KEY:-unset}}" > {said}\n',
+    )
+    script.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("KIMI_MODEL_API_KEY", "key-a")
+    monkeypatch.setenv("KIMI_CODE_API_KEY", "key-b")
+    argv = command("kimi", _TASK, log=tmp_path, model="m", effort="high")
+    assert cli._run(argv, tmp_path, "", 5.0, None) == 0
+    assert said.read_text().strip() == "key-a|unset"
+
+
+def test_the_new_clis_say_what_they_spent_served_and_met(tmp_path: Path) -> None:
+    # Unverified formats: each as its docs or Harbor's adapter name it.
+    _logged(
+        tmp_path,
+        "dsh",
+        "i",
+        "stdout.txt",
+        {"type": "turn", "model": "deepseek-flash-2026-11"},
+        {
+            "type": "result",
+            "model": "deepseek-flash-2026-11",
+            "num_turns": 4,
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 9,
+                "prompt_cache_hit_tokens": 60,
+            },
+        },
+    )
+    assert usage("dsh", tmp_path / "dsh" / "logs" / "i") == Usage(
+        cost_usd=None,
+        input_tokens=100,
+        output_tokens=9,
+        cache_read_tokens=60,
+        turns=4,
+        model="deepseek-flash-2026-11",
+        throttles=0,
+    )
+    wire = tmp_path / "kimi" / "logs" / "i" / ".kimi-code" / "sessions" / "w"
+    wire = wire / "session_1" / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    wire.write_text(
+        "".join(
+            json_dumps(line) + "\n"
+            for line in (
+                {"type": "llm.request", "model": "k3.1-pro"},
+                {
+                    "type": "usage.record",
+                    "usage": {"inputOther": 10, "inputCacheRead": 30, "output": 5},
+                },
+                {"type": "llm.request", "model": "k3.1-pro"},
+                {
+                    "type": "usage.record",
+                    "usage": {"inputOther": 2, "inputCacheRead": 40, "output": 1},
+                },
+            )
+        ),
+    )
+    assert usage("kimi", tmp_path / "kimi" / "logs" / "i") == Usage(
+        cost_usd=None,
+        input_tokens=82,
+        output_tokens=6,
+        cache_read_tokens=70,
+        turns=2,
+        model="k3.1-pro",
+        throttles=None,
+    )
+    _logged(
+        tmp_path,
+        "kiro",
+        "i",
+        "stdout.txt",
+        {
+            "type": "usage",
+            "model": "amazon-ergo-1",
+            "usage": {"inputTokens": 50, "outputTokens": 4},
+        },
+        {
+            "type": "runError",
+            "data": {"errorType": "ThrottlingException", "message": "slow"},
+        },
+        {"type": "usage", "usage": {"inputTokens": 7, "outputTokens": 1}},
+    )
+    assert usage("kiro", tmp_path / "kiro" / "logs" / "i") == Usage(
+        cost_usd=None,
+        input_tokens=57,
+        output_tokens=5,
+        cache_read_tokens=None,
+        turns=2,
+        model="amazon-ergo-1",
+        throttles=1,
+    )
+    for agent in ("dsh", "kimi", "kiro"):
+        assert usage(agent, tmp_path / "none") is None
+
+
+def test_kiro_and_sagent_on_kiro_say_the_credits_each_task_charged(
+    tmp_path: Path,
+) -> None:
+    """Kiro bills plan credits and counts no tokens; each side's credits compare."""
+    _logged(
+        tmp_path,
+        "kiro",
+        "i",
+        "stdout.txt",
+        {"type": "runStarted", "data": {}},
+        {
+            "type": "metadata",
+            "data": {"meteringUsage": [{"value": 0.25, "unit": "credit"}]},
+        },
+        {
+            "type": "metadata",
+            "data": {
+                "meteringUsage": [
+                    {"value": 0.5, "unit": "credit"},
+                    {"value": 9.0, "unit": "token"},
+                ],
+            },
+        },
+    )
+    found = usage("kiro", tmp_path / "kiro" / "logs" / "i")
+    assert found is not None
+    assert found.credits == 0.75
+    _session(
+        tmp_path,
+        "i",
+        TokenUsage(info={"request": 1, "spend_usd": 0.1, "credits": 0.5}),
+        TokenUsage(info={"request": 1, "spend_usd": 0.1, "credits": 1.0}),
+    )
+    on_kiro = usage("sagent", tmp_path / "sagent" / "logs" / "i")
+    assert on_kiro is not None
+    assert on_kiro.credits == 1.5
+    _session(tmp_path, "j", TokenUsage(info={"request": 1, "spend_usd": 0.1}))
+    elsewhere = usage("sagent", tmp_path / "sagent" / "logs" / "j")
+    assert elsewhere is not None
+    assert elsewhere.credits is None
+
+
+def test_a_kiro_log_that_leaves_a_count_unsaid_counts_it_none(tmp_path: Path) -> None:
+    _logged(
+        tmp_path,
+        "kiro",
+        "i",
+        "stdout.txt",
+        {"type": "usage", "usage": {}},
+        {"type": "metadata", "data": {}},
+    )
+    assert usage("kiro", tmp_path / "kiro" / "logs" / "i") == Usage(
+        cost_usd=None,
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=None,
+        turns=1,
+        model="",
+        throttles=0,
+        credits=None,
+    )
+
+
+def test_the_report_is_a_markdown_table_its_columns_aligned(tmp_path: Path) -> None:
+    _graded(tmp_path, "kiro", a=True)
+    assert report(tmp_path, agents=("kiro", "codex")).splitlines() == [
+        (
+            "| agent | resolved | graded | rate | $/task | in/task | out/task | wall p50 |"
+            " turns/task | model | cache hit | throttles | timeouts | credits/task |"
+        ),
+        (
+            "|-------|----------|--------|------|--------|---------|----------|----------|"
+            "------------|-------|-----------|-----------|----------|--------------|"
+        ),
+        (
+            "| kiro  |        1 |      1 | 100% |      ? |       ? |        ? |        ? |"
+            "          ? |     ? |         ? |         ? |        ? |            ? |"
+        ),
+        (
+            "| codex |        - |      0 |    - |      - |       - |        - |        - |"
+            "          - |     - |         - |         - |        - |            - |"
+        ),
+    ]
+
+
+def test_the_report_gives_credits_a_task_only_when_every_task_says(
+    tmp_path: Path,
+) -> None:
+    _graded(tmp_path, "kiro", a=True, b=False)
+    for instance, value in (("a", 1.0), ("b", 2.0)):
+        _logged(
+            tmp_path,
+            "kiro",
+            instance,
+            "stdout.txt",
+            {
+                "type": "metadata",
+                "data": {"meteringUsage": [{"value": value, "unit": "credit"}]},
+            },
+        )
+    _graded(tmp_path, "sagent", a=True, b=False)
+    _session(
+        tmp_path,
+        "a",
+        TokenUsage(info={"request": 1, "spend_usd": 0.1, "credits": 1.0}),
+    )
+    _session(tmp_path, "b", TokenUsage(info={"request": 1, "spend_usd": 0.1}))
+
+    header, _, kiro, sagent = report(tmp_path, agents=("kiro", "sagent")).splitlines()
+
+    assert header.split("|")[-2].strip() == "credits/task"
+    assert [kiro.split("|")[-2].strip(), sagent.split("|")[-2].strip()] == ["1.50", "?"]
+
+
+def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) -> None:
+    _session(
+        tmp_path,
+        "i",
+        TokenUsage(
+            info={
+                "request": 10,
+                "response": 1,
+                "cache_read": 30,
+                "spend_usd": 0.1,
+                "model": "m-a",
+            },
+        ),
+        TokenUsage(
+            info={
+                "request": 5,
+                "response": 1,
+                "cache_read": 5,
+                "spend_usd": 0.1,
+                "model": "m-a",
+            },
+        ),
+    )
+    assert usage("sagent", tmp_path / "sagent" / "logs" / "i") == Usage(
+        cost_usd=0.2,
+        input_tokens=50,
+        output_tokens=2,
+        cache_read_tokens=35,
+        turns=2,
+        model="m-a",
+        throttles=None,
+    )
+    # A meter a provider left unreported makes the cache read unknown.
+    _session(
+        tmp_path,
+        "j",
+        TokenUsage(
+            info={
+                "response": 1,
+                "spend_usd": 0.0,
+                "unreported": ["request", "cache_read"],
+            },
+        ),
+    )
+    found = usage("sagent", tmp_path / "sagent" / "logs" / "j")
+    assert found is not None
+    assert found.cache_read_tokens is None
+
+
+def test_a_dsh_log_counts_only_rate_limit_errors_and_reads_what_it_names(
+    tmp_path: Path,
+) -> None:
+    _logged(
+        tmp_path,
+        "dsh",
+        "i",
+        "stdout.txt",
+        {"type": "error", "message": "Rate limit reached"},
+        {"type": "error", "message": "rate limit again"},
+        {"type": "error", "message": "bad request"},
+        {"type": "turn", "message": "rate limit talk is no error"},
+        {"type": "result", "usage": "none"},
+    )
+    assert usage("dsh", tmp_path / "dsh" / "logs" / "i") == Usage(
+        cost_usd=None,
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=None,
+        turns=None,
+        model="",
+        throttles=2,
+    )
+    _logged(tmp_path, "dsh", "j", "stdout.txt", {"type": "turn"})
+    assert usage("dsh", tmp_path / "dsh" / "logs" / "j") is None
+    _logged(tmp_path, "kiro", "j", "stdout.txt", {"type": "turn"})
+    assert usage("kiro", tmp_path / "kiro" / "logs" / "j") is None
+
+
+def test_a_report_says_unknown_where_no_log_says_and_names_every_model(
+    tmp_path: Path,
+) -> None:
+    _graded(tmp_path, "codex", a=True, b=False)
+    _ = (tmp_path / "codex" / "predictions.jsonl").write_text(
+        "".join(
+            json_dumps({"instance_id": i, "model_patch": "d"}) + "\n" for i in "ab"
+        ),
+    )
+    _graded(tmp_path, "kiro", a=True, b=True)
+    for instance, model in (("a", "m-2"), ("b", "m-1")):
+        _logged(
+            tmp_path,
+            "kiro",
+            instance,
+            "stdout.txt",
+            {"type": "usage", "model": model, "usage": {"inputTokens": 1}},
+        )
+    rows = report(tmp_path, agents=("codex", "kiro")).splitlines()
+    header = [c.strip() for c in rows[0].split("|")[1:-1]]
+    codex, kiro = (
+        dict(zip(header, (c.strip() for c in r.split("|")[1:-1]), strict=True))
+        for r in rows[2:]
+    )
+    tail = ("wall p50", "turns/task", "model", "cache hit", "throttles", "timeouts")
+    # Codex logs nothing here; its predictions say no wall time or exit code.
+    assert [codex[k] for k in tail] == ["?", "?", "?", "?", "?", "0"]
+    assert kiro["model"] == "m-1,m-2"
+    assert kiro["timeouts"] == "?"
+
+
+def test_the_report_adds_time_turns_model_cache_throttles_and_timeouts(
+    tmp_path: Path,
+) -> None:
+    _graded(tmp_path, "kiro", a=True, b=False, c=False)
+    _ = (tmp_path / "kiro" / "predictions.jsonl").write_text(
+        "".join(
+            json_dumps(
+                {"instance_id": i, "model_patch": "d", "exit_code": c, "wall_sec": w},
+            )
+            + "\n"
+            for i, c, w in (("a", 0, 10.0), ("b", 124, 30.0), ("c", 0, 20.0))
+        ),
+    )
+    throttled = {"type": "runError", "data": {"retryErrorType": "THROTTLING"}}
+    for instance, cached in (("a", 25), ("b", 75), ("c", 0)):
+        _logged(
+            tmp_path,
+            "kiro",
+            instance,
+            "stdout.txt",
+            {
+                "type": "usage",
+                "model": "ergo",
+                "usage": {
+                    "inputTokens": 100,
+                    "outputTokens": 1,
+                    "cacheReadInputTokens": cached,
+                },
+            },
+            *((throttled,) if instance == "c" else ()),
+        )
+
+    header, _, row = report(tmp_path, agents=("kiro",)).splitlines()
+    cells = dict(
+        zip(
+            (c.strip() for c in header.split("|")[1:-1]),
+            (c.strip() for c in row.split("|")[1:-1]),
+            strict=True,
+        ),
+    )
+    assert {
+        k: cells[k]
+        for k in (
+            "wall p50",
+            "turns/task",
+            "model",
+            "cache hit",
+            "throttles",
+            "timeouts",
+        )
+    } == {
+        "wall p50": "20s",
+        "turns/task": "1.0",
+        "model": "ergo",
+        "cache hit": "33%",
+        "throttles": "1",
+        "timeouts": "1",
     }
 
 
@@ -1570,6 +2608,9 @@ def test_each_flag_defaults_as_its_help_says() -> None:
         "out": None,
         "mirrors": Path("/opt/scratch/caches/swebench/repos"),
         "work": None,
+        "hide": [],
+        "hold_sec": 900.0,
+        "lockstep": False,
     }
 
 
@@ -1592,6 +2633,10 @@ def test_each_flag_reads_its_own_type() -> None:
             "--out=/o",
             "--mirrors=/m",
             "--work=/w",
+            "--hide=/h",
+            "--hide=/i",
+            "--hold-sec=1.5",
+            "--lockstep",
         ],
     )
 
@@ -1611,10 +2656,13 @@ def test_each_flag_reads_its_own_type() -> None:
         "out": Path("/o"),
         "mirrors": Path("/m"),
         "work": Path("/w"),
+        "hide": [Path("/h"), Path("/i")],
+        "hold_sec": 1.5,
+        "lockstep": True,
     }
 
 
-@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+@pytest.mark.parametrize("effort", ["none", "low", "medium", "high"])
 def test_each_effort_is_taken(effort: str) -> None:
     flags = cast(cli.Flags, _parser().parse_args([f"--effort={effort}"]))
     assert flags.effort == effort
@@ -1641,15 +2689,29 @@ def test_the_help_says_what_each_flag_does(monkeypatch: pytest.MonkeyPatch) -> N
     shown = _parser().format_help()
 
     for said in (
-        "--agent {sagent,claude,codex,agy,sagent-noskills}",
-        "--pair {neon,opus,sol}",
+        "--agent {sagent,claude,codex,agy,dsh,kimi,kiro,sagent-noskills}",
+        "--pair {neon,opus,sol,deepseek,kimi,ergo}",
         (
             "A provider's CLI against sagent on that provider's model, each its own"
-            " (neon: agy; opus: claude; sol: codex). Not with --model."
+            " (neon: agy; opus: claude; sol: codex; deepseek: dsh; kimi: kimi;"
+            " ergo: kiro). Not with --model."
         ),
-        "{run,report}",
+        "{run,solve,report,order}",
         "--instance ID",
-        "--effort {low,medium,high}",
+        "--hide PATH",
+        (
+            "A path no agent may read, beside the mirrors, the checkouts, and the"
+            " experiment's directory; repeat for more."
+        ),
+        (
+            "How long an agent waits after a task ends on a rate limit or quota"
+            " before it tries that task again (default: 900)."
+        ),
+        (
+            "Start no agent's next task until every other agent has started the one"
+            " before it."
+        ),
+        "--effort {none,low,medium,high}",
         (
             "Who solves; repeat for more (default: sagent, claude, codex; with --pair,"
             " its two). For report, whose results (default: every agent in the"
@@ -1666,7 +2728,7 @@ def test_the_help_says_what_each_flag_does(monkeypatch: pytest.MonkeyPatch) -> N
         "Every agent's reasoning effort (default: medium).",
         "How long an agent may take on one task (default: 1800).",
         "Tasks each agent solves at once (default: 2).",
-        "Tasks graded at once, and Docker images kept at once (default: 2).",
+        "Tasks graded at once (default: 2).",
         (
             "The experiment's directory"
             " (default: /opt/scratch/artifacts/sagent/swebench/<named by the flags>)."
