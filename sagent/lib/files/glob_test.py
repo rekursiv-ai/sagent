@@ -244,6 +244,33 @@ def test_a_bounded_glob_never_reads_below_its_depth(tmp_path: Path) -> None:
             directory.chmod(0o700)
 
 
+@_BOTH
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode-000 directory")
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [("*/*.py", ["sub/b.py"]), ("**/*.py", ["a.py", "sub/b.py"]), ("locked/*", [])],
+    ids=["bounded", "unbounded", "unreadable-start"],
+)
+def test_an_unreadable_directory_is_skipped_as_ripgrep_skips_it(
+    tmp_path: Path,
+    pattern: str,
+    expected: list[str],
+) -> None:
+    """One directory the user cannot read must not cost the files around it."""
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.py").write_text("")
+    (tmp_path / "sub" / "b.py").write_text("")
+    locked = [tmp_path / "locked", tmp_path / "sub" / "locked"]
+    for directory in locked:
+        directory.mkdir()
+        directory.chmod(0)
+    try:
+        assert glob(tmp_path, pattern) == [tmp_path / name for name in expected]
+    finally:
+        for directory in locked:
+            directory.chmod(0o700)
+
+
 def test_a_parent_segment_does_not_opt_into_hidden_entries(tmp_path: Path) -> None:
     """``..`` starts with a dot but names a directory, not a hidden entry."""
     root = _tree(tmp_path)
@@ -370,10 +397,24 @@ def test_a_malformed_pattern_is_one_named_error_in_either_backend(
 
 
 @_BOTH
-def test_a_hidden_target_is_found_when_the_pattern_opts_in(tmp_path: Path) -> None:
-    """``**/.env`` names a hidden entry, so both backends must opt into them."""
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("**/.env", [".env"]),
+        ("{b.txt,.env}", [".env", "b.txt"]),
+        ("**/{x,.env}", [".env"]),
+        ("{x,.venv/*.py}", [".venv/site.py"]),
+    ],
+    ids=["segment", "choice", "choice-after-globstar", "choice-spanning-segments"],
+)
+def test_a_hidden_target_is_found_when_the_pattern_opts_in(
+    tmp_path: Path,
+    pattern: str,
+    expected: list[str],
+) -> None:
+    """A segment or a ``{a,b}`` choice starting with ``.`` names a hidden entry."""
     root = _tree(tmp_path)
-    assert glob(root, "**/.env") == [root / ".env"]
+    assert glob(root, pattern) == [root / name for name in expected]
 
 
 @_BOTH
