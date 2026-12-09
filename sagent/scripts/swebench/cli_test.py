@@ -2186,14 +2186,25 @@ def test_the_new_clis_say_what_they_spent_served_and_met(tmp_path: Path) -> None
             json_dumps(line) + "\n"
             for line in (
                 {"type": "llm.request", "model": "k3.1-pro"},
+                # Kimi Code writes all four counts on every record, a zero too.
                 {
                     "type": "usage.record",
-                    "usage": {"inputOther": 10, "inputCacheRead": 30, "output": 5},
+                    "usage": {
+                        "inputOther": 10,
+                        "inputCacheRead": 30,
+                        "inputCacheCreation": 0,
+                        "output": 5,
+                    },
                 },
                 {"type": "llm.request", "model": "k3.1-pro"},
                 {
                     "type": "usage.record",
-                    "usage": {"inputOther": 2, "inputCacheRead": 40, "output": 1},
+                    "usage": {
+                        "inputOther": 2,
+                        "inputCacheRead": 40,
+                        "inputCacheCreation": 0,
+                        "output": 1,
+                    },
                 },
             )
         ),
@@ -2289,13 +2300,31 @@ def test_a_kiro_log_that_leaves_a_count_unsaid_counts_it_none(tmp_path: Path) ->
     )
     assert usage("kiro", tmp_path / "kiro" / "logs" / "i") == Usage(
         cost_usd=None,
-        input_tokens=0,
-        output_tokens=0,
+        input_tokens=None,
+        output_tokens=None,
         cache_read_tokens=None,
         turns=1,
         model="",
         throttles=0,
         credits=None,
+    )
+    # Credits alone: Kiro said what it charged, and no token count at all.
+    _logged(
+        tmp_path,
+        "kiro",
+        "j",
+        "stdout.txt",
+        {
+            "type": "metadata",
+            "data": {"meteringUsage": [{"value": 2.0, "unit": "credit"}]},
+        },
+    )
+    charged = usage("kiro", tmp_path / "kiro" / "logs" / "j")
+    assert charged is not None
+    assert (charged.input_tokens, charged.output_tokens, charged.credits) == (
+        None,
+        None,
+        2.0,
     )
 
 
@@ -2358,6 +2387,8 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
             info={
                 "request": 10,
                 "response": 1,
+                "cache_write": 0,
+                "cache_write_1h": 0,
                 "cache_read": 30,
                 "spend_usd": 0.1,
                 "model": "m-a",
@@ -2367,6 +2398,8 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
             info={
                 "request": 5,
                 "response": 1,
+                "cache_write": 0,
+                "cache_write_1h": 0,
                 "cache_read": 5,
                 "spend_usd": 0.1,
                 "model": "m-a",
@@ -2396,7 +2429,130 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
     )
     found = usage("sagent", tmp_path / "sagent" / "logs" / "j")
     assert found is not None
-    assert found.cache_read_tokens is None
+    assert (found.input_tokens, found.output_tokens, found.cache_read_tokens) == (
+        None,
+        1,
+        None,
+    )
+
+
+def test_a_meter_the_provider_left_unreported_leaves_its_total_unknown(
+    tmp_path: Path,
+) -> None:
+    """As an OpenAI or DeepSeek turn journals it: the 1 h cache write it cannot say."""
+    _session(
+        tmp_path,
+        "i",
+        TokenUsage(
+            info={
+                "request": 3442,
+                "response": 260,
+                "cache_write": 10_543,
+                "cache_read": 0,
+                "unreported": ["cache_write_1h"],
+                "spend_usd": 0.0358415,
+                "stop_reason": "tool_use",
+                "stop_details": "",
+                "model": "gpt-6.2-sol",
+            },
+        ),
+    )
+    assert usage("sagent", tmp_path / "sagent" / "logs" / "i") == Usage(
+        cost_usd=0.0358415,
+        input_tokens=None,
+        output_tokens=260,
+        cache_read_tokens=0,
+        turns=1,
+        model="gpt-6.2-sol",
+    )
+
+
+@pytest.mark.parametrize(
+    "spent",
+    [
+        {"inputOther": 10, "inputCacheRead": 30, "output": 5},
+        {"inputOther": 10, "inputCacheRead": 30, "inputCacheCreation": 0},
+    ],
+    ids=["no-cache-write", "no-output"],
+)
+def test_a_kimi_record_that_leaves_a_count_unsaid_leaves_its_total_unknown(
+    tmp_path: Path,
+    spent: dict[str, int],
+) -> None:
+    wire = tmp_path / ".kimi-code" / "sessions" / "w" / "session_1" / "agents" / "main"
+    wire.mkdir(parents=True)
+    _ = (wire / "wire.jsonl").write_text(
+        json_dumps({"type": "usage.record", "usage": spent}) + "\n",
+    )
+    found = usage("kimi", tmp_path)
+    assert found is not None
+    assert (found.input_tokens is None, found.output_tokens is None) == (
+        "inputCacheCreation" not in spent,
+        "output" not in spent,
+    )
+
+
+def test_a_report_gives_tokens_a_task_only_when_every_task_says(tmp_path: Path) -> None:
+    _graded(tmp_path, "sagent", a=True, b=False)
+    said = {
+        "request": 1000,
+        "response": 100,
+        "cache_write": 0,
+        "cache_write_1h": 0,
+        "cache_read": 0,
+        "spend_usd": 0.1,
+    }
+    _session(tmp_path, "a", TokenUsage(info=said))
+    _session(
+        tmp_path,
+        "b",
+        TokenUsage(
+            info={
+                **{k: v for k, v in said.items() if k != "cache_write_1h"},
+                "unreported": ["cache_write_1h"],
+            },
+        ),
+    )
+
+    header, _, row = report(tmp_path, agents=("sagent",)).splitlines()
+    cells = dict(
+        zip(
+            (c.strip() for c in header.split("|")[1:-1]),
+            (c.strip() for c in row.split("|")[1:-1]),
+            strict=True,
+        ),
+    )
+    assert [cells[k] for k in ("in/task", "out/task", "cache hit")] == [
+        "?",
+        "0.1k",
+        "?",
+    ]
+
+
+@pytest.mark.parametrize(("read", "rate"), [(0, "?"), (1, "100%")])
+def test_a_cache_rate_needs_a_prompt_token(
+    tmp_path: Path,
+    read: int,
+    rate: str,
+) -> None:
+    _graded(tmp_path, "sagent", a=True)
+    meters = {"request": 0, "response": 1, "cache_write": 0, "cache_write_1h": 0}
+    _session(
+        tmp_path,
+        "a",
+        TokenUsage(info={**meters, "cache_read": read, "spend_usd": 0.1}),
+    )
+
+    header, _, row = report(tmp_path, agents=("sagent",)).splitlines()
+
+    cells = dict(
+        zip(
+            (c.strip() for c in header.split("|")[1:-1]),
+            (c.strip() for c in row.split("|")[1:-1]),
+            strict=True,
+        ),
+    )
+    assert cells["cache hit"] == rate
 
 
 def test_a_dsh_log_counts_only_rate_limit_errors_and_reads_what_it_names(
@@ -2415,8 +2571,8 @@ def test_a_dsh_log_counts_only_rate_limit_errors_and_reads_what_it_names(
     )
     assert usage("dsh", tmp_path / "dsh" / "logs" / "i") == Usage(
         cost_usd=None,
-        input_tokens=0,
-        output_tokens=0,
+        input_tokens=None,
+        output_tokens=None,
         cache_read_tokens=None,
         turns=None,
         model="",
