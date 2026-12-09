@@ -575,8 +575,50 @@ async def test_opening_a_session_without_an_id_fails() -> None:
         quiet_sec=1.0,
     )
     with pytest.raises(DisconnectedError) as raised:
-        await session.open(cwd=Path("/nowhere"), model="amazon-ergo")
+        await session.open(cwd=Path("/nowhere"), model="amazon-ergo", tools=())
     assert str(raised.value) == "kiro-cli returned no sessionId."
+
+
+@pytest.mark.asyncio
+async def test_kiro_offers_our_tools_to_the_model_rather_than_deferring_them() -> None:
+    """Measured on 3.10.0: V3 defers every MCP tool unless the client pins it.
+
+    Deferred, the model sees only load_resource and tool_call; neither the
+    agent's ``tools`` nor cli.json's ``toolSearch`` keys change that.
+    """
+    stdout = asyncio.StreamReader()
+    stdin = _Pipe()
+    _feed(
+        stdout,
+        {"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": 1}},
+        {"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "s1"}},
+    )
+    session = cli._Kiro(
+        _process(stdin=stdin, stdout=stdout),
+        home=Path("/nowhere"),
+        started_with=(),
+        quiet_sec=1.0,
+    )
+    await session.open(
+        cwd=Path("/nowhere"),
+        model="amazon-ergo",
+        tools=("Read", "Edit"),
+    )
+    assert stdin.sent[0]["params"] == {
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "_meta": {
+                "kiro": {
+                    "settings": {
+                        "toolSearch": {
+                            "enabled": False,
+                            "neverDefer": ["sagent::Read", "sagent::Edit"],
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -713,6 +755,7 @@ async def test_kiro_runs_as_our_agent_in_a_home_of_its_own(
     (work / "settings").mkdir(parents=True)
     (work / "agents").mkdir()
     (work / "identities").mkdir()
+    (work / "xdg-data").mkdir()
     signed_in = work / ".local/share" / "kiro-cli" / "data.sqlite3"
     signed_in.parent.mkdir(parents=True)
     signed_in.write_text("login")
@@ -786,7 +829,21 @@ async def test_kiro_runs_as_our_agent_in_a_home_of_its_own(
         assert (session.session_id, session.served) == ("s9", "ergo-served")
         initialize, new, prompt = stdin.sent
         assert initialize["method"] == "initialize"
-        assert initialize["params"] == {"protocolVersion": 1, "clientCapabilities": {}}
+        assert initialize["params"] == {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "_meta": {
+                    "kiro": {
+                        "settings": {
+                            "toolSearch": {
+                                "enabled": False,
+                                "neverDefer": ["sagent::Echo"],
+                            },
+                        },
+                    },
+                },
+            },
+        }
         assert new["method"] == "session/new"
         assert new["params"] == {
             "cwd": str(home / "workdir"),
