@@ -88,7 +88,7 @@ def solve(
     *,
     trial: Path,
     host: Host,
-    cap_sec: float = 6000.0,
+    cap_sec: float,
 ) -> Solve:
     """Have an agent solve ``task`` in a fresh sandbox; keep what it changed.
 
@@ -98,7 +98,8 @@ def solve(
       trial: The trial's directory; anything there from an unfinished solve
         is removed first.
       host: Where the images are and how the sandbox is launched.
-      cap_sec: The most agent time any task gets: 100 minutes.
+      cap_sec: The most agent time any task gets; a task's own limit below it
+        stands. Running out of either is the same timeout.
 
     Returns:
       solve: What it measured, also written to ``solve.json``; a trial that

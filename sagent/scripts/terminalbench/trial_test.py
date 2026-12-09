@@ -145,7 +145,7 @@ def test_solve_lays_out_the_trial_as_documented(tmp_path: Path) -> None:
     sandbox = _Sandbox(trial=trial, setup_code=3)
     host = _host(tmp_path, sandbox)
     started = time.monotonic()
-    done = solve(_task(tmp_path), _agent, trial=trial, host=host)
+    done = solve(_task(tmp_path), _agent, trial=trial, host=host, cap_sec=6000.0)
     assert 0 <= done.wall_sec <= time.monotonic() - started
     assert done.setup_exit_code == 3
     squashfuse, setup, agent = sandbox.seen[:3]
@@ -176,6 +176,7 @@ def test_solve_without_setup_runs_only_the_agent(tmp_path: Path) -> None:
         lambda scratch: Agent(name="a", run=f"go {scratch}"),
         trial=trial,
         host=_host(tmp_path, sandbox),
+        cap_sec=6000.0,
     )
     assert done.setup_exit_code == 0
     assert sandbox.steps() == ["squashfuse", "stdout.txt", "collect.txt", "fusermount3"]
@@ -230,18 +231,41 @@ def test_solve_keeps_a_finished_trial_and_restarts_an_unfinished_one(
     host = _host(tmp_path, sandbox)
     trial.mkdir()
     _ = (trial / "stale").write_text("")
-    first = solve(_task(tmp_path), _agent, trial=trial, host=host)
+    first = solve(_task(tmp_path), _agent, trial=trial, host=host, cap_sec=6000.0)
     assert not (trial / "stale").exists()
+    # Under bwrap the caller owns every file, so it deletes them itself.
+    assert "/bin/sh" not in sandbox.steps()
     sandbox.seen.clear()
-    assert solve(_task(tmp_path), _agent, trial=trial, host=host) == first
+    assert (
+        solve(_task(tmp_path), _agent, trial=trial, host=host, cap_sec=6000.0) == first
+    )
     assert sandbox.seen == []
+
+
+def test_solve_clears_an_unfinished_trial_through_the_namespace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def ranges(path: Path) -> tuple[int, int]:
+        del path
+        return (100_000, 65_536)
+
+    monkeypatch.setattr(sandbox_module, "subordinate_ids", ranges)
+    trial = tmp_path / "trial"
+    sandbox = _Sandbox(trial=trial)
+    host = replace(_host(tmp_path, sandbox), using="nsenter")
+    trial.mkdir()
+    _ = (trial / "stale").write_text("")
+    _ = solve(_task(tmp_path), _agent, trial=trial, host=host, cap_sec=6000.0)
+    assert not (trial / "stale").exists()
+    assert sandbox.steps()[0] == "/bin/sh"
 
 
 def test_solve_records_a_timeout_and_the_task_limit(tmp_path: Path) -> None:
     trial = tmp_path / "trial"
     sandbox = _Sandbox(trial=trial, timed_out=True)
     host = replace(_host(tmp_path, sandbox), nice=7)
-    done = solve(_task(tmp_path), _agent, trial=trial, host=host)
+    done = solve(_task(tmp_path), _agent, trial=trial, host=host, cap_sec=6000.0)
     assert (done.exit_code, done.timed_out) == (-9, True)
     assert sandbox.seen[2].timeout_sec == 6000.0
     # Every sandboxed step runs at the host's niceness.
@@ -251,7 +275,7 @@ def test_solve_records_a_timeout_and_the_task_limit(tmp_path: Path) -> None:
 
 def _solved(tmp_path: Path, sandbox: _Sandbox) -> Host:
     host = _host(tmp_path, sandbox)
-    _ = solve(_task(tmp_path), _agent, trial=sandbox.trial, host=host)
+    _ = solve(_task(tmp_path), _agent, trial=sandbox.trial, host=host, cap_sec=6000.0)
     sandbox.seen.clear()
     return host
 

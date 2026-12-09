@@ -21,7 +21,8 @@ The images must be on the host first: ``build`` packs them where Docker runs,
   build:      pack the images, and copy the task packages, into --images.
   distribute: copy --images' tasks to another host's own disk (--node).
   run:        (default) solve, then grade, then report.
-  solve:      each trial: the agent in its sandbox, <=100 agent-minutes.
+  solve:      each trial: the agent in its sandbox, for at most its task's
+              limit and --agent-timeout-sec (100 minutes by default).
   grade:      each solved trial: the task's verifier, in a fresh sandbox.
   report:     reward, wall time, tokens and cost; --per-trial for each trial.
 
@@ -92,6 +93,7 @@ class Flags(Protocol):
     effort: str
     wheel: Path
     trials: int
+    agent_timeout_sec: float
     jobs: int
     nice: int
     node: str
@@ -130,7 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     trials = [out / t.name / str(i) for t in chosen for i in range(flags.trials)]
     if flags.command in {"run", "solve"}:
         # The reference solution gets its task's own time, as Harbor's oracle does.
-        cap_sec = float("inf") if flags.agent == "oracle" else 6000.0
+        cap_sec = float("inf") if flags.agent == "oracle" else flags.agent_timeout_sec
         solving = partial(_solve, agent=_agent(flags), host=host, cap_sec=cap_sec)
         with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
             _ = list(pool.map(solving, picked, trials))
@@ -457,6 +459,15 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=1,
         help="Trials per task (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--agent-timeout-sec",
+        type=float,
+        default=6000.0,
+        help=(
+            "The most agent time a trial gets, below its task's own limit; the"
+            " oracle gets its task's (default: %(default)s)."
+        ),
     )
     parser.add_argument(
         "--jobs",
