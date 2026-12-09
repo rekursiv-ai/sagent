@@ -3,7 +3,8 @@
 Each process is one ``kiro-cli acp`` on its V3 engine, speaking JSON-RPC over
 stdio, in a home of its own. That home holds a custom agent whose prompt is our
 system prompt and whose only tools are our MCP server's, and links the Kiro
-login of the account asked for. A turn is one ``session/prompt``; its words
+login of the account asked for; ``initialize`` pins each tool, which V3 would
+otherwise hide behind its on-demand loader. A turn is one ``session/prompt``; its words
 arrive as ``session/update`` notes, and the prompt's answer ends it. A tool call
 reaches our MCP server, which holds the call, and ``stream`` returns it as a
 ``ToolCall``; the next ``stream`` hands the caller's result to the held call and
@@ -297,7 +298,11 @@ class KiroCLIModel(ConversationModel[KiroCLI]):
             answer_sec=self.answer_sec,
         )
         self.provider.started(self)
-        await session.open(cwd=home / "workdir", model=self._model_id())
+        await session.open(
+            cwd=home / "workdir",
+            model=self._model_id(),
+            tools=[tool.name for tool in request.tools],
+        )
         await session.prompt("\n\n".join(transcript(request.records, cli="kiro-cli")))
         return session
 
@@ -364,17 +369,26 @@ class _Kiro(Conversation):
         self._prompt_id: int | None = None
         self._credits: float | None = None
 
-    async def open(self, *, cwd: Path, model: str) -> None:
+    async def open(self, *, cwd: Path, model: str, tools: Sequence[str]) -> None:
         """Initialize the connection and open the session our agent runs in.
 
         Args:
           cwd: The session's working directory.
           model: The model's id, as Kiro names it.
+          tools: The names of our tools, each offered to the model as it is.
 
         """
+        # V3 defers every MCP tool behind load_resource and tool_call unless its
+        # client pins it here; the agent's ``tools`` and cli.json's ``toolSearch``
+        # keys leave it deferred (measured on 3.10.0, bench-wiring/kiro-deferred).
+        never_defer = [f"{_SERVER}::{name}" for name in tools]
+        search = {"toolSearch": {"enabled": False, "neverDefer": never_defer}}
         _ = await self._result(
             "initialize",
-            {"protocolVersion": 1, "clientCapabilities": {}},
+            {
+                "protocolVersion": 1,
+                "clientCapabilities": {"_meta": {"kiro": {"settings": search}}},
+            },
             asked=1,
         )
         # Our server is the agent's own, in its file; a session's ``mcpServers``
@@ -647,6 +661,9 @@ _UNREPORTED: Final = (
 _ACP_SEC: Final = 60.0
 """How long ``kiro-cli`` may take to answer ``initialize`` or ``session/new``."""
 
+_SERVER: Final = "sagent"
+"""The name our agent gives our MCP server, which prefixes each tool Kiro names."""
+
 
 def _furnish(
     home: Path,
@@ -663,15 +680,17 @@ def _furnish(
     agent = {
         "name": "sagent",
         "description": "Answers as sagent asks, with sagent's tools.",
-        "tools": ["@sagent"],
+        "tools": [f"@{_SERVER}"],
         "includeMcpJson": False,
         "includePowers": False,
         # No ``requestTimeout``: kiro-cli 3.8.2 lists it in ``ignoredFields``
         # for http and stdio servers alike (bench-wiring/acp-agent-md{2,3,4}).
-        "mcpServers": {"sagent": {"type": "http", "url": url}},
+        "mcpServers": {_SERVER: {"type": "http", "url": url}},
         # Our tools ask for no approval; the caller already decided.
         "permissions": {
-            "rules": [{"capability": "mcp", "match": ["sagent/*"], "effect": "allow"}],
+            "rules": [
+                {"capability": "mcp", "match": [f"{_SERVER}/*"], "effect": "allow"},
+            ],
         },
     }
     # One Markdown agent, its front matter (JSON is YAML) the config and its body
