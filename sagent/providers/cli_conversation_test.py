@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, override
@@ -12,6 +13,8 @@ import asyncio
 
 import pytest
 
+from sagent.agent.agent import Agent
+from sagent.agent.agents_md import AgentsMdConfig
 from sagent.journal.types import (
     AgentMessage,
     AssistantMessage,
@@ -25,6 +28,7 @@ from sagent.journal.types import (
     UncategorizedToolResult,
     UserMessage,
 )
+from sagent.model import scripted
 from sagent.model.cost import TokenCount
 from sagent.model.exceptions import DisconnectedError
 from sagent.model.types import Request, Response, TextChunk
@@ -44,7 +48,13 @@ from sagent.providers.cli_conversation import (
 )
 from sagent.providers.types import ToolMount
 from sagent.tools.display import ToolDisplay
-from sagent.tools.types import Tool, ToolOutput, ToolStreamingResult, whole_output
+from sagent.tools.types import (
+    Tool,
+    ToolContext,
+    ToolOutput,
+    ToolStreamingResult,
+    whole_output,
+)
 
 
 if TYPE_CHECKING:
@@ -54,10 +64,10 @@ if TYPE_CHECKING:
     from treekle import PlainTree
 
     from sagent.journal.types import SessionRecord
-    from sagent.tools.types import ToolContext
 
 
 _HELLO: tuple[UserMessage, ...] = (UserMessage(content="hello"),)
+_CALL = ToolCall(call_id="c1", name="Echo", arguments={"text": "x"})
 
 
 def _seen(*records: AssistantMessage | ToolCall) -> Seen:
@@ -209,6 +219,101 @@ def test_a_held_turn_accepts_only_its_exact_results_and_notes(
     )
 
 
+_STAMPED = datetime(2026, 12, 9, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("restated", "accepted"),
+    [
+        ((AssistantMessage(content="ok"), replace(_CALL, timestamp=_STAMPED)), True),
+        (
+            (
+                AssistantMessage(content="ok"),
+                replace(_CALL, name="Read", arguments={"path": "x"}),
+            ),
+            True,
+        ),
+        ((AssistantMessage(content="edited"), _CALL), False),
+        ((AssistantMessage(content="ok"), replace(_CALL, call_id="c1-2")), False),
+        ((AssistantMessage(content="ok"),), False),
+        ((_CALL, AssistantMessage(content="ok")), False),
+    ],
+    ids=[
+        "stamped",
+        "rewritten-call",
+        "edited-text",
+        "new-id",
+        "call-gone",
+        "reordered",
+    ],
+)
+def test_a_held_turn_continues_only_while_its_reply_stays_in_place(
+    restated: tuple[SessionRecord, ...],
+    accepted: bool,
+) -> None:
+    """The runtime stamps and rewrites a call it records; the CLI holds the one it made."""
+    seen = _seen(AssistantMessage(content="ok"), _CALL)
+    result = _result("c1")
+    assert unseen((*_HELLO, *restated, result), seen=seen) == (
+        [result] if accepted else None
+    )
+
+
+def test_signed_reasoning_the_runtime_digests_continues() -> None:
+    signed = Thinking(content="hmm", encrypted="sig")
+    seen = heard(
+        None,
+        _HELLO,
+        response=Response(records=(signed, _CALL), stop_reason="tool_use"),
+        context_tokens=0,
+    )
+    digested = (replace(signed, prefix_digest="h:c"), _CALL)
+    assert unseen((*_HELLO, *digested, _result("c1")), seen=seen) == [_result("c1")]
+    rewritten = (replace(signed, content="other"), _CALL)
+    assert unseen((*_HELLO, *rewritten, _result("c1")), seen=seen) is None
+    # The same words, said as the other kind, are a rewrite either way round.
+    spoken = (AssistantMessage(content="hmm"), _CALL)
+    assert unseen((*_HELLO, *spoken, _result("c1")), seen=seen) is None
+    said_aloud = _seen(*spoken)
+    assert unseen((*_HELLO, *digested, _result("c1")), seen=said_aloud) is None
+
+
+@pytest.mark.asyncio
+async def test_a_cli_continues_every_request_a_real_agent_sends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each request extends the last, as a running CLI that made the calls heard it."""
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    replies = (
+        scripted.reply(calls=[scripted.call("Echo", "c1", text="a")]),
+        scripted.reply("checking", calls=[scripted.call("Echo", "c2", text="b")]),
+        scripted.reply("done"),
+        scripted.reply("again"),
+    )
+    provider = scripted.ScriptedProvider(replies=replies)
+    async with Agent(
+        model=provider["scripted"],
+        tools=[_Echo()],
+        tool_context=ToolContext(cwd=tmp_path),
+        system_prompt="S",
+        agents_md=AgentsMdConfig(
+            system_dir=tmp_path / "system",
+            user_dir=tmp_path / "user",
+        ),
+    ) as agent:
+        assert await agent.send("go") == "done"
+        assert await agent.send("more") == "again"
+
+    seen: Seen | None = None
+    continued: list[bool] = []
+    for request, response in zip(provider.requests, replies, strict=True):
+        if seen is not None:
+            continued.append(unseen(request.records, seen=seen) is not None)
+        seen = heard(seen, request.records, response=response, context_tokens=0)
+    assert continued == [True, True, True]
+
+
 @pytest.mark.asyncio
 async def test_answer_held_answers_each_result_in_record_order() -> None:
     first = ToolCall(call_id="c1", name="Echo")
@@ -311,6 +416,9 @@ async def test_conversation_tracks_its_history_and_pending_notes() -> None:
     assert session.unseen(session.seen.records, started_with=()) is None
     session.pending = (SystemMessage(content="remember"),)
     assert session.unseen(session.seen.records, started_with=()) == []
+    stamped = (*_HELLO, replace(call, timestamp=_STAMPED))
+    assert session.unseen(stamped, started_with=()) == []
+    assert session.unseen(_HELLO, started_with=()) is None
     session.pending = ()
     result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
     assert session.unseen((*session.seen.records, result), started_with=()) == [result]
@@ -452,7 +560,7 @@ async def test_model_restarts_for_changed_history_and_a_worn_session() -> None:
     worn, old_worn, _, _ = _model()
     request = Request(records=_HELLO)
     old_worn.started_with = worn._started_with(request)
-    old_worn._seen = Seen(records=_HELLO, held=(), turns=100, context_tokens=0)
+    old_worn._seen = Seen(records=_HELLO, said=0, held=(), turns=100, context_tokens=0)
     worn._session = old_worn
     _ = [event async for event in worn._stream(request)]
     assert worn.started
@@ -502,7 +610,13 @@ async def test_model_retires_a_session_at_its_limits(
         model.capability,
         limits=replace(model.capability.limits, max_request_tokens=1_000),
     )
-    session._seen = Seen(records=(), held=(), turns=turns, context_tokens=context)
+    session._seen = Seen(
+        records=(),
+        said=0,
+        held=(),
+        turns=turns,
+        context_tokens=context,
+    )
     assert model._worn(session) is expected
 
 

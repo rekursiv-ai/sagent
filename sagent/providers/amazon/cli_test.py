@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -825,6 +826,8 @@ async def test_kiro_runs_as_our_agent_in_a_home_of_its_own(
         assert env["XDG_DATA_HOME"] == str(home / ".local" / "share")
         # One extracted runtime, shared across turns.
         assert env["KIRO_RUNTIME_DIR"] == str(cache_dir() / "kiro-cli")
+        # Without it each session asks a second model for a title (kiro-cli 3.10.0).
+        assert env["KIRO_DISABLE_SESSION_TITLE_LLM"] == "true"
         assert acquired.await_args.kwargs["prestart"] is False
         assert (session.session_id, session.served) == ("s9", "ergo-served")
         initialize, new, prompt = stdin.sent
@@ -1085,6 +1088,57 @@ async def test_a_held_result_continues_the_same_kiro_process(
     answered.assert_awaited_once_with(held, result)
     started.assert_not_awaited()
     saw.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "restart"),
+    [("hello", False), ("rewritten", True)],
+    ids=["stamped", "rewritten"],
+)
+async def test_a_tool_turn_the_runtime_recorded_goes_on_in_the_same_kiro_session(
+    kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    first: str,
+    restart: bool,
+) -> None:
+    """The runtime stamps the call it records; Kiro still holds it, and bills its turn."""
+    session, stdout, _ = kiro
+    model = KiroCLI(resources=Mock())["ergo-1.0"]
+    request = Request(records=_HELLO, tools=(_Echo(),))
+    called = ToolCall(call_id="c1", name="Echo", arguments={"text": "x"})
+    session.started_with = model._started_with(request)
+    session.saw(
+        _HELLO,
+        response=Response(records=(called,), stop_reason="tool_use"),
+        context_tokens=1,
+    )
+    session._prompt_id = 3
+    model._session = session
+    answered = AsyncMock()
+    model._mount = Mock(offer=Mock(), answer=answered)
+    started = AsyncMock(return_value=Mock(read=Mock(side_effect=_reply), saw=Mock()))
+    monkeypatch.setattr(model, "_start", started)
+    monkeypatch.setattr(model, "_stop", AsyncMock())
+    result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
+    recorded = replace(called, timestamp=datetime(2026, 12, 9, tzinfo=UTC))
+    _feed(stdout, _text("done"), _completed(usage=0.75), _answered(3))
+
+    events = [
+        event
+        async for event in model._stream(
+            replace(request, records=(UserMessage(content=first), recorded, result)),
+        )
+    ]
+
+    assert started.await_count == int(restart)
+    response = events[-1]
+    assert isinstance(response, Response)
+    if not restart:
+        answered.assert_awaited_once_with(called, result)
+        assert response.records == (AssistantMessage(content="done"),)
+        assert response.credits == 0.75
 
 
 @pytest.mark.asyncio

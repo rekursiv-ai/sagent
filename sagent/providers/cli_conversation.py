@@ -76,6 +76,9 @@ class Seen:
     """What one running CLI has heard and said, as of its last reply."""
 
     records: tuple[SessionRecord, ...]
+    said: int
+    """How many of ``records``, at their end, are its last reply."""
+
     held: tuple[ToolCall, ...]
     """The calls the last reply made, which wait for results."""
 
@@ -198,7 +201,12 @@ class Conversation(ABC):
         if started_with != self.started_with:
             return None
         added = unseen(records, seen=self.seen)
-        if added is None and self.pending and tuple(records) == self.seen.records:
+        if (
+            added is None
+            and self.pending
+            and len(records) == len(self.seen.records)
+            and _continues(records, seen=self.seen)
+        ):
             return list[SessionRecord]()
         return added
 
@@ -454,6 +462,7 @@ def heard(
     turns = seen.turns if seen is not None else 0
     return Seen(
         records=(*records, *response.records),
+        said=len(response.records),
         held=held,
         # A turn that stops at calls goes on in the next stream.
         turns=turns if held else turns + 1,
@@ -469,7 +478,8 @@ def unseen(
     """Return what ``records`` adds for a CLI that heard ``seen``; ``None`` if it cannot.
 
     It takes the results of the calls it holds, or, holding none, new user
-    messages. Anything else needs a process that hears it all anew.
+    messages, after what it heard and its reply as the runtime recorded them.
+    Anything else needs a process that hears it all anew.
 
     Args:
       records: The whole conversation the next turn answers.
@@ -479,7 +489,7 @@ def unseen(
       unseen: The records it has not heard, or ``None``.
 
     """
-    if tuple(records[: len(seen.records)]) != seen.records:
+    if not _continues(records, seen=seen):
         return None
     # Usage and settings records are ours alone; the model never sees them.
     added: list[SessionRecord] = [
@@ -638,6 +648,33 @@ def line_object(line: bytes) -> dict[str, object]:
         return json_loads(line, dict[str, object])
     except ValueError:
         return {}
+
+
+def _continues(records: Sequence[SessionRecord], *, seen: Seen) -> bool:
+    """Return whether ``records`` begin with what ``seen`` heard, then its reply in place."""
+    told = len(seen.records) - seen.said
+    reply = records[told : len(seen.records)]
+    return (
+        tuple(records[:told]) == seen.records[:told]
+        and len(reply) == seen.said
+        and all(map(_restates, reply, seen.records[told:]))
+    )
+
+
+# The runtime stamps each call it records, may rewrite its arguments or route it to
+# another tool under the same id, and digests signed reasoning; the CLI still holds
+# the reply it made. An edit of its words, or a call under a new id, is a rewrite.
+def _restates(recorded: SessionRecord, said: SessionRecord) -> bool:
+    """Return whether ``recorded`` is how the runtime keeps the CLI's ``said``."""
+    if isinstance(recorded, ToolCall):
+        return isinstance(said, ToolCall) and recorded.call_id == said.call_id
+    if isinstance(recorded, AssistantMessage):
+        return isinstance(said, AssistantMessage) and recorded.content == said.content
+    return (
+        isinstance(recorded, Thinking)
+        and isinstance(said, Thinking)
+        and recorded.content == said.content
+    )
 
 
 def _note(record: SessionRecord) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, override
@@ -363,6 +364,31 @@ async def test_a_tool_call_is_held_until_its_result_is_answered(
     # The answer continues the turn; claude reads no new line for it.
     ((_, said),) = claude.processes()
     assert _text(*said) == ["User: echo x"]
+
+
+@pytest.mark.asyncio
+async def test_a_call_the_runtime_stamped_continues_the_same_claude(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    """The runtime stamps each call it records; the claude that made it still holds it."""
+    claude.script((*_calls("toolu_1", "Echo", {"text": "x"}), *_reply_output("Done")))
+    model = _model(shared)
+    first = Request(records=(UserMessage(content="echo x"),), tools=(_Echo(),))
+    (called,) = _response(await _stream(model, first)).records
+    assert isinstance(called, ToolCall)
+    recorded = replace(called, timestamp=datetime(2026, 12, 9, tzinfo=UTC))
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=("x",),
+        result=UncategorizedToolResult(),
+    )
+    second = Request(records=(*first.records, recorded, result), tools=(_Echo(),))
+    events = await _stream(model, second)
+    assert _response(events).records == (AssistantMessage(content="Done"),)
+    assert shared.server.mounted.answered == [(called, result)]
+    assert len(claude.processes()) == 1
 
 
 @pytest.mark.asyncio
