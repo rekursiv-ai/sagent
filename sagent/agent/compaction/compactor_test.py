@@ -1108,13 +1108,8 @@ def test_a_custom_partial_prompt_is_used_when_a_tail_is_kept() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "answer",
-    [
-        reply("I summarized nothing."),
-        reply("<summary>   </summary>"),
-        reply("<analysis>still thinking", stop_reason="max_tokens"),
-        reply(""),
-    ],
-    ids=["no-tag", "empty-tag", "cut-off-before-it", "empty"],
+    [reply("I summarized nothing."), reply("<summary>   </summary>"), reply("")],
+    ids=["no-tag", "empty-tag", "empty"],
 )
 async def test_a_reply_that_is_no_summary_preserves_history(
     tmp_path: Path,
@@ -1133,6 +1128,54 @@ async def test_a_reply_that_is_no_summary_preserves_history(
     assert len(provider.requests) == 3
     assert all(r.records == provider.requests[0].records for r in provider.requests)
     assert agent.runtime.tape.context().messages == before
+
+
+_CUT_BEFORE_IT = reply("<analysis>still thinking", stop_reason="max_tokens")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cut_off_before_its_summary_asks_a_shorter_prefix_next(
+    tmp_path: Path,
+) -> None:
+    """A vendor that stops the reply at the window leaves more room for less asked."""
+    provider, agent = _agent(tmp_path, *[_CUT_BEFORE_IT] * 3)
+    _hold(agent, _HISTORY)
+    before = agent.runtime.tape.context().messages
+
+    with pytest.raises(
+        UnusableReplyError,
+        match="last of 3 attempts returned no usable summary",
+    ):
+        _ = await _live(agent, SummaryCompactor(agent))
+
+    assert [_sent(r) for r in provider.requests] == [
+        _records(_HISTORY[:taken]) for taken in (4, 3, 1)
+    ]
+    assert agent.runtime.tape.context().messages == before
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_reply_with_no_shorter_prefix_is_asked_again(
+    tmp_path: Path,
+) -> None:
+    """Thinking varies between tries, so the same prefix may be summarized next time."""
+    provider, agent = _agent(tmp_path, _CUT_BEFORE_IT, _SUMMARY)
+    history = (
+        _turn("", call("Read", "c1")),
+        ToolMessage(
+            call_id="c1",
+            state="done",
+            stdout=("ok",),
+            result=UncategorizedToolResult(),
+        ),
+    )
+
+    splice = await _compact(SummaryCompactor(agent), agent, history)
+
+    assert splice.strategy == "summary"
+    assert "Summary:\nthe gist" in _lead(splice)
+    first, again = provider.requests
+    assert _sent(first) == _sent(again) == _records(history)
 
 
 _REFUSED = reply(
