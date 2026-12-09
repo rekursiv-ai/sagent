@@ -58,7 +58,7 @@ from sagent.journal.types import (
 )
 from sagent.model.capability import ThinkingEffort, literal_members
 from sagent.model.exceptions import ContextOverflowError, RetryableError
-from sagent.model.token_accounting import bound, digest
+from sagent.model.token_accounting import bound, digest, request_chars
 from sagent.model.types import Request, Response
 from sagent.runtime import types
 from sagent.runtime.context import resolve_context
@@ -207,8 +207,9 @@ class SummaryCompactor:
     def should_run(self) -> bool:
         """Return whether the next request nears its token or its byte ceiling.
 
-        Its tokens are the last reply's billed request, less the system prompt,
-        plus an estimate of what was added since, against
+        Both are of the request as it is sent, without the signed thinking a
+        prune or a summary strips. Its tokens, less the system prompt, are the
+        measured part plus an estimate of the rest, against
         :meth:`trigger_tokens`. Its bytes are its text, plus its attachments as
         base64 sends them, against ``byte_share`` of the vendor's
         ``max_request_bytes``: images fill that long before they fill a window.
@@ -263,16 +264,8 @@ class SummaryCompactor:
         ceiling = self._agent.model.capability.limits.max_request_bytes
         if ceiling <= 0:
             return False
-        runtime = self._agent.runtime
-        entries = runtime.tape.context().messages
-        size = sum(map(len, runtime.system)) + sum(len(text(e)) for e in entries)
-        size += sum(
-            len(attachment.data) * 4 / 3
-            for entry in entries
-            if isinstance(entry, (UserMessage, AgentMessage, ToolMessage))
-            for attachment in entry.attachments
-        )
-        return size >= byte_share * ceiling
+        request = self._agent.runtime.request(max_response_tokens=0)
+        return request_chars(request) >= byte_share * ceiling
 
     def reply_room(self) -> int:
         """Return the most the next reply may hold, as the window leaves room.
@@ -287,25 +280,16 @@ class SummaryCompactor:
         return _room(self._agent.model, self._held() + self._system_tokens())
 
     def _held(self) -> int:
-        """Return the next request's size past its system prompt: billed, plus since."""
-        runtime = self._agent.runtime
-        if runtime.token_accounting.has_measurements:
-            request = runtime.request(max_response_tokens=0)
-            return max(
-                0,
-                self._request_size(self._agent.model, request) - self._system_tokens(),
-            )
-        resolved = runtime.tape.context()
-        spliced = {r.ref for r in runtime.tape if isinstance(r, ContextSplice)}
-        return _request_tokens(
-            self._agent.model,
-            resolved.messages,
-            system=self._system_tokens(),
-            carried=frozenset(
-                i for i, origin in enumerate(resolved.origins) if origin in spliced
-            ),
-            unbilled=self._tool_tokens(),
+        """Return the next request's size as it is sent, past its system prompt."""
+        request = self._agent.runtime.request(max_response_tokens=0)
+        return max(
+            0,
+            self._request_size(self._agent.model, request) - self._system_tokens(),
         )
+
+    def headroom(self) -> float:
+        """Return how far the next request, as it is sent, may grow before it compacts."""
+        return self.trigger_tokens() - self._held()
 
     def trigger_tokens(self) -> float:
         """Return the request size, past the system prompt, at which compaction is due.
@@ -351,14 +335,6 @@ class SummaryCompactor:
         """Return the system prompt's size in tokens."""
         system = [SystemMessage(content=s) for s in self._agent.runtime.system]
         return _tokens(self._agent.model, system)
-
-    def _tool_tokens(self) -> int:
-        """Return the size in tokens of the tools every request offers."""
-        chars = sum(
-            len(f"{tool.name}{tool.description}{json_dumps(mutable(tool.schema))}")
-            for tool in self._agent.runtime.tools.values()
-        )
-        return int(chars / self._agent.model.capability.approx_chars_per_token)
 
     def _prompt_tokens(self) -> int:
         """Return the summary prompt's size in tokens."""
@@ -450,8 +426,8 @@ class SummaryCompactor:
             insert_after=None,
             replacement=replacement,
             strategy=strategy,
-            masked_tokens=_request_tokens(summarizer, context),
-            replacement_tokens=_tokens(summarizer, replacement),
+            masked_tokens=self._size(summarizer, context),
+            replacement_tokens=self._size(summarizer, replacement),
             summary_fallback_reason=reason,
             entries_kept_verbatim=kept,
             paired_externally=unpaired_call_ids(replacement),
@@ -847,13 +823,22 @@ class SummaryCompactor:
             model=model,
         )
 
-    def _size(self, model: Model, entries: Sequence[ModelContextEvent]) -> int:
-        """Return a block's recorded size as it is sent, or the best estimate available."""
-        runtime = self._agent.runtime
-        return runtime.token_accounting.estimate_block(
-            runtime.sent(entries),
-            model=model,
-        )
+    def _size(self, model: Model, context: Sequence[ModelContextEvent]) -> int:
+        """Return the size of the next request were its context ``context``, as sent."""
+        request = self._agent.runtime.request(context=context, max_response_tokens=0)
+        return self._request_size(model, request)
+
+    # Our summary starts a new chain of digests, so the signed thinking kept after it
+    # is stripped from the request: sized after it, the kept part leaves that out.
+    def _kept_size(
+        self,
+        model: Model,
+        kept: Sequence[ModelContextEvent],
+        *,
+        after: Sequence[ModelContextEvent],
+    ) -> int:
+        """Return what ``kept`` adds to the next request, sent after ``after``."""
+        return self._size(model, [*after, *kept]) - self._size(model, after)
 
     def _fits_request(self, model: Model, request: Request) -> bool:
         """Return whether a summary request and its predicted answer fit the reply ceiling."""
@@ -882,7 +867,8 @@ class SummaryCompactor:
             max_response_tokens=0,
         )
         held = self._request_size(model, request)
-        body = max(0, held - self._size(model, pending))
+        summary = [e for e in replacement if isinstance(e, ContextCompaction)]
+        body = max(0, held - self._kept_size(model, pending, after=summary))
         prompt = self._prompt_tokens()
         size = model.settings.context_size.tokens
         return max(held, body + prompt) <= min(size, limits.max_request_tokens) and max(
@@ -945,21 +931,22 @@ class SummaryCompactor:
         records: Sequence[ModelContextEvent],
     ) -> Response:
         """Ask ``model`` with no tools, its reply held to the room left; return it."""
-        system = _asset("compactor_system").strip()
         request = Request(
-            system=(system,),
+            system=(_asset("compactor_system").strip(),),
             records=sent_records(
                 records,
                 keep_senders_apart=model.capability.keeps_user_turns_apart,
                 provider=model.provider.name,
             ),
-            max_response_tokens=_room(
-                model,
-                _tokens(model, [SystemMessage(content=system), *records]),
-            ),
             purpose="compaction",
         )
-        return await self._stream(model, request)
+        return await self._stream(
+            model,
+            replace(
+                request,
+                max_response_tokens=_room(model, self._request_size(model, request)),
+            ),
+        )
 
     # Every call a compaction makes is the agent's, whichever model answers it.
     async def _stream(self, model: Model, request: Request) -> Response:
@@ -1529,24 +1516,3 @@ def _tokens(model: Model, entries: Sequence[ModelContextEvent]) -> int:
         if isinstance(entry, (UserMessage, AgentMessage, ToolMessage))
         for attachment in entry.attachments
     )
-
-
-# A billed count holds the system prompt and the tools; an estimate of the context
-# holds neither, so ``unbilled`` adds the tools to it. A reply a splice carried over
-# was billed for the context before the splice, which a compaction summarized away,
-# so it says nothing of the next request; nor does a resumed reply, billed nothing.
-def _request_tokens(
-    model: Model,
-    context: Sequence[ModelContextEvent],
-    *,
-    system: int = 0,
-    carried: frozenset[int] = frozenset(),
-    unbilled: int = 0,
-) -> int:
-    """Return the next request's size past its system prompt of ``system`` tokens."""
-    for i in range(len(context) - 1, -1, -1):
-        entry = context[i]
-        if isinstance(entry, Response) and entry.tokens.total > 0 and i not in carried:
-            asked = max(0, entry.tokens.total - system)
-            return asked + _tokens(model, context[i + 1 :])
-    return _tokens(model, context) + unbilled

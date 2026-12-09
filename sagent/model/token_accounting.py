@@ -44,6 +44,7 @@ from sagent.model.types import Response
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from sagent.journal.types import Attachment
     from sagent.model.cost import TokenCount
     from sagent.model.types import Request
     from sagent.providers.types import Model
@@ -182,10 +183,11 @@ class TokenAccounting:
             )
 
     def estimate_request(self, request: Request, *, model: Model) -> int:
-        """Estimate a whole request from compatible measurements, then characters.
+        """Estimate a whole request as it is sent, from measurements, then characters.
 
         Args:
-          request: The complete candidate, including its system prompt and tools.
+          request: The complete candidate, including its system prompt and tools;
+            the signed reasoning :func:`bound` leaves out of it counts nothing.
           model: The destination model; matching tokenizer measurements win.
 
         Returns:
@@ -193,6 +195,7 @@ class TokenAccounting:
             from a modified prefix is reused; changed framing uses block estimates.
 
         """
+        request = bound(request)
         snapshot = self.capture(request, model=model)
         chain = _chain(snapshot.hashes)
         prefixes = set(chain)
@@ -375,6 +378,27 @@ def stamped[R: SessionRecord](
     return tuple(out)
 
 
+def request_chars(request: Request) -> int:
+    """Return the characters ``request`` sends, each attachment as its base64.
+
+    Args:
+      request: A request about to be sent; the signed reasoning :func:`bound`
+        leaves out of it counts nothing.
+
+    Returns:
+      chars: Its system prompt, its tools' specs, and its records' text and
+        attachments.
+
+    """
+    sent = bound(request)
+    chars = sum(map(len, sent.system)) + sum(len(_encoded(t)) for t in _tools(sent))
+    for record in sent.records:
+        text, attachments = _content(record)
+        # Base64 writes each started run of three bytes as four characters.
+        chars += len(text) + sum(-(-len(a.data) // 3) * 4 for a in attachments)
+    return chars
+
+
 def digest(records: Iterable[SessionRecord]) -> str:
     """Return the digest of ``records``, in order, as a ``ContextCompaction`` replaces them."""
     chain = ""
@@ -430,22 +454,24 @@ def _tools(request: Request) -> tuple[tuple[object, ...], ...]:
 
 
 def _estimated(record: SessionRecord, *, model: Model) -> int:
-    attachments = ()
-    if isinstance(record, ToolMessage):
-        text, attachments = record.text(), record.attachments
-    elif isinstance(record, SessionContext):
-        text = record.text()
-    elif isinstance(record, ToolCall):
-        text = record.name + _encoded(mutable(record.arguments))
-    elif isinstance(record, Thinking):
-        text = record.content or record.summary or record.encrypted or ""
-    elif isinstance(
-        record,
-        (UserMessage, AssistantMessage, SystemMessage, AgentMessage),
-    ):
-        text, attachments = record.content or "", record.attachments
-    else:
-        text = ""
+    text, attachments = _content(record)
     return int(len(text) / model.capability.approx_chars_per_token) + sum(
         model.attachment_tokens(a) for a in attachments
     )
+
+
+def _content(record: SessionRecord) -> tuple[str, Sequence[Attachment]]:
+    """Return the text ``record`` sends, and its attachments."""
+    if isinstance(record, ToolMessage):
+        return record.text(), record.attachments
+    if isinstance(record, SessionContext):
+        return record.text(), ()
+    if isinstance(record, ToolCall):
+        return record.name + _encoded(mutable(record.arguments)), ()
+    if isinstance(record, Thinking):
+        return record.content or record.summary or record.encrypted or "", ()
+    if isinstance(record, (UserMessage, AssistantMessage, SystemMessage, AgentMessage)):
+        return record.content or "", record.attachments
+    if isinstance(record, ContextCompaction):
+        return record.summary or "", ()
+    return "", ()
