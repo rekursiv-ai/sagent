@@ -28,7 +28,7 @@ from sagent.providers.anthropic.cli import AnthropicCLI
 from sagent.providers.catalog import listings
 from sagent.providers.resources import SharedResources
 from sagent.providers.testing import paused_backoff
-from sagent.providers.types import HasLogin, UsageWindow
+from sagent.providers.types import HasLogin, HasLogins, UsageWindow
 
 
 if TYPE_CHECKING:
@@ -116,8 +116,30 @@ async def test_credentials_are_the_api_key(monkeypatch: pytest.MonkeyPatch) -> N
             monkeypatch.delenv("ANTHROPIC_API_KEY")
         else:
             monkeypatch.setenv("ANTHROPIC_API_KEY", unset)
-        with pytest.raises(AuthError, match=r"^ANTHROPIC_API_KEY is not set\.$"):
+        with pytest.raises(AuthError) as missing:
             await Anthropic().credentials()
+        assert str(missing.value) == (
+            "ANTHROPIC_API_KEY is not set; set it, or run"
+            " `sagent login --provider anthropic` to save one."
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_saved_key_signs_when_the_variable_is_not_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_ORGANIZATION_ID", raising=False)
+    await Anthropic().save_key("sk-saved")
+    assert await Anthropic().credentials() == {"x-api-key": "sk-test"}
+    set_key = Anthropic().gate_key("opus-5.5")
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    assert await Anthropic().credentials() == {"x-api-key": "sk-saved"}
+    # The key sent paces the call: a saved one as a set one.
+    saved = Anthropic().gate_key("opus-5.5")
+    assert saved != set_key
+    assert "sk-saved" not in saved
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-saved")
+    assert Anthropic().gate_key("opus-5.5") == saved
 
 
 @pytest.mark.asyncio
@@ -575,7 +597,9 @@ def test_iterating_lists_the_sections_models() -> None:
 def test_a_provider_is_named_for_its_section_unless_named() -> None:
     assert Anthropic().name == "anthropic"
     assert Anthropic(name="work").name == "work"
-    assert not isinstance(Anthropic(), HasLogin)  # An API key needs no sign-in.
+    # Signing in saves its one key; it keeps no accounts.
+    assert isinstance(Anthropic(), HasLogin)
+    assert not isinstance(Anthropic(), HasLogins)
 
 
 @pytest.mark.asyncio
@@ -972,6 +996,22 @@ async def test_a_stored_key_wins_over_the_identity_command(
 
     assert headers == {"x-api-key": "sk-ant"}
     assert server.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
+async def test_a_saved_key_neither_signs_nor_paces_under_the_identity_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The key that paces a call is the one sent; a saved key is not, here."""
+    monkeypatch.delenv("ANTHROPIC_ORGANIZATION_ID")
+    unkeyed = Anthropic().gate_key("opus-5.5")
+    await Anthropic().save_key("sk-saved")
+    server = _Server(replies=[_granted("short-lived")])
+    async with _Served(server) as shared:
+        headers = await Anthropic(resources=shared).credentials()
+    assert headers == {"authorization": "Bearer short-lived"}
+    assert Anthropic().gate_key("opus-5.5") == unkeyed
 
 
 @pytest.mark.asyncio

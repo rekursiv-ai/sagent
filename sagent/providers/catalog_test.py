@@ -17,6 +17,7 @@ import pytest
 from sagent.agent.agent import Agent
 from sagent.agent.compaction.compactor import SummaryCompactor
 from sagent.journal.types import UserMessage
+from sagent.lib.userdirs import config_dir
 from sagent.model.capability import (
     ModelCapability,
     ModelLimits,
@@ -26,7 +27,7 @@ from sagent.model.capability import (
     typed_text,
 )
 from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
-from sagent.model.exceptions import UnknownModelError, UnknownProviderError
+from sagent.model.exceptions import AuthError, UnknownModelError, UnknownProviderError
 from sagent.model.scripted import ScriptedModel, ScriptedProvider, reply
 from sagent.model.types import Request
 from sagent.providers import catalog as catalog_module
@@ -49,6 +50,7 @@ from sagent.providers.google.cli import GoogleCLIModel
 from sagent.providers.nvidia.api import NVIDIA
 from sagent.providers.openai.compat import OpenAICompatible, OpenAIModel
 from sagent.providers.replicate.api import Replicate
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.selfhosted import server
 from sagent.providers.selfhosted.server import SelfHostedModel
 from sagent.providers.table import ModelTable, ModelTags
@@ -297,6 +299,62 @@ def test_a_named_account_signs_every_login_provider_in_as_it(listed: Listed) -> 
 
 def test_a_named_account_leaves_a_provider_without_a_login_as_it_is() -> None:
     assert ModelCatalog(account="work").factories["anthropic"] is Anthropic
+
+
+def _files(directory: Path) -> list[Path]:
+    """Return every file under ``directory``; none when it does not exist."""
+    return sorted(found for found in directory.rglob("*") if found.is_file())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("section", ["openai-sub"])
+async def test_a_plan_on_a_keyed_base_saves_no_key_and_keeps_its_login(
+    section: str,
+) -> None:
+    """Saved as its base saves one, a key would replace its login, or sign nothing."""
+    async with ModelCatalog() as catalog:
+        provider = catalog[section]
+        assert isinstance(provider, HasSavedKey)
+        assert isinstance(provider, HasLogins)
+        login = provider.logins.path(None)
+        login.parent.mkdir(parents=True, exist_ok=True)
+        login.write_text("the login")
+        secrets = config_dir() / "rekursiv-ai" / "secrets"
+        before = _files(secrets)
+        with pytest.raises(AuthError, match="saves no API key"):
+            await provider.save_key("sk-a")
+        assert _files(secrets) == before
+        assert login.read_text() == "the login"
+        assert provider.saved_key() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "listed",
+    listings(),
+    ids=[listed.section for listed in listings()],
+)
+async def test_only_a_provider_that_signs_in_by_its_key_saves_one(
+    listed: Listed,
+) -> None:
+    """One with a sign-in of its own, or no key variable, writes no key file."""
+    secrets = config_dir() / "rekursiv-ai" / "secrets"
+    async with ModelCatalog() as catalog:
+        provider = catalog[listed.section]
+        if not isinstance(provider, HasSavedKey):
+            assert not hasattr(provider, "save_key")
+            return
+        if provider.signs_in_by_key() and provider.key_variable:
+            await provider.save_key("sk-a")
+            assert provider.saved_key() == "sk-a"
+            assert _files(secrets) == [secrets / f"{listed.section}.json"]
+            # One key, no accounts: a named account leaves it as it is.
+            assert ModelCatalog(account="work").factories[listed.section] is listed
+        else:
+            with pytest.raises(AuthError):
+                await provider.save_key("sk-a")
+            assert provider.saved_key() == ""
+            assert _files(secrets) == []
 
 
 @pytest.mark.parametrize("account", [None, "default", ""])

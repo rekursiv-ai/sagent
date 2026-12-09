@@ -24,7 +24,7 @@ A `Model` is one model served by one provider. `stream(request)` yields text chu
 
 ## Provider
 
-A `Provider` owns authentication and serves models by name. API-key providers read their key from the environment. A `ModelCatalog` offers every provider by name, sharing one HTTP client and process pool.
+A `Provider` owns authentication and serves models by name. API-key providers read their key from the environment, else the one saved with `sagent login`, in a file only the user can read. A `ModelCatalog` offers every provider by name, sharing one HTTP client and process pool.
 
 Providers also define default models, utility models, pricing, and context-window metadata.
 

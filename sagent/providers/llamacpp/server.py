@@ -60,7 +60,7 @@ class LlamaCpp(OpenAICompatible):
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
       api_key: The key a running server wants; empty reads
-        ``LLAMA_CPP_API_KEY``, else sends ``local``.
+        ``LLAMA_CPP_API_KEY``, then the key saved, else sends ``local``.
       base_url: A server already running; empty reads ``LLAMA_CPP_BASE_URL``,
         else starts one.
       model_path: The GGUF file to serve; empty reads ``LLAMA_CPP_MODEL``.
@@ -158,8 +158,7 @@ class LlamaCpp(OpenAICompatible):
 
     @override
     async def credentials(self) -> dict[str, str]:
-        key = self._api_key or os.environ.get(self.key_variable, "") or "local"
-        return {"authorization": f"Bearer {key}"}
+        return {"authorization": f"Bearer {self.api_key() or 'local'}"}
 
     @override
     async def aclose(self) -> None:

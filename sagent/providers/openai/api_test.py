@@ -295,6 +295,30 @@ async def test_a_stored_key_wins_over_the_identity_command(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("workload_identity")
+async def test_a_saved_key_neither_signs_nor_paces_under_the_identity_command() -> None:
+    """The key that paces a call is the one sent; a saved key is not, here."""
+    unkeyed = OpenAI().gate_key("sol-6.2", credentials={})
+    await OpenAI().save_key("sk-saved")
+    server = _Server(replies=[_granted("short-lived")])
+    async with _Served(server) as shared:
+        headers = await OpenAI(resources=shared).credentials()
+    assert headers == {"authorization": "Bearer short-lived"}
+    assert OpenAI().api_key() == ""
+    assert OpenAI().gate_key("sol-6.2", credentials={}) == unkeyed
+
+
+@pytest.mark.asyncio
+async def test_a_saved_key_signs_when_no_variable_or_identity_command_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY")
+    monkeypatch.delenv("OPENAI_IDENTITY_TOKEN_COMMAND", raising=False)
+    await OpenAI().save_key("sk-saved")
+    assert await OpenAI().credentials() == {"authorization": "Bearer sk-saved"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("workload_identity")
 async def test_a_401_renews_a_workload_identity_token() -> None:
     server = _Server(replies=[_granted("old"), _granted("new")])
     async with _Served(server) as shared:

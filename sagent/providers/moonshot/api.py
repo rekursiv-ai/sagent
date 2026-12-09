@@ -33,7 +33,7 @@ class Moonshot(OpenAICompatible):
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      api_key: The key; empty reads ``MOONSHOT_API_KEY``.
+      api_key: The key; empty reads ``MOONSHOT_API_KEY``, then the key saved.
       base_url: The endpoint, up to and including ``/v1``; empty reads
         ``MOONSHOT_BASE_URL``, then uses ``api.moonshot.ai``.
 

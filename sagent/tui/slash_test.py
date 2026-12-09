@@ -37,6 +37,7 @@ from sagent.model.capability import (
 from sagent.model.cost import PriceCatalog
 from sagent.model.exceptions import AuthError, UnknownModelError
 from sagent.model.scripted import ScriptedModel, ScriptedProvider, call
+from sagent.providers.anthropic.api import Anthropic
 from sagent.providers.catalog import ModelCatalog
 from sagent.providers.login import Logins
 from sagent.providers.table import ModelTable
@@ -2470,6 +2471,34 @@ async def test_login_on_a_provider_without_one_says_so() -> None:
         ("error", "[/login] scripted has no interactive sign-in"),
     ]
     assert desk.agent.model is before
+
+
+@pytest.mark.asyncio
+async def test_login_on_an_api_key_provider_saves_no_key_and_says_how() -> None:
+    """A key saved for the session's provider, unnamed, would bill every later one."""
+    catalog = ModelCatalog(factories={"anthropic": Anthropic})
+    printer = RecordingPrinter()
+    agent = Agent(model=catalog["anthropic"]["opus"], tools=[_Echo(), _Plain()])
+    commands = Commands(
+        agent,
+        catalog=catalog,
+        print_output=Scrollback(printer, tools=agent.tools).show,
+        screen=printer,
+        panes=Panes(),
+        team=Team(catalog=catalog),
+    )
+    await commands("/login")
+    assert printer.printed == [
+        (
+            "error",
+            (
+                "[/login] anthropic has no interactive sign-in; save an API key with"
+                " `sagent login --provider anthropic`, or sign in to a subscription"
+                ' (docs/providers.md, "Subscriptions and API keys")'
+            ),
+        ),
+    ]
+    assert not (config_dir() / "rekursiv-ai" / "secrets").exists()
 
 
 @pytest.mark.asyncio

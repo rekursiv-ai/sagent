@@ -9,7 +9,9 @@ export GOOGLE_API_KEY=...
 sagent --provider Google --model gemini-pro-3.1
 ```
 
-Provider API keys are read from the provider's environment variable.
+Provider API keys are read from the provider's environment variable, else from
+the key `sagent login --provider NAME` saved, in a file only the user can read
+(see [Providers](providers.md#where-a-key-comes-from)).
 
 Every interactive session shows the Sagent welcome before provider or model
 configuration, including a first launch without credentials and a resumed
@@ -73,7 +75,7 @@ sagent --provider SelfHosted --model /opt/models/qwen3.6-27b+bfloat16+cuda
 | `--log-level LEVEL` | Log level; interactive logs go to the session's `.log` file. |
 | `--allow-providers LIST` | Comma-separated providers this agent and its children may use. |
 
-`--provider`, `--account`, `--model`, and `--effort` are settings: every setting `/help` lists is a flag too, as `--NAME VALUE`. If no provider answers to the name, Sagent reports an error. Keep API keys in the environment so secrets do not land in shell history.
+`--provider`, `--account`, `--model`, and `--effort` are settings: every setting `/help` lists is a flag too, as `--NAME VALUE`. If no provider answers to the name, Sagent reports an error. No flag takes an API key, so none lands in shell history: set the provider's variable, or save the key with `sagent login`.
 
 For self-hosted HuggingFace models, `SelfHosted` defaults to
 `Qwen/Qwen3.6-27B` and treats `--model` as a repo ID or local snapshot path with

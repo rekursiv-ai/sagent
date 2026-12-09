@@ -39,13 +39,14 @@ class OpenAI(ResponsesCompatible):
     """OpenAI's models, billed to the API key in ``OPENAI_API_KEY``.
 
     With no key, ``OPENAI_IDENTITY_TOKEN_COMMAND`` turns on workload identity,
-    with ``OPENAI_IDENTITY_PROVIDER_ID`` and ``OPENAI_SERVICE_ACCOUNT_ID``. A key wins.
+    with ``OPENAI_IDENTITY_PROVIDER_ID`` and ``OPENAI_SERVICE_ACCOUNT_ID``. A key wins;
+    a saved key signs only when the command is not set.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      api_key: The key; empty reads ``OPENAI_API_KEY``.
+      api_key: The key; empty reads ``OPENAI_API_KEY``, then the key saved.
       base_url: The endpoint, up to and including ``/v1``; empty reads
         ``OPENAI_BASE_URL``, as OpenAI's SDK does, then uses OpenAI's.
 
@@ -60,11 +61,20 @@ class OpenAI(ResponsesCompatible):
 
     _identity: WorkloadIdentity | None = None
 
+    # What paces a call is what signs it: with the identity command set, a saved
+    # key is never sent.
+    @override
+    def api_key(self) -> str:
+        """Return the key sent; ``""`` when the identity command signs instead."""
+        if os.environ.get("OPENAI_IDENTITY_TOKEN_COMMAND", "") != "":
+            return self._api_key or os.environ.get(self.key_variable, "")
+        return super().api_key()
+
     @override
     async def credentials(self) -> dict[str, str]:
         """Return the headers that authenticate a request."""
         command = os.environ.get("OPENAI_IDENTITY_TOKEN_COMMAND", "")
-        if self._api_key or os.environ.get(self.key_variable, "") or not command:
+        if self.api_key() or not command:
             return await super().credentials()
         if self._identity is None:
             self._identity = WorkloadIdentity(
