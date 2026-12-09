@@ -299,9 +299,9 @@ async def _queue(
     lines: list[str] = []
     now = a.action == "prune_queue" and not own and not agent.runtime.turn_under_way
     if a.action == "prune_list":
+        tokens = sizes(agent, entries)
         lines = [
-            f"#{i} {_kind(e, entries)} ({sizes(agent.model, [e])[0]:,.0f} tokens):"
-            f" {queued[e.call_id]}"
+            f"#{i} {_kind(e, entries)} ({tokens[i]:,.0f} tokens): {queued[e.call_id]}"
             for i, e in enumerate(entries)
             if isinstance(e, ToolMessage) and e.call_id in queued
         ]
@@ -374,13 +374,13 @@ def _worth(
 ) -> Saving:
     """Return what dropping ``picked`` saves, at the agent's model's prices."""
     model = agent.model
-    tokens = sizes(model, entries)
+    tokens = sizes(agent, entries)
     return saving(
         tokens,
         picked,
         stub=len(agent.runtime.stubs.pruned) / model.capability.approx_chars_per_token,
         prices=prices(model, prompt=int(sum(tokens))),
-        left=left_in(entries, tokens, limit=limit_tokens(agent)),
+        left=left_in(entries, tokens, limit=limit_tokens(agent, prompt=sum(tokens))),
     )
 
 

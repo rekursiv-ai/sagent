@@ -1061,49 +1061,107 @@ def test_the_compactor_s_own_trigger_is_the_limit(tmp_path: Path) -> None:
     compacting.session.append(*records)
     plain, plain_pruner, _ = _agent(tmp_path, price=None, window=4000)
     plain.session.append(*records)
-    held = sum(sizes(compacting.model, compacting.runtime.tape.context().messages))
-    assert limit_tokens(compacting) < held < limit_tokens(plain)
+    held = sum(sizes(compacting, compacting.runtime.tape.context().messages))
+    assert (
+        limit_tokens(compacting, prompt=held) < held < limit_tokens(plain, prompt=held)
+    )
 
     assert compacting_pruner.should_run()
     assert not plain_pruner.should_run()
 
 
-def test_thinking_a_prune_stripped_does_not_fill_the_context(
+@pytest.mark.parametrize("room", [0, 1])
+def test_the_context_is_full_exactly_when_the_compactor_says(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    room: int,
 ) -> None:
-    """Full is the compactor's word, of the request as sent; stripped thinking is not."""
+    """Full is the compactor's word, of the whole request, not the pruner's count."""
     agent, pruner, _ = _agent(tmp_path, price=None, compactor=SummaryCompactor)
     compactor = agent.session.compactor
     assert isinstance(compactor, SummaryCompactor)
-    runtime = agent.runtime
-    _ = runtime.tape.append_history(UserMessage(content="go"))
-    for n in range(3):
-        records = stamped(
-            runtime.request(max_response_tokens=0),
-            records=(
-                Thinking(content="t" * 4_000, encrypted=f"sig{n}"),
-                ToolCall(call_id=f"c{n}", name="Read"),
-            ),
-        )
-        _ = runtime.tape.append_history(
-            Response(records=records, stop_reason="tool_use"),
-        )
-        _ = runtime.tape.append_history(
-            ToolMessage(
-                call_id=f"c{n}",
-                state="done",
-                stdout=("r" * 400,),
-                result=UncategorizedToolResult(),
-            ),
-        )
-    runtime.drop([2])
-    full = sum(sizes(agent.model, runtime.tape.context().messages))
-    monkeypatch.setattr(compactor, "trigger_tokens", lambda: full - 1)
-    assert not compactor.should_run()
+    _signed_turns(agent)
+    agent.runtime.drop([2])
+    held = compactor._held()
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: float(held + room))
 
-    assert limit_tokens(agent) > full
-    assert not pruner.should_run()
+    assert compactor.should_run() is (room == 0)
+    assert pruner.should_run() is (room == 0)
+
+
+def _signed_turn(agent: Agent, *records: AssistantMessage | ToolCall) -> None:
+    """Append a model turn opening with 1,000 tokens of signed thinking, stamped as sent."""
+    runtime = agent.runtime
+    made = stamped(
+        runtime.request(max_response_tokens=0),
+        records=(Thinking(content="t" * 4_000, encrypted="sig"), *records),
+    )
+    _ = runtime.tape.append_history(Response(records=made, stop_reason="tool_use"))
+
+
+def _signed_turns(agent: Agent) -> None:
+    """Append three turns, each signed thinking and a call, and each call's result."""
+    _ = agent.runtime.tape.append_history(UserMessage(content="go"))
+    for n in range(3):
+        _signed_turn(agent, ToolCall(call_id=f"c{n}", name="Read"))
+        _ = agent.runtime.tape.append_history(_result(f"c{n}"))
+
+
+def test_a_cut_rewrites_none_of_the_signed_thinking_a_prune_stripped(
+    tmp_path: Path,
+) -> None:
+    """A prune before signed thinking makes every later request leave it out."""
+    agent, pruner, _ = _agent(tmp_path, price=None)
+    _signed_turns(agent)
+    agent.runtime.drop([2])
+    agent.runtime.queued["c1"] = "spent"
+
+    _, worth, _ = pruner.pending()
+
+    # Rewritten: the stub, the third turn's call alone, and its 100-token result.
+    stub = len(_STUB) / 4
+    assert worth == Saving(saved=100 - stub, rewritten=stub + 0.5 + 100, priced=None)
+
+
+def test_a_cut_rewrites_the_signed_thinking_still_sent_after_it(tmp_path: Path) -> None:
+    """Thinking is bound to the tools before it, too: sized without them, it would go."""
+    agent, pruner, _ = _agent(tmp_path, price=None, tools=[Read()])
+    _signed_turns(agent)
+    agent.runtime.queued["c1"] = "spent"
+
+    _, worth, _ = pruner.pending()
+
+    stub = len(_STUB) / 4
+    assert worth == Saving(
+        saved=100 - stub,
+        rewritten=stub + (4_000 + 2) / 4 + 100,
+        priced=None,
+    )
+
+
+def test_a_cut_rewrites_none_of_the_signed_thinking_merged_turns_leave_out(
+    tmp_path: Path,
+) -> None:
+    """Two model turns side by side are sent as one, without their signed thinking."""
+    agent, pruner, _ = _agent(tmp_path, price=None)
+    for entry in (
+        UserMessage(content="go"),
+        reply(calls=[ToolCall(call_id="c0", name="Read")]),
+        _result("c0"),
+    ):
+        _ = agent.runtime.tape.append_history(entry)
+    _signed_turn(agent, AssistantMessage(content="a"))
+    _signed_turn(agent, AssistantMessage(content="b"))
+    agent.runtime.queued["c0"] = "spent"
+
+    _, worth, _ = pruner.pending()
+
+    stub = len(_STUB) / 4
+    assert worth == Saving(
+        saved=100 - stub,
+        rewritten=stub + 1 / 4 + 1 / 4,
+        priced=None,
+    )
 
 
 @pytest.mark.parametrize(("window", "limit"), [(0, math.inf), (1, 1.0)])
@@ -1115,7 +1173,7 @@ def test_a_model_with_no_window_never_compacts(
     agent, pruner, _ = _agent(tmp_path, price=None, window=window)
     agent.session.append(*_turns("x" * 40_000, requests=20))
 
-    assert limit_tokens(agent) == limit
+    assert limit_tokens(agent, prompt=0.0) == limit
     assert not pruner.should_run()
 
 
@@ -1159,9 +1217,9 @@ def test_a_result_at_the_trigger_is_noted_unexpired(tmp_path: Path) -> None:
     records = _turns("x" * 8000)
     agent.session.append(*records)
     # Padded to the 3,000-token trigger exactly.
-    held = sum(sizes(agent.model, agent.runtime.tape.context().messages))
+    held = sum(sizes(agent, agent.runtime.tape.context().messages))
     agent.session.append(UserMessage(content="p" * int((3000 - held) * 4)))
-    assert sum(sizes(agent.model, agent.runtime.tape.context().messages)) == 3000
+    assert sum(sizes(agent, agent.runtime.tape.context().messages)) == 3000
 
     _ = pruner.prune()
     assert _noted(agent) == {"c0"}
