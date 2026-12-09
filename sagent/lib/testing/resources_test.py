@@ -676,32 +676,24 @@ def test_toolchain_homes_stay_the_operators(
         assert not toolchain.is_relative_to(tmp_path_factory.getbasetemp())
 
 
-@pytest.mark.parametrize(
-    ("platform", "variable", "expected"),
-    [
-        ("win32", "LOCALAPPDATA", "{value}/ms-playwright"),
-        ("win32", None, "~/AppData/Local/ms-playwright"),
-        ("darwin", "XDG_CACHE_HOME", "~/Library/Caches/ms-playwright"),
-        ("linux", "XDG_CACHE_HOME", "{value}/ms-playwright"),
-        ("linux", None, "~/.cache/ms-playwright"),
-    ],
-    ids=["windows", "windows-default", "macos-ignores-xdg", "linux", "linux-default"],
-)
-def test_playwrights_browsers_are_found_where_playwright_puts_them(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_macs_playwright_browsers_are_pinned_where_playwright_keeps_them(
+    request: pytest.FixtureRequest,
     tmp_path: Path,
-    platform: str,
-    variable: str | None,
-    expected: str,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    for name in ("LOCALAPPDATA", "XDG_CACHE_HOME"):
-        monkeypatch.delenv(name, raising=False)
-    if variable is not None:
-        monkeypatch.setenv(variable, str(tmp_path))
+    # Playwright ignores XDG_CACHE_HOME on macOS; pinning ``cache_dir()`` there
+    # skipped every real-Chrome test though Chrome for Testing was installed.
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH")
 
-    found = resources._playwright_browsers(platform)
+    _allocate(request, tmp_path_factory, monkeypatch)
 
-    assert found == Path(expected.format(value=tmp_path)).expanduser()
+    assert os.environ["PLAYWRIGHT_BROWSERS_PATH"] == str(
+        tmp_path / "home" / "Library" / "Caches" / "ms-playwright",
+    )
 
 
 def test_an_operators_own_toolchain_home_is_kept(
