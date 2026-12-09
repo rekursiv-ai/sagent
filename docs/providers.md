@@ -123,6 +123,23 @@ makes for it is `0700`). Anyone who can read that user's files can read the
 key. In CI, or wherever a secret manager is at hand, keep the key there and
 pass it by the environment variable instead.
 
+On a desktop, the system keyring can hold saved keys instead of the file:
+Secret Service on Linux, the Keychain on macOS, the Credential Manager on
+Windows.
+
+```bash
+pip install 'sagent[keyring]'
+export SAGENT_KEY_STORE=keyring   # file, the default, or keyring
+sagent login --provider openai
+```
+
+With `SAGENT_KEY_STORE=keyring`, keys are saved and read only in the keyring,
+as the entry `sagent` / `<provider>`; a key file is ignored, and none is
+written. A provider asks the keyring once, at its first request. A keyring
+that is locked or does not answer within 10 seconds reads as no key, and
+`sagent login` reports that it could not save, so a headless run never waits
+on an unlock dialog.
+
 `sagent login` saves a key only for the provider `--provider` names. Without
 it, and at the prompt, `/login` on an API-key provider saves nothing and says
 how. A request with no key says which variable is unset and the `sagent login`

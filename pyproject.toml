@@ -172,6 +172,8 @@ selfhosted = [
     "transformers>=5.22.1",
 ]
 terminalbench = ["harbor>=0.27"]
+# SAGENT_KEY_STORE=keyring saves API keys in the system keyring.
+keyring = ["keyring>=25.7.0"]
 
 [project.urls]
 Homepage = "https://www.rekursiv.ai"

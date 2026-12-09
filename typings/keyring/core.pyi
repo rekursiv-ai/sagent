@@ -1,0 +1,3 @@
+from keyring.backend import KeyringBackend
+
+def load_keyring(keyring_name: str) -> KeyringBackend: ...
