@@ -107,7 +107,13 @@ class KimiCode(Moonshot):
     def api_key(self) -> str:
         return super().api_key() or self._saved_key()
 
-    async def login(self, *, headless: bool = False) -> None:
+    # ``HasLogin`` declares ``headless``'s default, so callers may omit it; a key
+    # needs no browser, so no value is observable.
+    async def login(
+        self,
+        *,
+        headless: bool = False,  # pragma: no mutate -- unread.
+    ) -> None:
         """Save the key pasted for this account, as the Kimi Code Console issued it.
 
         Args:
@@ -115,7 +121,7 @@ class KimiCode(Moonshot):
 
         """
         del headless
-        typed = (await read_login_input("Kimi Code API key: ")).strip()
+        typed = (await read_login_input("Kimi Code API key: ", secret=True)).strip()
         if not typed:
             raise AuthError("No Kimi Code API key was pasted.")
         await asyncio.to_thread(

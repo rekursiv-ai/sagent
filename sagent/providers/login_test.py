@@ -4,14 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import cast, override
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import asyncio
 import fcntl
+import io
 import logging
 import os
 import stat
 import subprocess
+import sys
 import threading
 import time
 import webbrowser
@@ -42,6 +44,7 @@ from sagent.providers.testing import first_live, window
 async def test_cancelled_input_propagates_and_the_next_read_uses_a_new_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(sys, "stdin", _Terminal())
     cancelled = asyncio.CancelledError()
     first = AsyncMock(side_effect=cancelled)
     second = AsyncMock(return_value="4/code")
@@ -51,13 +54,14 @@ async def test_cancelled_input_propagates_and_the_next_read_uses_a_new_session(
         await login.read_login_input("Code: ")
     assert raised.value is cancelled
     assert await login.read_login_input("Retry: ") == "4/code"
-    assert make.call_args_list == [(), ()]
+    assert make.call_args_list == [call(is_password=False)] * 2
     first.assert_awaited_once_with("Code: ")
     second.assert_awaited_once_with("Retry: ")
 
 
 @pytest.mark.asyncio
 async def test_closed_sign_in_input_raises_eof(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", _Terminal())
     eof = EOFError()
     reading = AsyncMock(side_effect=eof)
     make = Mock(return_value=Mock(prompt_async=reading))
@@ -65,8 +69,110 @@ async def test_closed_sign_in_input_raises_eof(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(EOFError) as raised:
         await login.read_login_input("Code: ")
     assert raised.value is eof
-    make.assert_called_once_with()
+    make.assert_called_once_with(is_password=False)
     reading.assert_awaited_once_with("Code: ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secret", [True, False])
+async def test_a_secret_typed_at_a_terminal_is_hidden(
+    monkeypatch: pytest.MonkeyPatch,
+    secret: bool,
+) -> None:
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+    reading = AsyncMock(return_value="typed")
+    make = Mock(return_value=Mock(prompt_async=reading))
+    monkeypatch.setattr(login, "PromptSession", make)
+    assert await login.read_login_input("Key: ", secret=secret) == "typed"
+    make.assert_called_once_with(is_password=secret)
+
+
+@pytest.mark.asyncio
+async def test_a_line_piped_in_is_read_and_never_echoed(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Under cron or CI, what is written lands in a mail or a log others read."""
+    monkeypatch.setattr(sys, "stdin", io.StringIO("piped-value\nnext\n"))
+    monkeypatch.setattr(login, "PromptSession", _OffTerminalSession)
+    line = await login.read_login_input("Key: ")
+    out, err = capsys.readouterr()
+    assert line == "piped-value"
+    # Asserted as a flag, so a failure never prints the value it found.
+    assert ("piped-value" in out + err) is False
+    assert (out, err) == ("", "Key: ")
+
+
+@pytest.mark.asyncio
+async def test_nothing_piped_in_says_what_standard_input_should_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    monkeypatch.setattr(login, "PromptSession", _OffTerminalSession)
+    with pytest.raises(
+        EOFError,
+        match=(
+            r"^Standard input closed before a line answered 'Kimi Code API key:'; "
+            r"pipe that line to sagent's standard input\.$"
+        ),
+    ):
+        await login.read_login_input("Kimi Code API key: ")
+    assert capsys.readouterr() == ("", "Kimi Code API key: \n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failed",
+    [OSError("read failed"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid")],
+    ids=["os-error", "not-text"],
+)
+async def test_a_failed_read_of_standard_input_is_raised(
+    monkeypatch: pytest.MonkeyPatch,
+    failed: Exception,
+) -> None:
+    stdin = Mock(isatty=lambda: False, readline=Mock(side_effect=failed))
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(login, "PromptSession", _OffTerminalSession)
+    with pytest.raises((OSError, ValueError)) as raised:
+        await login.read_login_input("Code: ")
+    assert raised.value is failed
+
+
+@pytest.mark.asyncio
+async def test_a_read_of_standard_input_cancelled_returns_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As ``cli_sign_in`` gives up its prompt when the CLI finishes on its own."""
+    started, release = threading.Event(), threading.Event()
+    readers: list[threading.Thread] = []
+    raised: list[object] = []
+
+    def blocked() -> str:
+        readers.append(threading.current_thread())
+        started.set()
+        release.wait(5.0)
+        return "late\n"
+
+    monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: False, readline=blocked))
+    monkeypatch.setattr(login, "PromptSession", _OffTerminalSession)
+    monkeypatch.setattr(threading, "excepthook", raised.append)
+    reading = asyncio.create_task(login.read_login_input("Code: "))
+    assert await asyncio.to_thread(started.wait, 5.0)
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+    (reader,) = readers
+    try:
+        # A reader still blocked must not hold the process open at exit.
+        assert reader.daemon
+    finally:
+        # Released even when the check fails: a reader that is no daemon would
+        # hold the failing run open until its own wait ran out.
+        release.set()
+        await asyncio.to_thread(reader.join, 5.0)
+    # The line that comes after is dropped, not raised in the reading thread.
+    assert (reader.is_alive(), raised) == (False, [])
 
 
 @pytest.mark.asyncio
@@ -1152,6 +1258,28 @@ def _refusals(monkeypatch: pytest.MonkeyPatch, count: int) -> threading.Event:
 
     monkeypatch.setattr(login, "_take", counted)
     return refused
+
+
+class _Terminal(io.StringIO):
+    """Standard input that is a terminal; the prompt itself is faked."""
+
+    @override
+    def isatty(self) -> bool:
+        return True
+
+
+class _OffTerminalSession:
+    """A prompt as ``prompt_toolkit`` runs one off a terminal: it echoes the line."""
+
+    def __init__(self, *, is_password: bool = False) -> None:
+        del is_password
+
+    async def prompt_async(self, prompt: str) -> str:
+        line = cast(str, sys.stdin.readline())
+        if not line:
+            raise EOFError
+        sys.stdout.write(f"{prompt}{line}")
+        return line.removesuffix("\n")
 
 
 if __name__ == "__main__":
