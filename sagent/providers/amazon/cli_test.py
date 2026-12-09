@@ -18,6 +18,7 @@ import time
 
 from treekle import PlainTree, json_dumps, json_loads
 
+import mcp.types as mcp_types
 import pytest
 import pytest_asyncio
 
@@ -44,6 +45,7 @@ from sagent.providers.amazon.cli import KiroCLI, KiroCLIModel
 from sagent.providers.catalog import ModelCatalog
 from sagent.providers.cli_conversation import Turn, answer_held, tool_digest
 from sagent.providers.resources import SharedResources
+from sagent.providers.tool_server import McpMount
 from sagent.runtime import runtime
 from sagent.tools.display import ToolDisplay
 from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
@@ -97,9 +99,7 @@ async def kiro(
     try:
         yield session, stdout, stdin
     finally:
-        tasks: list[Awaitable[object]] = [
-            t for t in (session._line, session._call) if t is not None
-        ]
+        tasks: list[Awaitable[object]] = [t for t in (session._line,) if t is not None]
         session.close()
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -139,6 +139,26 @@ def _completed(*, usage: float | None = None) -> dict[str, object]:
     )
     meta = {"kind": "turn_completion", "promptTurnSummaries": summaries}
     return _update("session_info_update", _meta={"kiro": meta})
+
+
+def _announced(call_id: str, *, text: str) -> dict[str, object]:
+    """Return Kiro's note of a call of our Echo, as kiro-cli 3.10.0 writes it."""
+    return _update(
+        "tool_call",
+        toolCallId=call_id,
+        title="@sagent/Echo",
+        status="pending",
+        rawInput={"text": text},
+        _meta={"kiro": {"serverName": "sagent", "toolOrigin": "client"}},
+    )
+
+
+def _reply_ended() -> dict[str, object]:
+    """Return the ``context_usage`` note Kiro writes once a model reply has ended."""
+    return _update(
+        "session_info_update",
+        _meta={"kiro": {"kind": "context_usage", "usagePercentage": 0.5}},
+    )
 
 
 def _answered(asked: int, stop: str = "end_turn") -> dict[str, object]:
@@ -297,22 +317,14 @@ async def test_a_call_holds_the_turn_until_its_result_continues_it(
 ) -> None:
     session, stdout, _ = kiro
     call = ToolCall(call_id="c1", name="Echo", arguments={"text": "x"})
-    calls = asyncio.Queue[ToolCall]()
-    answered = AsyncMock()
-    mount = Mock(called=AsyncMock(side_effect=calls.get), answer=answered)
+    answered = Mock()
+    mount = Mock(answer=answered)
     session.served = "amazon-ergo"
     await session.prompt("hi")
-    _feed(
-        stdout,
-        _text("calling"),
-        _update("tool_call", toolCallId="t1", status="pending", title="Echo"),
-    )
-    turn = Turn()
-    stream = session.read(turn, mount=mount)
-    assert await anext(stream) == TextChunk(text="calling")
-    calls.put_nowait(call)
-    assert [c async for c in stream] == []
-    assert not session._expecting
+    _feed(stdout, _text("calling"), _announced("c1", text="x"), _reply_ended())
+    async with asyncio.timeout(1.0):
+        chunks, turn = await _turn(session, mount=mount)
+    assert chunks == [TextChunk(text="calling")]
     held = turn.response(capability=KiroCLI.models()["ergo-1.0"])
     assert held.records == (AssistantMessage(content="calling"), call)
     assert held.stop_reason == "tool_use"
@@ -326,8 +338,8 @@ async def test_a_call_holds_the_turn_until_its_result_continues_it(
         stdout=("x",),
         result=UncategorizedToolResult(),
     )
-    await answer_held((result,), held=(call,), mount=mount, cli="kiro-cli")
-    answered.assert_awaited_once_with(call, result)
+    answer_held((result,), held=(call,), mount=mount)
+    answered.assert_called_once_with([(call, result)])
     # The same prompt goes on: its answer settles the turn the call held.
     _feed(stdout, _text("done"), _completed(usage=0.25), _answered(3))
     chunks, turn = await _turn(session, mount=mount)
@@ -338,28 +350,98 @@ async def test_a_call_holds_the_turn_until_its_result_continues_it(
 
 
 @pytest.mark.asyncio
-async def test_kiro_reads_a_line_before_a_call_when_both_arrive(
+async def test_a_reply_s_parallel_calls_are_all_held_before_the_turn_yields(
+    kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
+) -> None:
+    """Kiro waits on every call of a reply; one returned alone would leave it waiting.
+
+    Its requests may reach our server after the reply ends and after the results
+    are given, in any order; each still takes its own call's result.
+    """
+    session, stdout, _ = kiro
+    mount = McpMount("http://127.0.0.1:9/mount")
+    await session.prompt("hi")
+    _feed(stdout, *(_announced(f"c{n}", text=str(n)) for n in range(3)), _reply_ended())
+    async with asyncio.timeout(1.0):
+        chunks, turn = await _turn(session, mount=mount)
+        assert chunks == []
+        assert turn.calls == [
+            ToolCall(call_id=f"c{n}", name="Echo", arguments={"text": str(n)})
+            for n in range(3)
+        ]
+        results = [
+            ToolMessage(
+                call_id=call.call_id,
+                state="done",
+                stdout=(f"echo {call.arguments['text']}",),
+                result=UncategorizedToolResult(),
+            )
+            for call in turn.calls
+        ]
+        answer_held(results, held=turn.calls, mount=mount)
+        replies: list[str] = []
+        for call in reversed(turn.calls):
+            (block,) = (await mount.hold("Echo", arguments=call.arguments)).content
+            assert isinstance(block, mcp_types.TextContent)
+            replies.append(block.text)
+        assert replies == ["echo 2", "echo 1", "echo 0"]
+
+
+@pytest.mark.asyncio
+async def test_a_late_call_still_pairs_with_its_announcement(
+    kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
+) -> None:
+    """A call reaching our server after the reply ends is the one Kiro announced."""
+    session, stdout, _ = kiro
+    mount = McpMount("http://127.0.0.1:9/mount")
+    await session.prompt("hi")
+    _feed(stdout, _announced("c1", text="x"), _reply_ended())
+    async with asyncio.timeout(1.0):
+        _, turn = await _turn(session, mount=mount)
+        (call,) = turn.calls
+        result = ToolMessage(
+            call_id="c1",
+            state="done",
+            stdout=("x",),
+            result=UncategorizedToolResult(),
+        )
+        holding = asyncio.create_task(mount.hold("Echo", arguments={"text": "x"}))
+        await asyncio.sleep(0)
+        assert answer_held((result,), held=(call,), mount=mount) == ()
+        reply = await holding
+    (block,) = reply.content
+    assert isinstance(block, mcp_types.TextContent)
+    assert block.text == "x"
+
+
+@pytest.mark.asyncio
+async def test_a_call_s_restated_arguments_stand_and_only_our_tools_are_calls(
     kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
 ) -> None:
     session, stdout, _ = kiro
     await session.prompt("hi")
-    session._expecting = True
-    call = ToolCall(call_id="c1", name="Echo")
-    mount = Mock(called=AsyncMock(return_value=call))
-    _feed(stdout, _text("first"))
-
-    assert await session._next(mount) == _text("first")
-    assert await session._next(mount) == call
-    assert not session._expecting
-
-
-@pytest.mark.asyncio
-async def test_a_late_result_cannot_continue_the_turn() -> None:
-    call = ToolCall(call_id="c1", name="Echo")
-    result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
-    mount = Mock(answer=AsyncMock(side_effect=TimeoutError))
-    with pytest.raises(RuntimeError, match="refusing to replay"):
-        await answer_held((result,), held=(call,), mount=mount, cli="kiro-cli")
+    _feed(
+        stdout,
+        # A note of the reply's size before it calls anything does not end it.
+        _reply_ended(),
+        _announced("c1", text="draft"),
+        _update(
+            "tool_call_update",
+            toolCallId="c1",
+            status="in_progress",
+            rawInput={"text": "final"},
+        ),
+        _update("tool_call_update", toolCallId="c1", status="in_progress"),
+        _update("tool_call", toolCallId="k1", title="read", rawInput={}),
+        _update("tool_call", title="@sagent/Echo", rawInput={}),
+        _update("tool_call_update", toolCallId="c9", title="@sagent/Echo"),
+        _reply_ended(),
+    )
+    async with asyncio.timeout(1.0):
+        _, turn = await _turn(session)
+    assert turn.calls == [
+        ToolCall(call_id="c1", name="Echo", arguments={"text": "final"}),
+    ]
 
 
 @pytest.mark.asyncio
@@ -645,7 +727,7 @@ async def test_kiro_quiet_too_long_is_a_disconnect(tmp_path: Path) -> None:
     )
     try:
         with pytest.raises(DisconnectedError, match=r"quiet for 0\.001 seconds$"):
-            await session._next(Mock())
+            await session._next()
     finally:
         line = session._line
         session.close()
@@ -1066,7 +1148,7 @@ async def test_a_held_result_continues_the_same_kiro_process(
     model = KiroCLI(resources=Mock())["ergo-1.0"]
     held = ToolCall(call_id="c1", name="Echo")
     result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
-    answered = AsyncMock()
+    answered = Mock()
     saw = Mock()
     mount = Mock(offer=Mock(), answer=answered)
     session = Mock(
@@ -1085,7 +1167,7 @@ async def test_a_held_result_continues_the_same_kiro_process(
 
     assert events[0] == TextChunk(text="reply")
     assert isinstance(events[-1], Response)
-    answered.assert_awaited_once_with(held, result)
+    answered.assert_called_once_with([(held, result)])
     started.assert_not_awaited()
     saw.assert_called_once()
 
@@ -1116,7 +1198,7 @@ async def test_a_tool_turn_the_runtime_recorded_goes_on_in_the_same_kiro_session
     )
     session._prompt_id = 3
     model._session = session
-    answered = AsyncMock()
+    answered = Mock()
     model._mount = Mock(offer=Mock(), answer=answered)
     started = AsyncMock(return_value=Mock(read=Mock(side_effect=_reply), saw=Mock()))
     monkeypatch.setattr(model, "_start", started)
@@ -1136,7 +1218,7 @@ async def test_a_tool_turn_the_runtime_recorded_goes_on_in_the_same_kiro_session
     response = events[-1]
     assert isinstance(response, Response)
     if not restart:
-        answered.assert_awaited_once_with(called, result)
+        answered.assert_called_once_with([(called, result)])
         assert response.records == (AssistantMessage(content="done"),)
         assert response.credits == 0.75
 
@@ -1160,7 +1242,7 @@ async def test_a_note_with_a_held_result_joins_the_next_kiro_prompt(
         pending=(),
     )
     model._session = session
-    model._mount = Mock(offer=Mock(), answer=AsyncMock())
+    model._mount = Mock(offer=Mock(), answer=Mock())
 
     _ = [event async for event in model._stream(Request(records=_HELLO))]
     session.held = ()

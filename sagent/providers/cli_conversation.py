@@ -16,7 +16,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, ClassVar, override
+from typing import TYPE_CHECKING, ClassVar, Final, override
 
 import asyncio
 import hashlib
@@ -45,7 +45,7 @@ from sagent.types import AsyncResource
 
 if TYPE_CHECKING:
     from asyncio.subprocess import Process
-    from collections.abc import AsyncIterator, Sequence
+    from collections.abc import AsyncIterator, Container, Sequence
     from pathlib import Path
 
     from sagent.journal.types import Attachment
@@ -160,8 +160,6 @@ class Conversation(ABC):
         self._quiet_sec = quiet_sec
         self._seen: Seen | None = None
         self._line: asyncio.Task[bytes] | None = None
-        self._call: asyncio.Task[ToolCall] | None = None
-        self._expecting = False
 
     @property
     def seen(self) -> Seen:
@@ -204,8 +202,7 @@ class Conversation(ABC):
         if (
             added is None
             and self.pending
-            and len(records) == len(self.seen.records)
-            and _continues(records, seen=self.seen)
+            and _reply_end(records, seen=self.seen) == len(records)
         ):
             return list[SessionRecord]()
         return added
@@ -237,37 +234,28 @@ class Conversation(ABC):
         """Cancel the turn in flight if the CLI has a cancel operation."""
 
     def close(self) -> None:
-        """Stop waiting on the process and on our server."""
-        for task in (self._line, self._call):
-            if task is not None:
-                task.cancel()
+        """Stop waiting on the process."""
+        if self._line is not None:
+            _ = self._line.cancel()
 
-    async def _next(self, mount: ToolMount) -> dict[str, object] | ToolCall:
-        """Return the next CLI message, or a call that reached our server."""
+    def _reading(self) -> asyncio.Future[bytes]:
+        """Return the read of the CLI's next line, started once and kept until taken."""
         stdout = self.process.stdout
         assert isinstance(stdout, asyncio.StreamReader)
         # Kept across calls: a read cancelled midway could drop part of a line.
         if self._line is None:
             self._line = asyncio.ensure_future(stdout.readline())
-        waiting: set[asyncio.Future[bytes] | asyncio.Future[ToolCall]] = {self._line}
-        if self._expecting:
-            if self._call is None:
-                self._call = asyncio.ensure_future(mount.called())
-            waiting.add(self._call)
-        done, _ = await asyncio.wait(
-            waiting,
-            timeout=self._quiet_sec,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        return self._line
+
+    async def _next(self) -> dict[str, object]:
+        """Return the CLI's next message."""
+        line = self._reading()
+        done, _ = await asyncio.wait({line}, timeout=self._quiet_sec)
         if not done:
             raise DisconnectedError(
                 f"{self._cli} went quiet for {self._quiet_sec:g} seconds",
             )
-        if self._line not in done and self._call is not None:
-            call, self._call = self._call.result(), None
-            self._expecting = False
-            return call
-        raw, self._line = self._line.result(), None
+        raw, self._line = line.result(), None
         if not raw:
             said = await cli_exit_message(
                 f"{self._cli} stdout closed before its answer",
@@ -363,12 +351,7 @@ class ConversationModel[ProviderT: Provider](AsyncResource, ABC):
             elif continuing:
                 session.pending = (
                     *session.pending,
-                    *await answer_held(
-                        added,
-                        held=session.held,
-                        mount=mount,
-                        cli=self.cli,
-                    ),
+                    *answer_held(added, held=session.held, mount=mount),
                 )
             else:
                 await session.prompt(
@@ -477,9 +460,10 @@ def unseen(
 ) -> list[SessionRecord] | None:
     """Return what ``records`` adds for a CLI that heard ``seen``; ``None`` if it cannot.
 
-    It takes the results of the calls it holds, or, holding none, new user
-    messages, after what it heard and its reply as the runtime recorded them.
-    Anything else needs a process that hears it all anew.
+    It takes the results of the calls it holds, then what it is told in a prompt:
+    messages, notes, and results of calls it no longer holds; all after what it
+    heard and its reply as the runtime recorded them. Anything else needs a
+    process that hears it all anew.
 
     Args:
       records: The whole conversation the next turn answers.
@@ -489,12 +473,13 @@ def unseen(
       unseen: The records it has not heard, or ``None``.
 
     """
-    if not _continues(records, seen=seen):
+    end = _reply_end(records, seen=seen)
+    if end is None:
         return None
     # Usage and settings records are ours alone; the model never sees them.
     added: list[SessionRecord] = [
         record
-        for record in records[len(seen.records) :]
+        for record in records[end:]
         if isinstance(
             record,
             (
@@ -510,62 +495,43 @@ def unseen(
             ),
         )
     ]
-    if seen.held:
-        answered = {r.call_id for r in added if isinstance(r, ToolMessage)}
-        # A note that arrives with the results waits for the next prompt.
-        results = [
-            r for r in added if not isinstance(r, (SystemMessage, SessionContext))
-        ]
-        exact = len(answered) == len(results) and answered == {
-            c.call_id for c in seen.held
-        }
-        return added if exact else None
-    if added and all(
-        isinstance(r, (UserMessage, AgentMessage, SystemMessage, SessionContext))
-        for r in added
-    ):
-        return added
-    return None
+    if not added or not all(isinstance(r, _TOLD) for r in added):
+        return None
+    held = {c.call_id for c in seen.held}
+    # What comes with the held calls' results waits for the next prompt.
+    answered = [
+        r.call_id for r in added if isinstance(r, ToolMessage) and r.call_id in held
+    ]
+    return added if len(answered) == len(held) and set(answered) == held else None
 
 
-async def answer_held(
+def answer_held(
     results: Sequence[SessionRecord],
     *,
     held: Sequence[ToolCall],
     mount: ToolMount,
-    cli: str,
 ) -> tuple[SessionRecord, ...]:
-    """Answer the calls ``held`` with ``results``; never replay a lost call.
+    """Answer the calls ``held`` with ``results``, whether or not each has arrived.
 
     Args:
       results: The results and notes added since the calls were made.
       held: The calls waiting for those results.
-      mount: Where those calls wait.
-      cli: The CLI's name, used in a failure.
+      mount: Where those calls wait, or will.
 
     Returns:
-      notes: The notes to prepend to the next prompt.
-
-    Raises:
-      RuntimeError: A call is no longer waiting; replaying could repeat its work.
+      notes: The notes, and results of calls no longer held, to prepend to the
+        next prompt.
 
     """
     calls = {call.call_id: call for call in held}
-    for result in results:
-        if not isinstance(result, ToolMessage):
-            continue
-        try:
-            await mount.answer(calls[result.call_id], result)
-        except TimeoutError as exc:
-            raise RuntimeError(
-                f"{cli} is no longer waiting for {result.call_id};"
-                " refusing to replay the turn",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
-            ) from exc
-    return tuple(
-        result
-        for result in results
-        if isinstance(result, (SystemMessage, SessionContext))
+    mount.answer(
+        [
+            (calls[result.call_id], result)
+            for result in results
+            if isinstance(result, ToolMessage) and result.call_id in calls
+        ],
     )
+    return tuple(result for result in results if _told(result, held=calls))
 
 
 def transcript(records: Sequence[SessionRecord], *, cli: str) -> list[str]:
@@ -592,7 +558,7 @@ def transcript(records: Sequence[SessionRecord], *, cli: str) -> list[str]:
                 UserMessage(content=str() as text) | AgentMessage(content=str() as text)
             ) if text:
                 lines.append(f"User: {prompt_line(record, cli=cli)}")
-            case SystemMessage() | SessionContext():
+            case SystemMessage() | SessionContext() | ToolMessage():
                 if note := _note(record):
                     lines.append(note)
             case AssistantMessage(content=str() as text) if text:
@@ -602,8 +568,6 @@ def transcript(records: Sequence[SessionRecord], *, cli: str) -> list[str]:
                 lines.append(
                     f"Assistant called {name} as {call_id}: {json_dumps(mutable(arguments))}",
                 )
-            case ToolMessage():
-                lines.append(f"{record.call_id} returned: {record.text()}")
             case _:
                 continue
     return lines
@@ -618,7 +582,7 @@ def prompt_line(record: SessionRecord, *, cli: str) -> str:
 
     Returns:
       line: The labeled words and each attachment named, a reminder for a note,
-        or ``""`` for a record that says nothing.
+        what a call returned for a result, or ``""`` for a record that says nothing.
 
     """
     if isinstance(record, UserMessage | AgentMessage):
@@ -650,20 +614,46 @@ def line_object(line: bytes) -> dict[str, object]:
         return {}
 
 
-def _continues(records: Sequence[SessionRecord], *, seen: Seen) -> bool:
-    """Return whether ``records`` begin with what ``seen`` heard, then its reply in place."""
+# ``records`` must begin with what ``seen`` heard, then its reply as the runtime
+# recorded it: each record in place, and after a call any parts the runtime split from
+# it under ids of their own. ``None`` when they do not.
+def _reply_end(records: Sequence[SessionRecord], *, seen: Seen) -> int | None:
+    """Return where the CLI's last reply ends in ``records``."""
     told = len(seen.records) - seen.said
-    reply = records[told : len(seen.records)]
-    return (
-        tuple(records[:told]) == seen.records[:told]
-        and len(reply) == seen.said
-        and all(map(_restates, reply, seen.records[told:]))
-    )
+    if tuple(records[:told]) != seen.records[:told]:
+        return None
+    said = seen.records[told:]
+    made = {r.call_id for r in said if isinstance(r, ToolCall)}
+    at = told
+    for record in said:
+        if at == len(records) or not _restates(records[at], record):
+            return None
+        at += 1
+        while (
+            isinstance(record, ToolCall)
+            and at < len(records)
+            and isinstance(part := records[at], ToolCall)
+            and part.call_id not in made
+        ):
+            at += 1
+    return at
 
 
-# The runtime stamps each call it records, may rewrite its arguments or route it to
-# another tool under the same id, and digests signed reasoning; the CLI still holds
-# the reply it made. An edit of its words, or a call under a new id, is a rewrite.
+_TOLD: Final = (UserMessage, AgentMessage, SystemMessage, SessionContext, ToolMessage)
+"""What a running CLI is told in a prompt, a result there being of a call it no longer holds."""
+
+
+def _told(record: SessionRecord, *, held: Container[str]) -> bool:
+    """Return whether ``record`` waits to be told in the next prompt to a CLI holding ``held``."""
+    if isinstance(record, ToolMessage):
+        return record.call_id not in held
+    return isinstance(record, _TOLD)
+
+
+# The runtime stamps each call it records, may rewrite its arguments, route it to
+# another tool under the same id, or split it into parts, and digests signed
+# reasoning; the CLI still holds the reply it made. An edit of its words, or a call
+# of its own under a new id, is a rewrite.
 def _restates(recorded: SessionRecord, said: SessionRecord) -> bool:
     """Return whether ``recorded`` is how the runtime keeps the CLI's ``said``."""
     if isinstance(recorded, ToolCall):
@@ -683,4 +673,6 @@ def _note(record: SessionRecord) -> str:
         return f"<system-reminder>\n{record.content}\n</system-reminder>"
     if isinstance(record, SessionContext) and record.text():
         return f"<system-reminder>\n{record.text()}\n</system-reminder>"
+    if isinstance(record, ToolMessage):
+        return f"{record.call_id} returned: {record.text()}"
     return ""

@@ -79,24 +79,7 @@ async def test_held_calls_are_reported_once_each_oldest_first() -> None:
     assert a.call_id != b.call_id
     assert len(a.call_id) == 32
     assert isinstance(a.arguments, MappingProxyType)
-    await mount.answer(
-        a,
-        ToolMessage(
-            call_id=a.call_id,
-            state="done",
-            stdout=("A",),
-            result=UncategorizedToolResult(),
-        ),
-    )
-    await mount.answer(
-        b,
-        ToolMessage(
-            call_id=b.call_id,
-            state="done",
-            stdout=("B",),
-            result=UncategorizedToolResult(),
-        ),
-    )
+    mount.answer([(a, _said("A")), (b, _said("B"))])
     assert _texts(await first) == ["A"]
     assert _texts(await second) == ["B"]
 
@@ -110,15 +93,7 @@ async def test_called_waits_for_a_call() -> None:
     holding = asyncio.ensure_future(mount.hold("Echo", arguments={}))
     call = await waiting
     assert call.name == "Echo"
-    await mount.answer(
-        call,
-        ToolMessage(
-            call_id="",
-            state="done",
-            stdout=("x",),
-            result=UncategorizedToolResult(),
-        ),
-    )
+    mount.answer([(call, _said("x"))])
     await holding
 
 
@@ -129,28 +104,12 @@ async def test_an_answered_call_is_never_reported() -> None:
     await asyncio.sleep(0)
     # The caller knew of the call from the CLI's own output.
     known = ToolCall(call_id="c", name="Echo", arguments={"k": 1})
-    await mount.answer(
-        known,
-        ToolMessage(
-            call_id="c",
-            state="done",
-            stdout=("r",),
-            result=UncategorizedToolResult(),
-        ),
-    )
+    mount.answer([(known, _said("r"))])
     assert _texts(await holding) == ["r"]
     later = asyncio.ensure_future(mount.hold("Echo", arguments={"k": 2}))
     reported = await mount.called()
     assert dict(reported.arguments) == {"k": 2}
-    await mount.answer(
-        reported,
-        ToolMessage(
-            call_id="",
-            state="done",
-            stdout=("s",),
-            result=UncategorizedToolResult(),
-        ),
-    )
+    mount.answer([(reported, _said("s"))])
     await later
 
 
@@ -162,15 +121,7 @@ async def test_an_answer_matches_its_call_by_name_and_arguments() -> None:
     mine = asyncio.ensure_future(mount.hold("Echo", arguments={"k": 1}))
     await asyncio.sleep(0)
     call = ToolCall(call_id="c", name="Echo", arguments={"k": 1})
-    await mount.answer(
-        call,
-        ToolMessage(
-            call_id="c",
-            state="done",
-            stdout=("mine",),
-            result=UncategorizedToolResult(),
-        ),
-    )
+    mount.answer([(call, _said("mine"))])
     assert _texts(await mine) == ["mine"]
     assert not other_name.done()
     assert not other_args.done()
@@ -181,43 +132,42 @@ async def test_an_answer_matches_its_call_by_name_and_arguments() -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_answer_waits_for_its_call_to_arrive() -> None:
+async def test_an_answer_before_its_call_waits_for_it_without_blocking() -> None:
     mount = McpMount("http://x/1")
     call = ToolCall(call_id="c", name="Echo", arguments={})
-    answering = asyncio.ensure_future(
-        mount.answer(
-            call,
-            ToolMessage(
-                call_id="c",
-                state="done",
-                stdout=("late",),
-                result=UncategorizedToolResult(),
-            ),
-        ),
-    )
-    await asyncio.sleep(0)
-    assert not answering.done()
-    holding = asyncio.ensure_future(mount.hold("Echo", arguments={}))
-    await answering
-    assert _texts(await holding) == ["late"]
+    mount.answer([(call, _said("early"))])
+    async with asyncio.timeout(1.0):
+        assert _texts(await mount.hold("Echo", arguments={})) == ["early"]
+    # Taken, it answers no later call.
+    later = asyncio.ensure_future(mount.hold("Echo", arguments={}))
+    assert (await mount.called()).name == "Echo"
+    assert not later.done()
+    mount.cancel()
 
 
 @pytest.mark.asyncio
-async def test_an_answer_to_a_call_never_made_times_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(McpMount, "answer_wait_sec", 0.01)
+async def test_identical_calls_take_their_answers_oldest_first() -> None:
     mount = McpMount("http://x/1")
-    call = ToolCall(call_id="c", name="Echo", arguments={})
-    with pytest.raises(TimeoutError):
-        await mount.answer(
-            call,
-            ToolMessage(call_id="c", state="done", result=UncategorizedToolResult()),
-        )
+    call = ToolCall(call_id="c", name="Bash", arguments={"command": "ls"})
+    mount.answer([(call, _said("first")), (call, _said("second"))])
+    async with asyncio.timeout(1.0):
+        first = await mount.hold("Bash", arguments={"command": "ls"})
+        second = await mount.hold("Bash", arguments={"command": "ls"})
+    assert (_texts(first), _texts(second)) == (["first"], ["second"])
 
 
-def test_an_answer_waits_a_minute_by_default() -> None:
-    assert McpMount.answer_wait_sec == 60.0
+@pytest.mark.asyncio
+async def test_a_result_no_call_took_never_answers_a_later_reply_s_call() -> None:
+    mount = McpMount("http://x/1")
+    read = ToolCall(call_id="c", name="Read", arguments={"path": "a"})
+    # The CLI's request for this call failed before it reached us.
+    mount.answer([(read, _said("before the edit"))])
+    mount.answer([(ToolCall(call_id="d", name="Edit"), _said("edited"))])
+    again = asyncio.ensure_future(mount.hold("Read", arguments={"path": "a"}))
+    await asyncio.sleep(0)
+    assert not again.done()
+    mount.answer([(read, _said("after the edit"))])
+    assert _texts(await again) == ["after the edit"]
 
 
 @pytest.mark.asyncio
@@ -228,27 +178,27 @@ async def test_an_answer_to_a_call_the_cli_gave_up_on_is_dropped() -> None:
     holding.cancel()
     with pytest.raises(asyncio.CancelledError):
         await holding
+    retried = asyncio.ensure_future(mount.hold("Echo", arguments={}))
+    await asyncio.sleep(0)
     call = ToolCall(call_id="c", name="Echo", arguments={})
-    await mount.answer(
-        call,
-        ToolMessage(
-            call_id="c",
-            state="done",
-            stdout=("x",),
-            result=UncategorizedToolResult(),
-        ),
-    )
-    # Answered, it waits no more: a second answer finds nothing to answer.
-    with pytest.raises(TimeoutError):
-        async with asyncio.timeout(0.01):
-            await mount.answer(
-                call,
-                ToolMessage(
-                    call_id="c",
-                    state="done",
-                    result=UncategorizedToolResult(),
-                ),
-            )
+    # The call given up takes the first answer; its retry, the second.
+    mount.answer([(call, _said("dropped"))])
+    assert not retried.done()
+    mount.answer([(call, _said("kept"))])
+    assert _texts(await retried) == ["kept"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_forgets_answers_no_call_took() -> None:
+    mount = McpMount("http://x/1")
+    mount.answer([(ToolCall(call_id="c", name="Echo", arguments={}), _said("stale"))])
+    mount.cancel()
+    later = asyncio.ensure_future(mount.hold("Echo", arguments={}))
+    await asyncio.sleep(0)
+    assert not later.done()
+    mount.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await later
 
 
 @pytest.mark.asyncio
@@ -279,7 +229,7 @@ async def test_a_result_reaches_the_cli_with_its_images_and_error_flag() -> None
         stdout=("out", png, pdf),
         result=BashResult(exit_code=1),
     )
-    await mount.answer(call, result)
+    mount.answer([(call, result)])
     reply = await holding
     assert reply.is_error is True
     text, image = reply.content
@@ -297,15 +247,7 @@ async def test_a_result_with_no_error_flag_is_no_error() -> None:
     mount = McpMount("http://x/1")
     holding = asyncio.ensure_future(mount.hold("Echo", arguments={}))
     call = await mount.called()
-    await mount.answer(
-        call,
-        ToolMessage(
-            call_id=call.call_id,
-            state="done",
-            stdout=("ok",),
-            result=UncategorizedToolResult(),
-        ),
-    )
+    mount.answer([(call, _said("ok"))])
     assert (await holding).is_error is False
 
 
@@ -335,15 +277,7 @@ async def test_a_cli_lists_a_mounts_tools_and_its_call_waits_for_the_caller() ->
             calling = asyncio.ensure_future(client.call_tool("Echo", {"text": "hi"}))
             call = await mount.called()
             assert (call.name, dict(call.arguments)) == ("Echo", {"text": "hi"})
-            await mount.answer(
-                call,
-                ToolMessage(
-                    call_id="",
-                    state="done",
-                    stdout=("hi!",),
-                    result=UncategorizedToolResult(),
-                ),
-            )
+            mount.answer([(call, _said("hi!"))])
             result = await calling
         async with _client(other.url) as client:
             assert (await client.list_tools()).tools == []
@@ -458,6 +392,15 @@ def test_a_listener_is_bound_to_a_free_loopback_port() -> None:
         assert port > 0
         with socket.create_connection(("127.0.0.1", port), timeout=1.0):
             pass
+
+
+def _said(text: str) -> ToolMessage:
+    return ToolMessage(
+        call_id="c",
+        state="done",
+        stdout=(text,),
+        result=UncategorizedToolResult(),
+    )
 
 
 def _texts(reply: mcp_types.CallToolResult) -> list[str]:

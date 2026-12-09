@@ -95,12 +95,12 @@ class ToolMount(Protocol):
         """Wait for the next call a CLI makes here, and return it as the model made it."""
         ...
 
-    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
-        """Complete the waiting call that ``call`` describes with ``result``."""
+    def answer(self, answers: Sequence[tuple[ToolCall, ToolMessage]]) -> None:
+        """Complete one reply's calls, each now or when it arrives."""
         ...
 
     def cancel(self) -> None:
-        """Fail every waiting call."""
+        """Fail every waiting call, and forget results no call took."""
         ...
 
 

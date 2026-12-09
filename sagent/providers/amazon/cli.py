@@ -5,10 +5,11 @@ stdio, in a home of its own. That home holds a custom agent whose prompt is our
 system prompt and whose only tools are our MCP server's, and links the Kiro
 login of the account asked for; ``initialize`` pins each tool, which V3 would
 otherwise hide behind its on-demand loader. A turn is one ``session/prompt``; its words
-arrive as ``session/update`` notes, and the prompt's answer ends it. A tool call
-reaches our MCP server, which holds the call, and ``stream`` returns it as a
-``ToolCall``; the next ``stream`` hands the caller's result to the held call and
-the same prompt goes on. Anything else -- a new system prompt, new tools,
+arrive as ``session/update`` notes, and the prompt's answer ends it. Kiro announces
+each call of the model's reply, and our MCP server holds each one as it arrives;
+``stream`` returns the reply's calls as ``ToolCall``s once Kiro notes the reply's
+end. The next ``stream`` hands the caller's results to the held calls and the same
+prompt goes on. Anything else -- a new system prompt, new tools,
 another model or effort, a rewritten history -- starts a fresh ``kiro-cli``,
 which reads the conversation as text.
 
@@ -27,6 +28,7 @@ Typical usage example:
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Final, override
@@ -37,7 +39,7 @@ import os
 import shutil
 import tempfile
 
-from treekle import ReadError, from_plain, json_dumps
+from treekle import PlainTree, ReadError, from_plain, json_dumps
 
 from sagent.journal.types import ToolCall
 from sagent.lib.userdirs import cache_dir, relocated_base_dir_variables
@@ -433,11 +435,17 @@ class _Kiro(Conversation):
 
     @override
     async def read(self, turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
-        """Collect ``turn`` until the prompt is answered or the model calls our tools.
+        """Collect ``turn`` until the prompt is answered or a reply that calls our tools ends.
+
+        Kiro announces each call as a ``tool_call`` update while the model's reply
+        streams, and runs them all at once; its ``context_usage`` note follows the
+        reply's end, every call announced (measured on kiro-cli 3.9.0 and 3.10.0,
+        bench-wiring/cli-calls-measure). The calls reach our server in their own
+        time; each takes the result ``answer_held`` left for it there.
 
         Args:
           turn: Collects the reply.
-          mount: Where the model's calls of our tools arrive.
+          mount: Unused: Kiro's own stream says what the model called.
 
         Yields:
           chunk: Each piece of text, as the model writes it.
@@ -449,12 +457,13 @@ class _Kiro(Conversation):
           RefusedError: The model refused.
 
         """
+        del mount
         first = True
         while True:
             if first:
                 try:
                     async with asyncio.timeout(self._answer_sec):
-                        message = await self._next(mount)
+                        message = await self._next()
                 except TimeoutError:
                     raise RateLimitedError(
                         f"kiro-cli answered nothing within {self._answer_sec:g}"
@@ -462,16 +471,9 @@ class _Kiro(Conversation):
                     ) from None
                 first = False
             else:
-                message = await self._next(mount)
-            if not isinstance(message, ToolCall) and (
-                failure := _agent_failure(message)
-            ):
+                message = await self._next()
+            if failure := _agent_failure(message):
                 raise failure
-            if isinstance(message, ToolCall):
-                # It now waits on the held call, which the caller runs.
-                turn.calls.append(message)
-                turn.served = self.served
-                return
             if "method" in message and "id" in message:
                 await self._respond(message)
                 continue
@@ -492,6 +494,10 @@ class _Kiro(Conversation):
                 chunk = self._update(update, turn=turn)
                 if chunk is not None:
                     yield chunk
+                if turn.calls and _kiro_kind(update) == "context_usage":
+                    # It now waits on the held calls, which the caller runs.
+                    turn.served = self.served
+                    return
 
     @override
     async def cancel(self) -> None:
@@ -532,9 +538,8 @@ class _Kiro(Conversation):
             if text:
                 turn.text.append(text)
                 return TextChunk(text=text)
-        # Only our tools are offered: a call of one is a call our server will hold.
-        elif kind == "tool_call":
-            self._expecting = True
+        elif kind in {"tool_call", "tool_call_update"}:
+            _called(update, turn=turn)
         elif kind == "config_option_update":
             self._served(update)
         elif kind == "session_info_update":
@@ -761,6 +766,40 @@ def _agent_failure(message: Mapping[str, object]) -> RuntimeError | None:
         return None
     # Kiro would run its own agent, with its own tools, in ours' place.
     return RuntimeError(f"kiro-cli: our agent did not load: {said}")
+
+
+# A ``tool_call`` note announces it; a later ``tool_call_update`` in the same reply
+# restates its arguments, which then stand.
+def _called(update: Mapping[str, object], *, turn: Turn) -> None:
+    """Take a call of our tool that ``update`` announces into ``turn``."""
+    call_id = str(update.get("toolCallId") or "")
+    arguments = from_plain(update.get("rawInput"), dict[str, PlainTree], default={})
+    for at, call in enumerate(turn.calls):
+        if call.call_id == call_id:
+            if "rawInput" in update:
+                turn.calls[at] = replace(call, arguments=arguments)
+            return
+    title = str(update.get("title") or "")
+    ours = f"@{_SERVER}/"
+    if (
+        update.get("sessionUpdate") == "tool_call"
+        and call_id
+        and title.startswith(ours)
+    ):
+        turn.calls.append(
+            ToolCall(
+                call_id=call_id,
+                name=title.removeprefix(ours),
+                arguments=arguments,
+            ),
+        )
+
+
+def _kiro_kind(update: Mapping[str, object]) -> object:
+    """Return the kind of note a ``session_info_update`` is, as Kiro names it."""
+    if update.get("sessionUpdate") != "session_info_update":
+        return None
+    return _object(_object(update.get("_meta")).get("kiro")).get("kind")
 
 
 def _object(value: object) -> dict[str, object]:

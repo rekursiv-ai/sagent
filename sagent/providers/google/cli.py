@@ -3,10 +3,10 @@
 Each process runs a custom main agent whose instructions are our system prompt, in
 a home of its own that names our MCP server as its tool server; ``agy`` runs its
 MCP tools. Each turn is a ``user`` line on stdin; its words arrive as
-``step_update`` lines, and a ``result`` line ends it. A tool call reaches our MCP
-server, which holds the call, and ``stream`` returns it as a ``ToolCall``. The
-next ``stream`` hands the caller's result to the held call and the same turn
-continues. Anything else -- a new system prompt, new tools, another model or
+``step_update`` lines, and a ``result`` line ends it. A tool call opens a ``tool``
+step, reaches our MCP server, which holds the call, and ``stream`` returns it as a
+``ToolCall``: ``agy`` makes a reply's calls one at a time. The next ``stream`` hands
+the caller's result to the held call and the same turn continues. Anything else -- a new system prompt, new tools, another model or
 effort, a rewritten history -- starts a fresh ``agy``, which reads the
 conversation as text.
 
@@ -35,9 +35,13 @@ import tempfile
 
 from treekle import ReadError, from_plain, json_dumps, json_loads, mutable
 
-from sagent.journal.types import Attachment, ToolCall
 from sagent.model.cost import TokenCount
-from sagent.model.exceptions import AuthError, RateLimitedError, RefusedError
+from sagent.model.exceptions import (
+    AuthError,
+    DisconnectedError,
+    RateLimitedError,
+    RefusedError,
+)
 from sagent.model.types import Response, TextChunk
 from sagent.providers import google
 from sagent.providers.cli_conversation import (
@@ -61,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
     from types import ModuleType
 
+    from sagent.journal.types import Attachment, ToolCall
     from sagent.model.types import Request
     from sagent.providers.types import ProviderResources, ToolMount, UsageWindow
     from sagent.tools.types import Tool
@@ -348,8 +353,11 @@ class _Agy(Conversation):
         # before its stream ends; the compactor reads a reply's count as the
         # context's size, so a turn's calls summed would overstate it.
         self._spent = TokenCount()
+        self._open = False  # pragma: no mutate[truthiness] -- Only truth is read.
+        """Whether a tool step opened whose call has yet to reach our server."""
 
-    @override
+        self._call: asyncio.Task[ToolCall] | None = None
+
     @override
     async def cancel(self) -> None:
         """Let the current turn end without a protocol cancel."""
@@ -381,6 +389,11 @@ class _Agy(Conversation):
     async def read(self, turn: Turn, *, mount: ToolMount) -> AsyncIterator[TextChunk]:
         """Collect ``turn`` until it ends or the model calls our tools.
 
+        ``agy`` runs a reply's calls one at a time: each opens a ``tool`` step, and
+        its call reaches our server before any other step opens (agy 1.5.14-1.5.16,
+        9,026 tool steps, none open at once; bench-wiring/cli-calls-measure). The
+        step's arguments are cut for display, so the call is read at our server.
+
         Args:
           turn: Collects the reply.
           mount: Where the model's calls of our tools arrive.
@@ -393,12 +406,14 @@ class _Agy(Conversation):
 
         """
         while True:
-            message = await self._next(mount)
-            if isinstance(message, ToolCall):
-                # It now waits on the held call, which the caller runs.
-                turn.calls.append(message)
-                turn.tokens, self._spent = self._spent, TokenCount()
-                return
+            if self._open:
+                call = await self._arrived(mount)
+                if call is not None:
+                    # It now waits on the held call, which the caller runs.
+                    turn.calls.append(call)
+                    turn.tokens, self._spent = self._spent, TokenCount()
+                    return
+            message = await self._next()
             event = message.get("event")
             if event == "result":
                 result = _object(message.get("result"))
@@ -411,6 +426,32 @@ class _Agy(Conversation):
                 if chunk is not None:
                     yield chunk
 
+    @override
+    def close(self) -> None:
+        """Stop waiting on the process and on our server."""
+        super().close()
+        if self._call is not None:
+            _ = self._call.cancel()
+
+    # ``None`` if a line comes first.
+    async def _arrived(self, mount: ToolMount) -> ToolCall | None:
+        """Return the open step's call once it reaches ``mount``."""
+        # Kept across reads, as the line is: a cancelled wait could drop a call.
+        if self._call is None:
+            self._call = asyncio.ensure_future(mount.called())
+        line = self._reading()
+        done, _ = await asyncio.wait(
+            {line, self._call},
+            timeout=self._quiet_sec,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise DisconnectedError(f"agy went quiet for {self._quiet_sec:g} seconds")
+        if line in done:
+            return None
+        call, self._call, self._open = self._call.result(), None, False
+        return call
+
     def _step(self, step: Mapping[str, object], *, turn: Turn) -> TextChunk | None:
         """Take one ``step_update``; return the text it adds, if any."""
         usage = _object(step.get("usage"))
@@ -422,8 +463,10 @@ class _Agy(Conversation):
             )
         kind = step.get("step_type")
         # Only our tools are offered: a call of one is a call our server will hold.
+        # A step agy refuses itself makes none, and needs no closing: while open,
+        # ``read`` still takes each line first, and the next call has a step too.
         if kind == "tool" and step.get("state") == "ACTIVE":
-            self._expecting = True
+            self._open = True
         text = str(step.get("text_delta") or "")
         if kind != "agent_response" or not text:
             return None

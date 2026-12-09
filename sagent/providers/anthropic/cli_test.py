@@ -392,6 +392,93 @@ async def test_a_call_the_runtime_stamped_continues_the_same_claude(
 
 
 @pytest.mark.asyncio
+async def test_a_reply_s_parallel_calls_are_all_held_and_answered_in_one_claude(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    """Claude waits on every call of a reply; the turn yields them all, then goes on."""
+    ids = ("toolu_1", "toolu_2", "toolu_3")
+    three_calls = _streamed(
+        {"type": "message_start", "message": {"usage": {}}},
+        *(
+            event
+            for index, call_id in enumerate(ids)
+            for event in (
+                {
+                    "type": "content_block_start",
+                    "index": index,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": call_id,
+                        "name": "mcp__sagent__Echo",
+                    },
+                },
+                {
+                    "type": "content_block_delta",
+                    "index": index,
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json_dumps({"text": call_id}),
+                    },
+                },
+                {"type": "content_block_stop", "index": index},
+            )
+        ),
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {}},
+    )
+    claude.script((*three_calls, *_reply_output("Done")))
+    model = _model(shared)
+    first = Request(records=(UserMessage(content="go"),), tools=(_Echo(),))
+    async with asyncio.timeout(1.0):
+        calls = _response(await _stream(model, first)).records
+        assert [c.call_id for c in calls if isinstance(c, ToolCall)] == list(ids)
+        results = tuple(
+            ToolMessage(
+                call_id=call_id,
+                state="done",
+                stdout=(call_id,),
+                result=UncategorizedToolResult(),
+            )
+            for call_id in ids
+        )
+        second = Request(records=(*first.records, *calls, *results), tools=(_Echo(),))
+        events = await _stream(model, second)
+    assert _response(events).records == (AssistantMessage(content="Done"),)
+    assert [call.call_id for call, _ in shared.server.mounted.answered] == list(ids)
+    assert len(claude.processes()) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_late_result_beside_held_results_reaches_the_next_line_once(
+    claude: _Stub,
+    shared: _Resources,
+) -> None:
+    """A detached call's result is told in the next line; the same claude goes on."""
+    claude.script(
+        (*_calls("toolu_1", "Echo", {"text": "x"}), *_reply_output("Done")),
+        _reply_output("Again"),
+    )
+    model = _model(shared)
+    first = Request(records=(UserMessage(content="go"),), tools=(_Echo(),))
+    (called,) = _response(await _stream(model, first)).records
+    result = ToolMessage(
+        call_id="toolu_1",
+        state="done",
+        stdout=("x",),
+        result=UncategorizedToolResult(),
+    )
+    late = replace(result, call_id="toolu_0", stdout=("finished",))
+    records = (*first.records, called, result, late)
+    asked = replace(first, records=records)
+    records += _response(await _stream(model, asked)).records
+    records += (UserMessage(content="next"),)
+    await _stream(model, replace(first, records=records))
+    assert shared.server.mounted.answered == [(called, result)]
+    ((_, said),) = claude.processes()
+    assert _text(*said) == ["User: go", "toolu_0 returned: finished\n\nnext"]
+
+
+@pytest.mark.asyncio
 async def test_a_call_streams_under_our_tool_s_name_before_the_reply_ends(
     claude: _Stub,
     shared: _Resources,
@@ -620,27 +707,6 @@ async def test_a_stream_event_with_no_event_is_skipped(
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_never_reached_the_mount_fails_without_replaying(
-    claude: _Stub,
-    shared: _Resources,
-) -> None:
-    claude.script(_calls("toolu_1", "Echo", {"text": "x"}), _reply_output("Recovered"))
-    shared.server.mounted.unanswerable = True
-    model = _model(shared)
-    first = Request(records=(UserMessage(content="echo x"),))
-    (call,) = _response(await _stream(model, first)).records
-    result = ToolMessage(
-        call_id="toolu_1",
-        state="done",
-        stdout=("x",),
-        result=UncategorizedToolResult(),
-    )
-    with pytest.raises(RuntimeError, match=r"^claude .*refusing to replay"):
-        await _stream(model, Request(records=(*first.records, call, result)))
-    assert len(claude.processes()) == 1
-
-
-@pytest.mark.asyncio
 async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
     claude: _Stub,
     shared: _Resources,
@@ -665,6 +731,13 @@ async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
         SessionContext(cwd=Path("/work")),
         Thinking(content="hidden", encrypted="sig"),
         UserMessage(content="", attachments=(_png_attachment(),)),
+        ToolCall(call_id="toolu_1", name="Echo", arguments={"text": "x"}),
+        ToolMessage(
+            call_id="toolu_1",
+            state="done",
+            stdout=("echo x",),
+            result=UncategorizedToolResult(),
+        ),
         UserMessage(content="q"),
     )
     await _stream(_model(shared), Request(records=records))
@@ -681,6 +754,8 @@ async def test_a_fresh_claude_hears_the_conversation_as_a_transcript(
             "User: unsigned",
             "<system-reminder>\nSaved.\n</system-reminder>",
             "<system-reminder>\nWorking directory: /work\n</system-reminder>",
+            'Assistant called Echo as toolu_1: {"text": "x"}',
+            "toolu_1 returned: echo x",
             "User: q",
         ],
     )
@@ -1351,9 +1426,6 @@ class _Mount:
     answered: list[tuple[ToolCall, ToolMessage]] = field(
         default_factory=list[tuple[ToolCall, ToolMessage]],
     )
-    unanswerable: bool = False
-    """Whether every call is one the CLI never made, as for a tool it lacks."""
-
     cancelled: int = 0
 
     def offer(self, tools: Sequence[Tool]) -> None:
@@ -1362,10 +1434,8 @@ class _Mount:
     async def called(self) -> ToolCall:
         raise AssertionError("The claude transport reads its calls from its output.")
 
-    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
-        if self.unanswerable:
-            raise TimeoutError
-        self.answered.append((call, result))
+    def answer(self, answers: Sequence[tuple[ToolCall, ToolMessage]]) -> None:
+        self.answered.extend(answers)
 
     def cancel(self) -> None:
         self.cancelled += 1

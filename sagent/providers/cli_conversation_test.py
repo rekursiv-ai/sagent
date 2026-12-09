@@ -7,10 +7,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, override
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock
 
 import asyncio
 
+import mcp.types as mcp_types
 import pytest
 
 from sagent.agent.agent import Agent
@@ -46,6 +47,7 @@ from sagent.providers.cli_conversation import (
     transcript,
     unseen,
 )
+from sagent.providers.tool_server import McpMount
 from sagent.providers.types import ToolMount
 from sagent.tools.display import ToolDisplay
 from sagent.tools.types import (
@@ -59,7 +61,7 @@ from sagent.tools.types import (
 
 if TYPE_CHECKING:
     from asyncio.subprocess import Process
-    from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
     from treekle import PlainTree
 
@@ -172,6 +174,43 @@ def test_a_person_who_is_not_the_session_s_user_is_named_as_an_agent_is() -> Non
     ]
 
 
+@pytest.mark.asyncio
+async def test_a_split_call_answers_its_first_part_and_tells_the_rest() -> None:
+    """Bash's rewrite splits one call into several; the CLI holds the one it made."""
+    made = ToolCall(call_id="c1", name="Bash", arguments={"command": "ls a; ls b"})
+    seen = _seen(AssistantMessage(content="ok"), made)
+    parts = (
+        ToolCall(call_id="c1", name="List", arguments={"path": "a"}),
+        ToolCall(call_id="c1_1", name="List", arguments={"path": "b"}),
+    )
+    first, rest = _result("c1"), replace(_result("c1_1"), stdout=("b1",))
+    records = (*_HELLO, AssistantMessage(content="ok"), *parts, first, rest)
+
+    assert unseen(records, seen=seen) == [first, rest]
+    answered = Mock()
+    notes = answer_held((first, rest), held=seen.held, mount=Mock(answer=answered))
+    answered.assert_called_once_with([(made, first)])
+    assert notes == (rest,)
+    assert prompt_line(rest, cli="x") == "c1_1 returned: b1"
+    # Parts the CLI never made, with none of its own, are no reply of its.
+    assert (
+        unseen((*_HELLO, AssistantMessage(content="ok"), parts[1]), seen=seen) is None
+    )
+
+
+@pytest.mark.parametrize("held", [True, False], ids=["held", "idle"])
+def test_a_late_result_of_a_call_no_longer_held_is_told_not_restarted(
+    *,
+    held: bool,
+) -> None:
+    """A detached call's news or result arrives after the CLI was answered for it."""
+    seen = _seen(AssistantMessage(content="ok"), *((_CALL,) if held else ()))
+    late = replace(_result("c0"), stdout=("finished",))
+    now = (_result("c1"),) if held else (UserMessage(content="next"),)
+    assert unseen((*seen.records, late, *now), seen=seen) == [late, *now]
+    assert unseen((*seen.records, late), seen=seen) == (None if held else [late])
+
+
 def test_a_history_it_never_said_cannot_continue() -> None:
     seen = _seen(AssistantMessage(content="one"))
     records = (
@@ -204,9 +243,19 @@ def _result(call_id: str) -> ToolMessage:
         ((_result("wrong"),), False),
         ((), False),
         ((_result("c1"), _result("c1")), False),
-        ((_result("c1"), UserMessage(content="and this")), False),
+        # A late result the request tells as user text, or a message, waits too.
+        ((_result("c1"), UserMessage(content="and this")), True),
+        ((_result("c1"), AssistantMessage(content="put in")), False),
     ],
-    ids=["exact", "notes", "wrong-call", "missing", "duplicate", "new-message"],
+    ids=[
+        "exact",
+        "notes",
+        "wrong-call",
+        "missing",
+        "duplicate",
+        "new-message",
+        "new-reply",
+    ],
 )
 def test_a_held_turn_accepts_only_its_exact_results_and_notes(
     additions: tuple[SessionRecord, ...],
@@ -314,39 +363,64 @@ async def test_a_cli_continues_every_request_a_real_agent_sends(
     assert continued == [True, True, True]
 
 
-@pytest.mark.asyncio
-async def test_answer_held_answers_each_result_in_record_order() -> None:
+def test_answer_held_answers_each_result_in_record_order() -> None:
     first = ToolCall(call_id="c1", name="Echo")
     second = ToolCall(call_id="c2", name="Echo")
-    answered = AsyncMock()
-    notes = await answer_held(
+    answered = Mock()
+    notes = answer_held(
         (
             SystemMessage(content="note"),
             _result("c2"),
             SessionContext(cwd=Path("/work")),
             _result("c1"),
+            UserMessage(content="also"),
+            AssistantMessage(content="never told"),
         ),
         held=(first, second),
         mount=Mock(answer=answered),
-        cli="agy",
     )
-    assert notes == (SystemMessage(content="note"), SessionContext(cwd=Path("/work")))
-    assert answered.await_args_list == [
-        call(second, _result("c2")),
-        call(first, _result("c1")),
-    ]
+    assert notes == (
+        SystemMessage(content="note"),
+        SessionContext(cwd=Path("/work")),
+        UserMessage(content="also"),
+    )
+    answered.assert_called_once_with([(second, _result("c2")), (first, _result("c1"))])
 
 
 @pytest.mark.asyncio
-async def test_answer_held_refuses_to_replay_a_call_no_longer_waiting() -> None:
-    held = ToolCall(call_id="c1", name="Echo")
-    with pytest.raises(RuntimeError, match="refusing to replay"):
-        await answer_held(
-            (_result("c1"),),
-            held=(held,),
-            mount=Mock(answer=AsyncMock(side_effect=TimeoutError)),
-            cli="kiro-cli",
+async def test_answer_held_answers_a_cli_that_sends_its_calls_one_at_a_time() -> None:
+    # Claude sends a reply's calls in call order, each once the one before is
+    # answered, while the runtime records results in the order they finish.
+    mount = McpMount("http://127.0.0.1:9/token")
+    calls = tuple(
+        ToolCall(call_id=f"c{n}", name="Echo", arguments={"text": f"{n}"})
+        for n in range(3)
+    )
+
+    async def one_at_a_time() -> list[str]:
+        replies = [
+            await mount.hold("Echo", arguments=dict(made.arguments)) for made in calls
+        ]
+        return [
+            block.text
+            for reply in replies
+            for block in reply.content
+            if isinstance(block, mcp_types.TextContent)
+        ]
+
+    cli = asyncio.create_task(one_at_a_time())
+    finished = tuple(
+        ToolMessage(
+            call_id=call_id,
+            state="done",
+            stdout=(call_id,),
+            result=UncategorizedToolResult(),
         )
+        for call_id in ("c2", "c0", "c1")
+    )
+    answer_held(finished, held=calls, mount=mount)
+    async with asyncio.timeout(1.0):
+        assert await cli == ["c0", "c1", "c2"]
 
 
 def test_a_cli_counts_each_turn_it_finishes() -> None:
@@ -430,29 +504,34 @@ async def test_conversation_reads_objects_warnings_and_eof() -> None:
     stdout = asyncio.StreamReader()
     session = _conversation(stdout)
     stdout.feed_data(b'warning\n{"x": 1}\n')
-    assert await session._next(Mock()) == {}
-    assert await session._next(Mock()) == {"x": 1}
+    assert await session._next() == {}
+    assert await session._next() == {"x": 1}
     stdout.feed_eof()
     with pytest.raises(DisconnectedError, match="fake stdout closed"):
-        await session._next(Mock())
+        await session._next()
 
 
 @pytest.mark.asyncio
-async def test_conversation_takes_a_call_and_closes_both_waiters() -> None:
-    session = _conversation()
-    call = ToolCall(call_id="c1", name="Echo")
-    called = AsyncMock(return_value=call)
-    session._expecting = True
-    assert await session._next(Mock(called=called)) is call
-    assert session._call is None
-    assert not session._expecting
-
-    session._call = asyncio.ensure_future(_pending_call())
-    tasks: list[Awaitable[object]] = [
-        task for task in (session._line, session._call) if task is not None
-    ]
+async def test_a_line_whose_read_was_waited_on_elsewhere_is_read_once() -> None:
+    stdout = asyncio.StreamReader()
+    session = _conversation(stdout)
+    line = session._reading()
+    assert session._reading() is line
+    stdout.feed_data(b'{"x": 1}\n')
+    async with asyncio.timeout(1.0):
+        _ = await asyncio.wait({line})
+        assert await session._next() == {"x": 1}
+    assert session._line is None
     session.close()
-    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_closing_a_conversation_stops_its_read() -> None:
+    session = _conversation()
+    line = session._reading()
+    session.close()
+    with pytest.raises(asyncio.CancelledError):
+        await line
 
 
 @pytest.mark.asyncio
@@ -463,7 +542,7 @@ async def test_conversation_quiet_is_a_disconnect(
     waited = AsyncMock(return_value=(set(), set()))
     monkeypatch.setattr(asyncio, "wait", waited)
     with pytest.raises(DisconnectedError, match="fake went quiet"):
-        await session._next(Mock())
+        await session._next()
 
 
 @pytest.mark.asyncio
@@ -620,11 +699,6 @@ async def test_model_retires_a_session_at_its_limits(
     assert model._worn(session) is expected
 
 
-async def _pending_call() -> ToolCall:
-    await asyncio.Event().wait()
-    raise AssertionError("unreachable")
-
-
 def _conversation(stdout: asyncio.StreamReader | None = None) -> _ProcessConversation:
     return _ProcessConversation(
         Mock(stdout=stdout or asyncio.StreamReader(), returncode=0),
@@ -724,8 +798,8 @@ class _Mount:
     async def called(self) -> ToolCall:
         raise AssertionError("not used")
 
-    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
-        self.answered.append((call, result))
+    def answer(self, answers: Sequence[tuple[ToolCall, ToolMessage]]) -> None:
+        self.answered.extend(answers)
 
     def cancel(self) -> None:
         self.cancelled += 1
