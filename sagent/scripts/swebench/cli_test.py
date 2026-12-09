@@ -560,6 +560,30 @@ def test_a_run_ended_by_a_rate_limit_is_held_then_tried_afresh(
     ]
 
 
+def test_an_agy_run_ended_on_its_quota_is_held_then_tried_afresh(
+    tmp_path: Path,
+    clock: _Clock,
+) -> None:
+    """Agy prints its quota error as text before its result, not as an event."""
+    quota = (
+        'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota'
+        ' reached. Resets in 4h8m33s.","status":"RESOURCE_EXHAUSTED",'
+        '"error_code":429,"code_kind":"http","retryable":true}\n'
+        + json_dumps({"event": "result", "result": {"status": "ERROR"}})
+        + "\n"
+    )
+    done = json_dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n"
+    # Agy exits 3 when its quota runs out.
+    git = _Git(attempts=[(3, quota)], code=0, printed=done)
+
+    assert _solve(tmp_path, git, agent="agy", hold_sec=900.0) == 1
+
+    assert clock.now == 900.0
+    logs = tmp_path / "out" / "agy" / "logs"
+    assert (logs / "o__r-1" / "stdout.txt").read_text() == done
+    assert (logs / "o__r-1.attempt-1" / "stdout.txt").read_text() == quota
+
+
 def test_a_held_agent_waits_out_its_hold_before_the_next_try(
     tmp_path: Path,
     clock: _Clock,
@@ -635,8 +659,21 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     return fake
 
 
+@pytest.mark.parametrize(
+    "where",
+    [
+        "logs/kimi-code.log",
+        # Kimi Code 2.9.0 logs each session's model calls in that session's own log.
+        (
+            "sessions/wd_o__r-1_c72f667ff45a/"
+            "session_1f93bed3-9b19-4524-9f37-434b6a193d17/logs/kimi-code.log"
+        ),
+    ],
+    ids=["home-log", "session-log"],
+)
 def test_a_kimi_run_ended_on_its_quota_is_read_from_kimi_s_own_log(
     tmp_path: Path,
+    where: str,
 ) -> None:
     """Kimi prints only that its turn failed; its own log says the quota ran out."""
     git = _Git(code=0)
@@ -655,9 +692,12 @@ def test_a_kimi_run_ended_on_its_quota_is_read_from_kimi_s_own_log(
         if calls[0] > 1:
             return git(argv, cwd, stdin, timeout_sec, output)
         assert output is not None
-        kimi_log = output.parent / ".kimi-code" / "logs" / "kimi-code.log"
+        kimi_log = output.parent / ".kimi-code" / where
         kimi_log.parent.mkdir(parents=True)
-        _ = kimi_log.write_text("WARN errorName=quota_exhausted statusCode=429\n")
+        _ = kimi_log.write_text(
+            "2026-12-09T20:53:44.545Z WARN  llm request failed  turnStep=0.1"
+            " errorName=quota_exhausted statusCode=429\n",
+        )
         _ = output.write_text("error: failed to run prompt\n")
         return 1
 

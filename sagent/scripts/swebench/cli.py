@@ -1383,14 +1383,15 @@ def _confined(
 
 
 # Kimi prints only that its turn failed, and Kiro retries a 429 silently for minutes;
-# each CLI's own log, under the HOME or home it was given, names the 429.
+# each CLI's own log, under the HOME or home it was given, names the 429. Kimi logs
+# in its home and, since 2.9.0, each session's model calls in that session's log.
 def _limited(log: Path) -> bool:
     """Return whether the run logged in ``log`` met its account's rate limit or quota."""
     return any(
         marker in p.read_bytes()
         for p in (
             log / "stdout.txt",
-            log / ".kimi-code" / "logs" / "kimi-code.log",
+            *log.glob(".kimi-code/**/kimi-code.log"),
             *log.glob(".kiro/logs/*/kiro.log"),
         )
         if p.exists()
@@ -1400,6 +1401,7 @@ def _limited(log: Path) -> bool:
             b'statusCode\\":429',
             b"ThrottlingException",
             b"THROTTLING",
+            b"RESOURCE_EXHAUSTED",
         )
     )
 
