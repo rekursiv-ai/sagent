@@ -605,6 +605,26 @@ def test_another_system_prompt_cannot_reuse_the_conversation() -> None:
     )
 
 
+def test_agy_goes_on_with_a_call_the_runtime_stamped() -> None:
+    """The runtime stamps each call it records; the agy that made it still holds it."""
+    agy = cli._Agy(
+        Mock(),
+        home=Path("/nowhere"),
+        started_with=("A",),
+        quiet_sec=GoogleCLIModel.quiet_sec,
+    )
+    called = ToolCall(call_id="c1", name="Echo", arguments={"text": "x"})
+    agy.saw(
+        _HELLO,
+        response=Response(records=(called,), stop_reason="tool_use"),
+        context_tokens=0,
+    )
+    result = ToolMessage(call_id="c1", state="done", result=UncategorizedToolResult())
+    recorded = replace(called, timestamp=datetime(2026, 12, 9, tzinfo=UTC))
+
+    assert agy.unseen((*_HELLO, recorded, result), started_with=("A",)) == [result]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("line", ["warning: not json", "[1]"])
 async def test_non_object_lines_are_passed_over(

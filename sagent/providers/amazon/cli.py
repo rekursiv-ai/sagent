@@ -282,6 +282,9 @@ class KiroCLIModel(ConversationModel[KiroCLI]):
             "USERPROFILE": str(home),
             "KIRO_HOME": str(home / ".kiro"),
             "KIRO_RUNTIME_DIR": str(cache_dir() / "kiro-cli"),
+            # Else each session's first prompt also asks a second model, Kiro's
+            # "simple-task", for the session's title (kiro-cli 3.10.0).
+            "KIRO_DISABLE_SESSION_TITLE_LLM": "true",
             **relocated_base_dir_variables(home),
         }
         pool = self.provider.resources.process_pool("kiro-cli")
