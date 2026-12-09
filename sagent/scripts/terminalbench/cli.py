@@ -1,11 +1,12 @@
 r"""Run Terminal-Bench tasks in a rootless sandbox, without Harbor or Docker.
 
 Docker only packs each task's images into squashfs files (``build``, once per
-task, where Docker runs); every trial then runs in a user-namespace sandbox
-over them (``sandbox`` says how: nsenter with many users mapped where the host
-allows it, else bubblewrap). The agent is root in the task's image with the
-task's network; the verifier runs as Harbor's separate-verifier mode runs it.
-Rerunning a command resumes it: a solved or graded trial is not run again.
+task, where Docker runs); every trial then runs its task's services in
+user-namespace sandboxes over them (``sandbox`` says how; the host needs
+newuidmap, a subuid range and pasta). The agent is root in the task's image
+with the task's network; the verifier runs as Harbor's separate-verifier mode
+runs it. Rerunning a command resumes it: a solved or graded trial is not run
+again.
 
 Usage, to benchmark a sagent setup:
   1. Write the setup as TOML; ``swarm.toml`` beside this file is a sample.
@@ -28,8 +29,7 @@ The images must be on the host first: ``build`` packs them where Docker runs,
 
 Agents: oracle (the task's solution/), sagent (a wheel, on --config's setup or
 --model and --effort), and, experimental and not yet gated, dsh and kiro
-(installed per trial). The gated path is sagent under the nsenter launcher;
-the bwrap launcher is experimental too. Keys come from
+(installed per trial). Keys come from
 <VENDOR>_API_KEY or config_dir()/rekursiv-ai/secrets/<vendor>. Trials go to
 --out/<suite>/<setup>/<task>/<n>/; see ``trial`` for what each holds, sagent's
 journal included (``logs/agent/session.jsonl``).
@@ -59,10 +59,11 @@ from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench.cli import Usage, usage
 from sagent.scripts.terminalbench import agents
 from sagent.scripts.terminalbench.image import build, image_files
+from sagent.scripts.terminalbench.pod import Host
 from sagent.scripts.terminalbench.process import Command, run
-from sagent.scripts.terminalbench.sandbox import launcher
+from sagent.scripts.terminalbench.sandbox import check_host
 from sagent.scripts.terminalbench.task import tasks
-from sagent.scripts.terminalbench.trial import Host, grade, graded, solve, solved
+from sagent.scripts.terminalbench.trial import grade, graded, solve, solved
 
 
 if TYPE_CHECKING:
@@ -127,9 +128,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if flags.command == "distribute":
         distribute(chosen, root=flags.images, node=flags.node, run=run)
         return 0
-    host = Host(images=flags.images, using=launcher(), run=run, nice=flags.nice)
+    host = Host(images=flags.images, run=run, nice=flags.nice)
     picked = [t for t in chosen for _ in range(flags.trials)]
     trials = [out / t.name / str(i) for t in chosen for i in range(flags.trials)]
+    if flags.command != "report":
+        check_host()
     if flags.command in {"run", "solve"}:
         # The reference solution gets its task's own time, as Harbor's oracle does.
         cap_sec = float("inf") if flags.agent == "oracle" else flags.agent_timeout_sec
@@ -178,8 +181,8 @@ def distribute(
     files = [
         path
         for task in chosen
-        for side in ("environment", "verifier")
-        for path in image_files(task, side, root=root)
+        for name in [*(s.name for s in task.services), "verifier"]
+        for path in image_files(task, name, root=root)
     ] + [task.root.parent for task in chosen]
     free = root / ".free"
     query = f"mkdir -p {root} && df -B1 --output=avail {root} | tail -1"

@@ -79,7 +79,13 @@ def test_oracle_lays_a_copy_of_the_solution_over_the_image(tmp_path: Path) -> No
     assert agent.run == (
         "chmod +x /solution/solve.sh; /solution/solve.sh > /logs/agent/oracle.txt 2>&1"
     )
-    assert (agent.setup, dict(agent.env), agent.binds) == ("", {}, ())
+    # Harbor's oracle gets no stdin; the task there reads to ffmpeg as keystrokes.
+    assert (agent.name, agent.reads_task) == ("oracle", False)
+    assert (agent.setup, dict(agent.env), agent.binds) == (
+        "",
+        {"DEBIAN_FRONTEND": "noninteractive"},
+        (),
+    )
 
 
 def test_sagent_runs_the_venv_headless_with_its_key(
@@ -99,7 +105,7 @@ def test_sagent_runs_the_venv_headless_with_its_key(
         binds={"/home/dan/swarm": "/opt/swarm"},
     )
     agent = sagent(config, venv=venv)
-    assert agent.name == "sagent"
+    assert (agent.name, agent.reads_task) == ("sagent", True)
     assert shlex.split(agent.run) == [
         "exec",
         f"{venv}/bin/sagent",
@@ -182,7 +188,7 @@ def test_cli_installs_in_setup_and_runs_headless(
 ) -> None:
     monkeypatch.setenv(vendor, "k")
     agent = cli(name, model="m1", effort="low")
-    assert agent.name == name
+    assert (agent.name, agent.reads_task) == (name, True)
     assert installs in agent.setup
     assert agent.setup.startswith("set -e; if command -v apt-get")
     assert runs in agent.run
