@@ -156,6 +156,7 @@ class StreamReader:
         self._usage: dict[str, object] = {}
         self._finish = ""  # pragma: no mutate[truthiness] -- Only truth is read.
         self._refusals: list[str] = []
+        self._model = ""
 
     def feed(self, event: Mapping[str, object]) -> tuple[TextChunk, ...]:
         """Take one event and return the text and reasoning it adds.
@@ -173,6 +174,7 @@ class StreamReader:
         # A chunk may carry ``"error": null``; only a value there is an error.
         if event.get("error") is not None or event.get("object") == "error":
             raise wire.to_exception(0, body=event)
+        self._model = str(event.get("model") or "") or self._model
         # Most chunks carry ``"usage": null``; the last carries the counts.
         if usage := _object(event.get("usage")) or _object(
             _object(event.get("x_groq")).get("usage"),
@@ -280,6 +282,7 @@ class StreamReader:
             stop_details=("".join(self._refusals) or self._finish)
             if stop_reason == "refusal"
             else "",
+            model=self._model,
         )
 
     def _reasoning(self, delta: Mapping[str, object]) -> None:

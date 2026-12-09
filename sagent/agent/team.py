@@ -122,8 +122,9 @@ class ChildSpec:
     journal: str
     """The child's own journal, which a restart resumes."""
 
-    tools: tuple[str, ...]
-    """Its parent's tools it was given, by name."""
+    tools: tuple[str, ...] | None = None
+    """The parent's tools its spawn named; ``None`` for whatever its parent has when
+    it starts, as a session moved to another host gives its parent other tools."""
 
     max_rounds: int | None = None
     max_depth: int | None = None
@@ -765,10 +766,13 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             return
         # What it asked is not owed: it was never received.
         self._owed.get(recipient, {}).pop(sender, None)
+        # Without ``due_after``, a busy sender can lose its only failure notice.
+        # ``ModelIdle`` holds it until the model finishes its turn.
         member.agent.runtime.push(
             SystemMessage(
                 content=f"Your message to {recipient} was not delivered: {why}",
                 subtype="nudge",
+                due_after=ModelIdle,
             ),
         )
 
@@ -1182,7 +1186,7 @@ def _payload(spec: ChildSpec) -> dict[str, PlainTree]:
     return {
         "label": spec.label,
         "journal": spec.journal,
-        "tools": list(spec.tools),
+        **({"tools": list(spec.tools)} if spec.tools is not None else {}),
         "max_rounds": spec.max_rounds,
         "max_depth": spec.max_depth,
     }

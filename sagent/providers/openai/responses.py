@@ -27,7 +27,7 @@ from sagent.journal.types import (
     ToolCall,
     ToolMessage,
 )
-from sagent.model.cost import TokenCount
+from sagent.model.cost import CREDIT_USD, TokenCost, TokenCount
 from sagent.model.exceptions import DisconnectedError
 from sagent.model.types import CallChunk, Response, TextChunk
 from sagent.providers.openai import wire
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
     from sagent.journal.types import Attachment, SessionRecord
     from sagent.model.capability import ModelCapability, ModelLimits, ModelSettings
-    from sagent.model.cost import ServiceTier, TokenCost
+    from sagent.model.cost import ServiceTier
     from sagent.model.types import Request
     from sagent.tools.types import Tool
 
@@ -188,7 +188,9 @@ class StreamReader:
         if final is None:
             raise DisconnectedError("The reply ended before it was finished.")
         records = tuple(record for _, record in sorted(self._records.items()))
-        tokens = _tokens(_object(final.get("usage")))
+        usage = _object(final.get("usage"))
+        tokens = _tokens(usage)
+        credits = _credits(usage)
         reason = str(_object(final.get("incomplete_details")).get("reason") or "")
         stop_details = ""
         if self._refusals or reason == "content_filter":
@@ -203,10 +205,14 @@ class StreamReader:
         return Response(
             records=records,
             tokens=tokens,
-            spend=self._spend(tokens, reported=final.get("service_tier")),
+            spend=self._spend(tokens, reported=final.get("service_tier"))
+            + TokenCost(request=(credits or 0.0) * CREDIT_USD),
             stop_reason=stop_reason,
             summary=immutable(self._summary),
             stop_details=stop_details,
+            model=from_plain(final.get("model"), str, default=""),
+            unreported=_unreported(usage),
+            credits=credits,
         )
 
     def _done(self, index: int, *, item: Mapping[str, object]) -> None:
@@ -399,11 +405,48 @@ def _allowed(tools: Sequence[Tool], *, allowed: frozenset[str]) -> object:
     }
 
 
+def _credits(usage: Mapping[str, object]) -> float | None:
+    """Return the vendor's credit charge, ``kiro:credits.value``, when it names one."""
+    named = _object(usage.get("kiro:credits"))
+    value = named.get("value")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _unreported(usage: Mapping[str, object]) -> tuple[str, ...]:
+    """Return the token meters absent from a Responses usage object."""
+    details = _object(
+        usage.get("input_tokens_details") or usage.get("input_token_details"),
+    )
+    reported = (
+        ("request", "input_tokens" in usage),
+        ("response", "output_tokens" in usage),
+        (
+            "cache_write",
+            bool(details.keys() & {"cache_write_tokens", "cache_creation"}),
+        ),
+        ("cache_write_1h", False),
+        ("cache_read", bool(details.keys() & {"cached_tokens", "cache_read"})),
+    )
+    return tuple(name for name, present in reported if not present)
+
+
 def _tokens(usage: Mapping[str, object]) -> TokenCount:
     """Return the reply's usage, its cached prompt split from the uncached."""
-    details = _object(usage.get("input_tokens_details"))
-    read = from_plain(details.get("cached_tokens"), int, default=0)
-    written = from_plain(details.get("cache_write_tokens"), int, default=0)
+    details = _object(
+        usage.get("input_tokens_details") or usage.get("input_token_details"),
+    )
+    read = from_plain(
+        details.get("cached_tokens"),
+        int,
+        default=from_plain(details.get("cache_read"), int, default=0),
+    )
+    written = from_plain(
+        details.get("cache_write_tokens"),
+        int,
+        default=from_plain(details.get("cache_creation"), int, default=0),
+    )
     prompt = from_plain(usage.get("input_tokens"), int, default=0)
     return TokenCount(
         request=max(prompt - read - written, 0),

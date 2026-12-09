@@ -284,7 +284,7 @@ def to_exception(
     if nested := _object(fields.get("error")):
         fields = nested
     code = str(fields.get("code") or "")
-    kind = str(fields.get("type") or "")
+    kind = str(fields.get("type") or fields.get("__type") or "").rpartition("#")[-1]
     text = str(fields.get("message") or body)
     lower = text.lower()
     if _too_large(status, lower=lower):
@@ -317,6 +317,8 @@ def to_exception(
         "rate_limit_error",
         "rate_limit_exceeded",
         "usage_limit_reached",
+        "ThrottlingException",
+        "TooManyRequestsException",
     }:
         return RateLimitedError(
             text,

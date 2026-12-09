@@ -166,6 +166,18 @@ class Response:
     stop_details: str = ""
     """What the vendor said of the stop, such as a refusal's category and explanation."""
 
+    model: str = ""
+    """The model the server says served the reply where the reader captures it;
+    ``""`` when unavailable. The model asked for may differ: a router picks its own."""
+
+    unreported: tuple[str, ...] = ()
+    """The ``tokens`` meters the provider did not report, as ``TokenCount`` names
+    them; each reads ``0`` in ``tokens`` but is unknown, not measured."""
+
+    credits: float | None = None
+    """The vendor's credit charge for the reply, where it bills credits instead of
+    tokens (Kiro); ``None`` when it named none."""
+
     measurement: RequestMeasurement | None = field(default=None, compare=False)
     """The exact request's measured prompt, captured by the caller before streaming."""
 

@@ -167,8 +167,8 @@ class Agent(AsyncResource):
       environment: Whether the model is told where it runs: its directory, the
         git state, platform and shell. Off for an agent serving people the
         host's details are not for.
-      account: The named login ``model``'s provider signs in as; ``None`` for
-        its default. Whoever switches the model keeps it current.
+      account: The named account ``model``'s provider uses; ``None`` for its
+        default. Whoever switches the model keeps it current.
       user: Whose session it is, which the model is told: a person's message
         that names no sender is theirs. ``None`` tells the model no name.
 
@@ -1270,18 +1270,31 @@ def _journaled(entries: Iterable[types.ModelContextEvent]) -> list[SessionRecord
             continue
         records.extend(entry.records)
         tokens, spend = entry.tokens, entry.spend
+        meters: dict[str, PlainTree] = {
+            "request": tokens.request,
+            "response": tokens.response,
+            "cache_write": tokens.cache_write,
+            "cache_write_1h": tokens.cache_write_1h,
+            "cache_read": tokens.cache_read,
+        }
         records.append(
             TokenUsage(
                 timestamp=now_timestamp(),
                 info={
-                    "request": tokens.request,
-                    "response": tokens.response,
-                    "cache_write": tokens.cache_write,
-                    "cache_write_1h": tokens.cache_write_1h,
-                    "cache_read": tokens.cache_read,
+                    # A meter no provider reported is left out: a zero would read
+                    # as measured, and corrupt a cost or a cache-hit rate.
+                    **{k: v for k, v in meters.items() if k not in entry.unreported},
+                    **(
+                        {"unreported": list(entry.unreported)}
+                        if entry.unreported
+                        else {}
+                    ),
                     "spend_usd": spend.total,
+                    **({"credits": entry.credits} if entry.credits is not None else {}),
                     "stop_reason": entry.stop_reason,
                     "stop_details": entry.stop_details,
+                    # Left out when unavailable: ``""`` would read as known.
+                    **({"model": entry.model} if entry.model else {}),
                 },
                 measurement=entry.measurement,
             ),
@@ -1398,6 +1411,9 @@ def _response(
         spend=TokenCost(request=from_plain(info.get("spend_usd"), float, default=0.0)),
         stop_reason=from_plain(info.get("stop_reason"), str, default=""),
         stop_details=from_plain(info.get("stop_details"), str, default=""),
+        model=from_plain(info.get("model"), str, default=""),
+        unreported=from_plain(info.get("unreported"), tuple[str, ...], default=()),
+        credits=from_plain(info.get("credits"), float, default=None),
         measurement=usage.measurement if usage is not None else None,
     )
 

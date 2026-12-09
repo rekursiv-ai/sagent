@@ -37,9 +37,12 @@ from sagent.model.cost import TokenCount
 from sagent.model.scripted import ScriptedProvider, reply
 from sagent.model.token_accounting import (
     TokenAccounting,
+    _encoded,
     _prefix,
+    _tools,
     bound,
     digest,
+    request_chars,
     stamped,
 )
 from sagent.model.types import Request, Response
@@ -273,6 +276,7 @@ async def test_runtime_persists_measurements_and_resumes_across_windows(
         (Thinking(content="x" * 40), 10),
         (Thinking(summary="x" * 40), 10),
         (Thinking(encrypted="x" * 40), 10),
+        (ContextCompaction(summary="x" * 40), 10),
         (TokenUsage(), 0),
         (
             UserMessage(
@@ -692,6 +696,65 @@ def test_a_changed_system_prompt_or_tool_strips_it() -> None:
         _request(context, tool=_Echo(schema={"type": "string"})),
     ):
         assert _thinking(bound(request)) == []
+
+
+def test_a_request_is_sized_as_sent_without_the_thinking_it_strips() -> None:
+    """A prune before signed thinking strips it at send; counted, it compacted early."""
+    _, context = _turn()
+    pruned = _request([UserMessage(content="Summary."), *context[1:]])
+    model = ScriptedProvider()["scripted"]
+    accounting = TokenAccounting()
+    accounting.observe(
+        accounting.capture(bound(pruned), model=model),
+        tokens=TokenCount(request=500),
+    )
+
+    assert _thinking(pruned)
+    assert accounting.estimate_request(pruned, model=model) == 500
+
+
+def test_binding_a_bound_request_changes_nothing() -> None:
+    """A request is bound to be sent and again to be sized; the second keeps it whole."""
+    _, context = _turn()
+    rewritten = [UserMessage(content="Summary."), *context[1:]]
+    asked = bound(_request(rewritten))
+    later = stamped(asked, records=[Thinking(content="Now b.", encrypted="sig2")])
+    request = _request([*rewritten, *later, UserMessage(content="Go on.")])
+    model = ScriptedProvider()["scripted"]
+
+    once = bound(request)
+
+    assert [t.encrypted for t in _thinking(once)] == ["sig2"]
+    assert bound(once) == once
+    assert TokenAccounting().estimate_request(
+        once,
+        model=model,
+    ) == TokenAccounting().estimate_request(request, model=model)
+
+
+def test_the_characters_sent_leave_out_the_thinking_bound_strips() -> None:
+    _, context = _turn()
+    image = Attachment(mime_descriptor="image/png", data=b"x" * 4)
+    after = UserMessage(content="Now.", attachments=(image,))
+    kept = [*context, after]
+    pruned = [UserMessage(content="Summary."), *context[1:], after]
+    result = context[-1]
+    assert isinstance(result, ToolMessage)
+
+    assert request_chars(_request(kept)) == (
+        len("Be terse.")
+        + len(_encoded(_tools(_request([]))[0]))
+        + len("Read a.txt.")
+        + len("I should read it.")
+        + len("Echo")
+        + len('{"text":"a"}')
+        + len(result.text())
+        + len("Now.")
+        + len("eHh4eA==")
+    )
+    assert request_chars(_request(pruned)) == request_chars(_request(kept)) - (
+        len("Read a.txt.") - len("Summary.") + len("I should read it.")
+    )
 
 
 def test_openai_reasoning_is_left_to_its_vendor() -> None:

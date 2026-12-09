@@ -2031,7 +2031,9 @@ async def test_hosted_notes_use_the_cross_session_router(
 @pytest.mark.asyncio
 async def test_local_socket_rejects_a_shared_directory(tmp_path: Path) -> None:
     shared = tmp_path / "shared"
-    shared.mkdir(mode=0o755)
+    shared.mkdir()
+    # Not ``mkdir(mode=)``, which the umask narrows: under 077 it is owner-only.
+    shared.chmod(0o755)
     dirs = ServeDirs(secrets=tmp_path / "secrets", state=tmp_path / "state")
     with pytest.raises(PermissionError, match="owner-only"):
         await Server(dirs, listen=[], local_socket=shared / "daemon.sock").aopen()

@@ -27,17 +27,19 @@ import os
 
 from treekle import json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError, UnknownModelError
-from sagent.providers.keyring import stored_key
+from sagent.model.exceptions import DisconnectedError, UnknownModelError
 from sagent.providers.openai import chat, responses, token_count, wire
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, observed, retried
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.table import HasModels, ModelTable
 from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Iterator, Mapping
+
+    import ssl
 
     import httpx2
 
@@ -66,14 +68,14 @@ class Reader(Protocol):
         ...
 
 
-class OpenAICompatible(HasModels, AsyncResource):
+class OpenAICompatible(HasSavedKey, HasModels, AsyncResource):
     """Models of one OpenAI-compatible endpoint, over Chat Completions.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      api_key: The key; empty reads ``key_variable``.
+      api_key: The key; empty reads ``key_variable``, then the key saved.
       base_url: The endpoint; empty reads ``base_url_variable``, then ``url``.
       models: A caller's priced model catalog; ``None`` uses the shipped catalog.
 
@@ -81,9 +83,6 @@ class OpenAICompatible(HasModels, AsyncResource):
 
     url: ClassVar[str] = ""
     """The endpoint, up to and including its version (``.../v1``)."""
-
-    key_variable: ClassVar[str] = ""
-    """The environment variable holding the key; empty for an endpoint with none."""
 
     path: ClassVar[str] = "/chat/completions"
     """Where under ``url`` a reply is streamed from."""
@@ -108,6 +107,14 @@ class OpenAICompatible(HasModels, AsyncResource):
 
     temperature: ClassVar[float | None] = 1.0
     """The sampling temperature every request sends; ``None`` sends none."""
+
+    advised_wait_cap_sec: ClassVar[float | None] = None
+    """The longest wait to trust from this endpoint's rate limits, in seconds.
+
+    ``None`` trusts what the server advises. Set where its throttles were
+    measured to overstate their wait, so a shared hold ends when the account
+    serves again.
+    """
 
     def __init__(
         self,
@@ -137,6 +144,18 @@ class OpenAICompatible(HasModels, AsyncResource):
         return self._resources
 
     @property
+    def http(self) -> httpx2.AsyncClient:
+        """Return the shared client for this provider's TLS options."""
+        context = self.ssl_context()
+        if context is None or not isinstance(self.resources, SharedResources):
+            return self.resources.http
+        return self.resources.http_with_context(context)
+
+    def ssl_context(self) -> ssl.SSLContext | None:
+        """Return custom TLS options, or ``None`` for the shared default."""
+        return None
+
+    @property
     def usage(self) -> tuple[UsageWindow, ...]:
         """Return the account's rate-limit windows, as last reported."""
         return self._usage
@@ -152,14 +171,11 @@ class OpenAICompatible(HasModels, AsyncResource):
           key: As ``account_key`` makes it, for this API key and endpoint.
 
         """
+        del credentials
         endpoint = (
             self._base_url or os.environ.get(self.base_url_variable, "") or self.url
         )
-        key = (
-            self._api_key
-            or os.environ.get(self.key_variable)
-            or credentials.get(self.key_header, "").removeprefix(self.key_prefix)
-        )
+        key = self.api_key()
         return account_key(self.section, model=model, credential=f"{endpoint}\0{key}")
 
     def __getitem__(self, model: str) -> OpenAIModel:
@@ -183,6 +199,18 @@ class OpenAICompatible(HasModels, AsyncResource):
         """Return the endpoint to reach, up to and including its version."""
         return self._base_url or os.environ.get(self.base_url_variable, "") or self.url
 
+    def key_variable_name(self) -> str:
+        """Return the environment variable holding this account's key."""
+        return self.key_variable
+
+    def api_key(self) -> str:
+        """Return the key this account sends: its constructor's, environment's, or saved."""
+        return (
+            self._api_key
+            or os.environ.get(self.key_variable_name())
+            or self.saved_key()
+        )
+
     async def credentials(self) -> dict[str, str]:
         """Return the headers that authenticate a request.
 
@@ -190,18 +218,15 @@ class OpenAICompatible(HasModels, AsyncResource):
           headers: The bearer key; none for an endpoint that takes no key.
 
         Raises:
-          AuthError: The key variable is named but not set.
+          AuthError: The key variable is named, but neither set nor saved.
 
         """
-        key = (
-            self._api_key
-            or os.environ.get(self.key_variable)
-            or await stored_key(self.key_variable)
-        )
+        variable = self.key_variable_name()
+        key = self.api_key()
         if key:
             return {self.key_header: f"{self.key_prefix}{key}"}
-        if self.key_variable:
-            raise AuthError(f"{self.key_variable} is not set.")
+        if variable:
+            raise self._missing_key_error(f"{variable} is not set")
         return {}
 
     async def reauthenticate(self) -> bool:
@@ -296,8 +321,11 @@ class OpenAICompatible(HasModels, AsyncResource):
         # the account they name, and a login lent anew for each ask would lend twice.
         first = [await self.credentials()]
         gate, key = self.resources.gate, self.gate_key(model, credentials=first[0])
+        attempt_number = 0
 
         async def attempt() -> AsyncIterator[dict[str, object]]:
+            nonlocal attempt_number
+            attempt_number += 1
             async with (
                 self._reply(
                     self.path,
@@ -307,9 +335,15 @@ class OpenAICompatible(HasModels, AsyncResource):
                         "accept": "text/event-stream",  # pragma: no mutate -- HTTP ignores case.
                     },
                     credentials=first.pop() if first else None,
+                    attempt=attempt_number,
                 ) as response
             ):
-                await observed(gate, key, wire.rate_limits(response.headers))
+                await observed(
+                    gate,
+                    key,
+                    wire.rate_limits(response.headers),
+                    advise_cap_sec=self.advised_wait_cap_sec,
+                )
                 async for event in wire.events(response.aiter_lines()):
                     yield event
 
@@ -320,8 +354,37 @@ class OpenAICompatible(HasModels, AsyncResource):
             key=key,
             retries=retries,
             recheck_quota=recheck_quota,
+            advise_cap_sec=self.advised_wait_cap_sec,
         ):
             yield event
+
+    def outgoing(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+        headers: Mapping[str, str],
+        attempt: int = 1,
+    ) -> httpx2.Request:
+        """Return one POST ready for this provider's shared client.
+
+        Args:
+          url: Where the request goes.
+          body: The JSON posted.
+          headers: Credentials and other headers.
+          attempt: The one-based attempt number.
+
+        Returns:
+          request: The POST with the default JSON content type.
+
+        """
+        del attempt
+        return self.http.build_request(
+            "POST",
+            url,
+            content=json_dumps(body),
+            headers=headers,
+        )
 
     async def reply(
         self,
@@ -343,6 +406,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         body: Mapping[str, object],
         headers: Mapping[str, str],
         credentials: Mapping[str, str] | None = None,
+        attempt: int = 1,
     ) -> AsyncGenerator[httpx2.Response]:
         """Open the reply to ``body``, renewing the login once on a 401."""
         renewable = True
@@ -350,11 +414,21 @@ class OpenAICompatible(HasModels, AsyncResource):
             while True:
                 sent = await self.credentials() if credentials is None else credentials
                 credentials = None
-                async with self.resources.http.stream(
-                    "POST",
-                    f"{(await self.endpoint()).rstrip('/')}{path}",
-                    content=json_dumps(body),
-                    headers={**sent, **headers, "content-type": "application/json"},
+                url = f"{(await self.endpoint()).rstrip('/')}{path}"
+                async with contextlib.aclosing(
+                    await self.http.send(
+                        self.outgoing(
+                            url,
+                            body=body,
+                            headers={
+                                **sent,
+                                **headers,
+                                "content-type": "application/json",
+                            },
+                            attempt=attempt,
+                        ),
+                        stream=True,
+                    ),
                 ) as response:
                     self._usage = wire.rate_limits(response.headers) or self._usage
                     self.answered(headers, response.headers)

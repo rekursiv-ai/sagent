@@ -26,6 +26,7 @@ from sagent.providers.anthropic import cli
 _GOOD = reply("good")
 _BAD = reply("bad")
 _REFUSED = reply("No.", stop_reason="refusal", stop_details="cyber: Blocked.")
+_CUT = reply("still thinking", stop_reason="max_tokens")
 
 
 @dataclass(slots=True, kw_only=True)
@@ -50,8 +51,8 @@ def _good(response: Response) -> str | None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "first",
-    [_REFUSED, _BAD, OverloadedError("busy")],
-    ids=["refused", "unusable", "transient"],
+    [_REFUSED, _BAD, _CUT, OverloadedError("busy")],
+    ids=["refused", "unusable", "cut-off", "transient"],
 )
 async def test_a_failed_attempt_is_asked_again_and_a_later_answer_used(
     monkeypatch: pytest.MonkeyPatch,
@@ -122,6 +123,64 @@ async def test_a_refusal_after_other_failures_counts_only_the_refusals() -> None
 
 
 @pytest.mark.asyncio
+async def test_an_unusable_reply_cut_off_at_its_limit_shortens_the_next_ask() -> None:
+    """A reply stopped at the window had too little room; a shorter ask leaves more."""
+    shortened: list[int] = []
+    ask = _Ask(outcomes=(_CUT, _GOOD))
+
+    assert (
+        await usable(
+            ask,
+            read=_good,
+            attempts=3,
+            what="summary",
+            shorten=lambda: shortened.append(ask.calls),
+        )
+        == "read"
+    )
+    assert shortened == [1]
+    assert ask.calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", [_BAD, _REFUSED], ids=["ended", "refused"])
+async def test_a_reply_not_cut_off_is_asked_again_unshortened(first: Response) -> None:
+    shortened: list[int] = []
+    ask = _Ask(outcomes=(first, _GOOD))
+
+    assert (
+        await usable(
+            ask,
+            read=_good,
+            attempts=3,
+            what="summary",
+            shorten=lambda: shortened.append(ask.calls),
+        )
+        == "read"
+    )
+    assert shortened == []
+    assert ask.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_reply_with_nothing_shorter_is_asked_again_unchanged() -> None:
+    """Thinking varies between tries, so the same ask may finish the next time."""
+    ask = _Ask(outcomes=(_CUT, _GOOD))
+
+    assert (
+        await usable(
+            ask,
+            read=_good,
+            attempts=3,
+            what="summary",
+            shorten=_nothing_shorter,
+        )
+        == "read"
+    )
+    assert ask.calls == 2
+
+
+@pytest.mark.asyncio
 async def test_a_refusal_with_no_reason_says_so() -> None:
     ask = _Ask(outcomes=(reply(stop_reason="refusal"),))
 
@@ -165,13 +224,23 @@ async def test_what_shortening_raises_ends_the_attempts() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_last_overflow_is_raised_without_shortening_for_no_next_attempt() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ("outcome", "error", "match"),
+    [
+        (ContextOverflowError("long"), ContextOverflowError, r"^long$"),
+        (_CUT, UnusableReplyError, r"^The last of 2 attempts returned no usable"),
+    ],
+    ids=["overflow", "cut-off"],
+)
+async def test_the_last_failure_is_raised_without_shortening_for_no_next_attempt(
+    outcome: Response | Exception,
+    error: type[Exception],
+    match: str,
+) -> None:
     shortened: list[int] = []
-    ask = _Ask(outcomes=[ContextOverflowError("long")] * 2)
+    ask = _Ask(outcomes=[outcome] * 2)
 
-    with pytest.raises(ContextOverflowError, match=r"^long$"):
+    with pytest.raises(error, match=match):
         _ = await usable(
             ask,
             read=_good,

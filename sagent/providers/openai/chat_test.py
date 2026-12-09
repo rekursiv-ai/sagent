@@ -482,6 +482,23 @@ def test_a_reply_with_no_usage_at_all_used_nothing() -> None:
     assert reader.response().tokens == TokenCount()
 
 
+def test_the_reply_names_the_model_the_server_says_served_it() -> None:
+    """A router may serve another model than asked; its chunks say which."""
+    reader = _reader()
+    reader.feed({"model": "qwen-plus-2026-11", **_chunk(content="o")})
+    # A chunk that names none leaves the one named standing.
+    reader.feed(_chunk("stop", content="k"))
+
+    assert reader.response().model == "qwen-plus-2026-11"
+
+
+def test_a_reply_whose_chunks_name_no_model_names_none() -> None:
+    reader = _reader()
+    reader.feed(_chunk("stop", content="ok"))
+
+    assert reader.response().model == ""
+
+
 def test_a_fragment_naming_no_index_is_the_first_call() -> None:
     reader = _reader()
     reader.feed(_chunk(tool_calls=[{"id": "c", "function": {"name": "Read"}}]))

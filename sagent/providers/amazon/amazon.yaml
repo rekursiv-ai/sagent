@@ -1,0 +1,55 @@
+sources:
+  model_card: https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+  kiro_models: https://kiro.dev/docs/models/available-models/
+  acp: https://kiro.dev/docs/cli/v3/acp-migration/
+
+roles:
+  default: ergo
+  best: ergo
+  everyday: ergo
+  utility: ergo
+
+# Limits and prices from the Bedrock model card (Global CRIS, standard tier);
+# Kiro bills its plan's credits, so these price what a key would have cost.
+reference:
+  thinking_effort_default: none
+  knowledge_cutoff: '2026-05-01'
+  limits:
+    max_request_tokens: 1_048_576
+    max_response_tokens: 131_072
+  # Kiro offers Ergo no effort level, so none is sent: kiro-cli 3.8.2 answers
+  # ``--effort medium`` with "[warn] failed to set effort 'medium': model
+  # 'amazon-ergo' offers no effort levels", and its session/new lists no effort
+  # option (/opt/scratch/artifacts/bench-wiring/acp-models/out.jsonl).
+  thinking:
+    effort: [none]
+    budget: [auto]
+    output: [none]
+
+models:
+# The id kiro-cli 3.8.2's session lists for Ergo in its ``model`` option.
+- model_id: ergo-1.0
+  wire_model_id: amazon-ergo
+  prices:
+  - service_tier: auto
+    request: 1.0
+    response: 3.0
+    cache_write: 0.0
+    cache_write_1h: 0.0
+    cache_read: 0.03
+
+providers:
+  kiro-cli:
+    sends: [thinking_effort]
+    manage_context_server_side: [true]
+    account_auth: true
+    # Measured on 3.8.2: Kiro abandoned a silent 150-second MCP call. Detach at
+    # 100 seconds instead, so its result reaches the same session without replay.
+    max_held_call_sec: 100.0
+  amazon: &amazon_api
+    sends: [thinking_effort]
+    manage_context_server_side: [false]
+    # Measured from Kiro's ListAvailableModels for amazon-ergo.
+    limits:
+      max_request_tokens: 1_000_000
+      max_response_tokens: 64_000

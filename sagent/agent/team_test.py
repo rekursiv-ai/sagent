@@ -2670,6 +2670,7 @@ def test_a_refused_send_is_the_team_s_note_to_its_sender_and_owed_nothing(
         SystemMessage(
             content=f"Your message to {recipient} was not delivered: {why}",
             subtype="nudge",
+            due_after=ModelIdle,
         )
         for recipient, why in (
             ("lead#412", "the server refused it"),

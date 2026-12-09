@@ -40,6 +40,7 @@ async def cli_sign_in(
     browser: bool,
     show: Callable[[str], object] = print,
     grace_sec: float,
+    tty: bool = False,
 ) -> None:
     """Run the CLI's sign-in, showing its address and passing it the user's code.
 
@@ -52,12 +53,24 @@ async def cli_sign_in(
       grace_sec: How long a failed CLI's last words are waited for after it
         exits; positive, for its output may still be unread. Bounded, for a
         browser it started may hold its pipes open past its exit.
+      tty: Hand the terminal to the CLI itself, for a sign-in whose own menu
+        chooses the identity. It draws its address and reads its answer directly,
+        so ``browser``, ``show`` and ``grace_sec`` do not apply.
 
     Raises:
       AuthError: The CLI exited non-zero; its last line says why.
       EOFError: Nothing was typed at the prompt.
 
     """
+    if tty:
+        # Inherited stdio: the CLI's menu needs a terminal, as ``kiro-cli``'s
+        # does; with pipes it silently picks Builder ID.
+        async with await Child.start(*argv, env=env) as child:
+            status = await child.exited()
+        if status:
+            name = Path(argv[0]).name
+            raise AuthError(f"{name} sign-in failed (exit {status}).")
+        return
     async with await Child.start(
         *argv,
         stdin=PIPE,

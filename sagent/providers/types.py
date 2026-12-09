@@ -152,7 +152,7 @@ class ModelCatalog(ProviderResources, Protocol):
 
     @property
     def account(self) -> str | None:
-        """Return the account providers sign in as; ``None`` for each one's default."""
+        """Return the account providers use; ``None`` for each one's default."""
         ...
 
     def __getitem__(self, provider: str) -> Provider:
@@ -168,11 +168,11 @@ class ModelCatalog(ProviderResources, Protocol):
         ...
 
     def signed_in(self, provider: str, *, account: str | None) -> Provider:
-        """Return ``provider`` signed in as ``account``, the catalog's own account kept."""
+        """Return ``provider`` using ``account``, the catalog's own account kept."""
         ...
 
     def use_account(self, account: str | None) -> None:
-        """Sign providers in as ``account`` from now on, offering the same names."""
+        """Use ``account`` from now on, offering the same providers and names."""
         ...
 
 

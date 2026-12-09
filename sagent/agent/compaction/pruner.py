@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from bisect import bisect
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import accumulate, takewhile
 from pathlib import PurePosixPath
@@ -53,6 +53,7 @@ from sagent.journal.types import (
     WriteResult,
     late_messages,
 )
+from sagent.model.token_accounting import bound
 from sagent.model.types import Response
 from sagent.runtime import types
 from sagent.runtime.context import prunable
@@ -195,8 +196,9 @@ class Pruner:
         """
         if not prunable(result, stub=self._agent.runtime.stubs.pruned):
             return ""
-        (tokens,) = sizes(self._agent.model, [result])
-        return f"[{tokens:,.0f} tok]"
+        # A result is sent whole. :func:`sizes` builds the request, which asks
+        # this footer of every result: sized there, it would recurse.
+        return f"[{_tokens(self._agent.model, result):,.0f} tok]"
 
     def pending(self) -> tuple[list[int], Saving | None, bool]:
         """Return what the queue drops, what that is worth, and whether it is due now.
@@ -228,8 +230,8 @@ class Pruner:
             if i > queued[0] and i in gone
         ]
         chosen = sorted({*queued, *riders})
-        tokens = sizes(model, context)
-        limit = limit_tokens(agent)
+        tokens = sizes(agent, context)
+        limit = limit_tokens(agent, prompt=sum(tokens))
         worth = saving(
             tokens,
             chosen,
@@ -296,7 +298,7 @@ class Pruner:
     ) -> str:
         """Return the note listing ``chosen``: each one's costs, then how to prune."""
         model = self._agent.model
-        tokens = sizes(model, context)
+        tokens = sizes(self._agent, context)
         prompt = sum(tokens)
         stub = len(self._agent.runtime.stubs.pruned) / (
             model.capability.approx_chars_per_token
@@ -357,8 +359,8 @@ class Pruner:
         policy = self._policy()
         if policy is None:
             return []
-        tokens = sizes(model, context)
-        limit = limit_tokens(self._agent)
+        tokens = sizes(self._agent, context)
+        limit = limit_tokens(self._agent, prompt=sum(tokens))
         pruned = self._agent.runtime.stubs.pruned
         stub = len(pruned) / model.capability.approx_chars_per_token
         priced = prices(model, prompt=int(sum(tokens)))
@@ -488,10 +490,34 @@ def eligible(
     ]
 
 
-def sizes(model: Model, context: Sequence[ModelContextEvent]) -> list[float]:
-    """Return each entry's size in tokens, estimated from its characters."""
-    per = model.capability.approx_chars_per_token
-    return [len(text(entry)) / per for entry in context]
+def sizes(agent: Agent, context: Sequence[ModelContextEvent]) -> list[float]:
+    """Return each entry's size in tokens as ``agent``'s next request sends it.
+
+    The request is ``agent``'s, its context ``context``, as :func:`bound` leaves
+    it. A model turn counts only the records that request sends: signed thinking
+    whose prefix changed, or that two turns merged as sent leave out, counts
+    nothing.
+
+    Args:
+      agent: Whose request.
+      context: The entries.
+
+    Returns:
+      sizes: ``s``, one per entry, estimated from its characters.
+
+    """
+    # ``sent`` holds each record it names, so no id in it names another object.
+    sent = bound(agent.runtime.request(context=context, max_response_tokens=0))
+    kept = {id(record) for record in sent.records}
+    return [
+        _tokens(
+            agent.model,
+            replace(entry, records=tuple(r for r in entry.records if id(r) in kept))
+            if isinstance(entry, Response)
+            else entry,
+        )
+        for entry in context
+    ]
 
 
 def superseded(context: Sequence[ModelContextEvent]) -> set[int]:
@@ -635,11 +661,12 @@ def expired(
     ]
 
 
-def limit_tokens(agent: Agent) -> float:
-    """Return the context size, in tokens, at which ``agent``'s session compacts.
+def limit_tokens(agent: Agent, *, prompt: float) -> float:
+    """Return the context size, as :func:`sizes` counts it, at which ``agent`` compacts.
 
     Args:
-      agent: Whose session; its compactor's trigger, else its model's window.
+      agent: Whose session; its compactor's room left, else its model's window.
+      prompt: ``P``, the context's size now, as :func:`sizes` counts it.
 
     Returns:
       limit: ``L``, as :func:`cut` takes it; infinite with no window.
@@ -647,7 +674,11 @@ def limit_tokens(agent: Agent) -> float:
     """
     compactor = agent.session.compactor
     if isinstance(compactor, SummaryCompactor):
-        return compactor.trigger_tokens()
+        # The context's characters leave out the system prompt, the tools, and each
+        # result's footer, and estimate what measurements count; the compactor counts
+        # the whole request. Its room left, added to the context's size, makes the
+        # context full when the compactor says so.
+        return prompt + compactor.headroom()
     limits = agent.model.capability.limits
     window = min(
         limits.max_request_tokens,
@@ -900,6 +931,11 @@ def saving(
             owed / (read * saved) if read * saved > 0 else math.inf,
         ),
     )
+
+
+def _tokens(model: Model, entry: ModelContextEvent) -> float:
+    """Return ``entry``'s size in tokens, estimated from its characters."""
+    return len(text(entry)) / model.capability.approx_chars_per_token
 
 
 # The terms :func:`expired` and :func:`saving` state, shared with the note that shows

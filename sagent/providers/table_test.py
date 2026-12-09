@@ -799,6 +799,7 @@ providers:
             cache_ttl_sec, manage_context_server_side]
     retries_internally: true
     keeps_user_turns_apart: true
+    max_held_call_sec: 100.0
     thinking: {effort: [none, low]}
     models:
       example-1.0: {account_auth: true}
@@ -821,6 +822,7 @@ providers:
     assert row.retries_internally
     assert row.account_auth
     assert row.keeps_user_turns_apart
+    assert row.max_held_call_sec == 100.0
     assert row.service_tier == {"auto", "default", "priority"}
     assert row.prices.window == 1000
     # A card applies to prompts past its threshold, up to the next card's.

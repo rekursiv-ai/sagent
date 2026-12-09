@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar, override
+from unittest.mock import Mock
+
+import ssl
+import time
 
 from treekle import ReadError, json_dumps, json_loads
 
@@ -30,7 +34,7 @@ from sagent.providers.openai.compat import (
 from sagent.providers.resources import SharedResources
 from sagent.providers.table import ModelTable
 from sagent.providers.testing import paused_backoff
-from sagent.providers.types import UsageWindow
+from sagent.providers.types import ProviderResources, UsageWindow
 
 
 if TYPE_CHECKING:
@@ -91,6 +95,32 @@ class _CredentialProbe(_Vendor):
     ) -> str:
         self.gate_key_calls.append((model, credentials))
         return "probe"
+
+
+class _Attempting(_Vendor):
+    """Record the attempt number each request carries."""
+
+    def __init__(self, *, resources: SharedResources) -> None:
+        super().__init__(resources=resources)
+        self.attempts: list[int] = []
+
+    @override
+    def outgoing(
+        self,
+        url: str,
+        *,
+        body: Mapping[str, object],
+        headers: Mapping[str, str],
+        attempt: int = 1,
+    ) -> httpx2.Request:
+        self.attempts.append(attempt)
+        return super().outgoing(url, body=body, headers=headers, attempt=attempt)
+
+
+class _Capped(_Vendor):
+    """A vendor whose throttles overstate their wait."""
+
+    advised_wait_cap_sec: ClassVar[float | None] = 60.0
 
 
 @pytest.fixture(autouse=True)
@@ -202,6 +232,49 @@ async def test_credentials_are_the_key_given_else_the_keys_variable(
 
 
 @pytest.mark.asyncio
+async def test_a_saved_key_signs_a_request_when_none_is_given_or_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _Vendor().save_key("sk-saved")
+    assert await _Vendor(api_key="sk-given").credentials() == {
+        "authorization": "Bearer sk-given",
+    }
+    assert await _Vendor().credentials() == {"authorization": "Bearer sk-vendor"}
+    monkeypatch.delenv("VENDOR_API_KEY")
+    server = _Server(replies=[_ok()])
+    async with _Served(server) as shared:
+        await _stream(_Vendor(resources=shared)["default"])
+    assert server.requests[0].headers["authorization"] == "Bearer sk-saved"
+    # The key sent paces the call, whether saved or given.
+    paced = _Vendor().gate_key("kimi-3.0", credentials={})
+    assert paced == _Vendor(api_key="sk-saved").gate_key("kimi-3.0", credentials={})
+    assert "sk-saved" not in paced
+
+
+@pytest.mark.asyncio
+async def test_a_missing_key_names_its_variable_and_how_to_save_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VENDOR_API_KEY")
+    with pytest.raises(AuthError) as missing:
+        await _Vendor(name="kimi-work").credentials()
+    assert str(missing.value) == (
+        "VENDOR_API_KEY is not set; set it, or run"
+        " `sagent login --provider moonshot` to save one."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_vendor_that_names_no_key_variable_saves_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_Vendor, "key_variable", "")
+    with pytest.raises(AuthError, match=r"^moonshot takes no API key\.$"):
+        await _Vendor().save_key("sk-a")
+    assert await _Vendor().credentials() == {}
+
+
+@pytest.mark.asyncio
 async def test_the_endpoint_is_the_base_url_given_else_the_vendors() -> None:
     assert await _Vendor().endpoint() == "https://api.vendor.test/v1"
     assert (
@@ -229,6 +302,32 @@ class _ResponsesVendor(ResponsesCompatible):
     url: ClassVar[str] = "https://api.vendor.test/v1"
     key_variable: ClassVar[str] = "VENDOR_API_KEY"
     temperature: ClassVar[float | None] = 0.5
+
+
+def test_http_falls_back_to_a_resources_client_without_tls_variants() -> None:
+    resources = Mock(spec=ProviderResources)
+    client = httpx2.AsyncClient()
+    resources.http = client
+    vendor = _Vendor(resources=resources)
+
+    assert vendor.http is client
+    assert vendor.ssl_context() is None
+
+
+def test_http_uses_the_shared_variant_for_a_custom_tls_context() -> None:
+    class Custom(_Vendor):
+        @override
+        def ssl_context(self) -> ssl.SSLContext:
+            return self._context
+
+        def __init__(self, *, resources: SharedResources) -> None:
+            super().__init__(resources=resources)
+            self._context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+    shared = SharedResources()
+    vendor = Custom(resources=shared)
+
+    assert vendor.http is shared.http_with_context(vendor.ssl_context())
 
 
 def test_a_responses_vendor_speaks_the_responses_protocol() -> None:
@@ -567,6 +666,44 @@ async def test_a_long_advised_wait_is_left_to_the_caller(slept: list[float]) -> 
     assert raised.value.retry_after_sec == 31.0
     assert len(server.requests) == 1
     assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_each_attempt_carries_its_number(slept: list[float]) -> None:
+    server = _Server(
+        replies=[_failed(429, "Slow", headers={"retry-after": "2"}), _ok()],
+    )
+    async with _Served(server) as shared:
+        vendor = _Attempting(resources=shared)
+        assert await _stream(vendor["default"]) != []
+    assert vendor.attempts == [1, 2]
+    assert slept == [2.0]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_may_distrust_its_throttle_s_advice() -> None:
+    server = _Server(replies=[_failed(429, "Slow", headers={"retry-after": "3599"})])
+    async with _Served(server) as shared:
+        with pytest.raises(RateLimitedError, match="Slow") as raised:
+            await _stream(_Capped(resources=shared)["default"])
+        held = [state.held_until for state in shared.gate.states().values()]
+    assert raised.value.retry_after_sec == 60.0
+    assert len(held) == 1
+    assert held[0] - time.time() <= 61.0
+
+
+@pytest.mark.asyncio
+async def test_a_distrusted_window_in_a_reply_holds_only_to_the_cap() -> None:
+    spent = {
+        "x-ratelimit-remaining-requests": "0",
+        "x-ratelimit-reset-requests": "3599",
+    }
+    server = _Server(replies=[_ok(headers=spent)])
+    async with _Served(server) as shared:
+        await _stream(_Capped(resources=shared)["default"])
+        held = [state.held_until for state in shared.gate.states().values()]
+    assert len(held) == 1
+    assert 59.0 <= held[0] - time.time() <= 61.0
 
 
 @pytest.mark.asyncio

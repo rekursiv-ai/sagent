@@ -321,6 +321,18 @@ async def test_a_rate_limit_naming_no_wait_cools_down(clock: _Clock) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_capped_advice_ends_the_hold_at_the_cap(clock: _Clock) -> None:
+    stream, _ = _script(RateLimitedError("slow", retry_after_sec=3_599.0))
+
+    with pytest.raises(RateLimitedError, match="slow") as raised:
+        await _all(retried(stream, gate=FileGate(), key=_KEY, advise_cap_sec=60.0))
+
+    assert raised.value.retry_after_sec == 60.0
+    assert clock.slept == []
+    assert FileGate().states()[_KEY].held_until - clock.now == 60.0
+
+
+@pytest.mark.asyncio
 async def test_a_success_lifts_the_cooldown(clock: _Clock) -> None:
     stream, _ = _script(RateLimitedError("slow"), ["ok"])
     await _all(_retried(stream))
@@ -351,15 +363,44 @@ async def test_a_spent_window_in_a_reply_holds_the_account() -> None:
     assert gate.states()[_KEY].held_until == 1_050.0
 
 
+@pytest.mark.parametrize(
+    ("resets_in_sec", "advise_cap_sec", "held_sec"),
+    [(3_600.0, None, 3_600.0), (3_600.0, 60.0, 60.0), (20.0, 60.0, 20.0)],
+)
+@pytest.mark.asyncio
+async def test_a_spent_window_s_hold_ends_at_the_cap(
+    clock: _Clock,
+    resets_in_sec: float,
+    advise_cap_sec: float | None,
+    held_sec: float,
+) -> None:
+    gate = FileGate()
+    window = UsageWindow(
+        label="requests",
+        utilization=1.0,
+        resets_at=clock.now + resets_in_sec,
+        blocked=True,
+    )
+    await observed(gate, _KEY, (window,), advise_cap_sec=advise_cap_sec)
+    assert gate.states()[_KEY].held_until == clock.now + held_sec
+
+
+@pytest.mark.parametrize(
+    "windows",
+    [
+        (UsageWindow(label="5h", utilization=1.0, resets_at=900.0, blocked=True),),
+        (UsageWindow(label="5h", utilization=1.0, resets_at=1_000.0, blocked=True),),
+        (UsageWindow(label="tokens", utilization=0.2, resets_at=9_999.0),),
+        (),
+    ],
+)
 @pytest.mark.usefixtures("clock")
 @pytest.mark.asyncio
-async def test_a_reply_with_nothing_spent_holds_nothing() -> None:
+async def test_a_reply_with_nothing_spent_holds_nothing(
+    windows: tuple[UsageWindow, ...],
+) -> None:
     gate = FileGate()
-    await observed(
-        gate,
-        _KEY,
-        (UsageWindow(label="5h", utilization=1.0, resets_at=900.0, blocked=True),),
-    )
+    await observed(gate, _KEY, windows)
     assert gate.states() == {}
 
 

@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, override
 
 import asyncio
-import gc
 import os
 import signal
 import socket
@@ -97,10 +96,12 @@ def _port(argv: list[str]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_the_key_is_the_one_given_else_its_variable_else_local(
+async def test_the_key_is_the_one_given_else_its_variable_else_saved_else_local(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert await LlamaCpp().credentials() == {"authorization": "Bearer local"}
+    await LlamaCpp().save_key("sk-saved")
+    assert await LlamaCpp().credentials() == {"authorization": "Bearer sk-saved"}
     monkeypatch.setenv("LLAMA_CPP_API_KEY", "sk-env")
     assert await LlamaCpp().credentials() == {"authorization": "Bearer sk-env"}
     assert await LlamaCpp(api_key="sk-given").credentials() == {
@@ -503,22 +504,15 @@ async def test_a_close_cancelled_midway_still_stops_the_server(
 @pytest.mark.asyncio
 async def test_a_provider_dropped_without_closing_stops_its_server(bare: Path) -> None:
     _install(bare, _LIVES)
-    # Frozen, the session's heap is left out of the collection below, which then
-    # reads only what this test made: a whole worker's heap took 0.4s on CI.
-    gc.freeze()
-    try:
-        async with _Served(_Http()) as shared:
-            local = LlamaCpp(resources=shared, model_path="/m.gguf")
-            await local.endpoint()
-            process = local._process
-            assert process is not None
-            del local
-            gc.collect()
-            assert (
-                await asyncio.wait_for(process.wait(), timeout=5.0) == -signal.SIGTERM
-            )
-    finally:
-        gc.unfreeze()
+    async with _Served(_Http()) as shared:
+        local = LlamaCpp(resources=shared, model_path="/m.gguf")
+        await local.endpoint()
+        process = local._process
+        assert process is not None
+        # No collection: a reference cycle that kept the provider past its last
+        # reference would leave the server running.
+        del local
+        assert await asyncio.wait_for(process.wait(), timeout=5.0) == -signal.SIGTERM
 
 
 @pytest.mark.asyncio

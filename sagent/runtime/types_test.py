@@ -156,6 +156,17 @@ def test_a_wake_with_no_growth_comes_at_a_fixed_gap() -> None:
     ] == [10.0, 10.0, 10.0]
 
 
+@pytest.mark.parametrize("left", [40.0, 0.0, -1.0])
+def test_a_provider_s_held_call_deadline_forces_an_immediate_enough_wake(
+    left: float,
+) -> None:
+    assert WakeSchedule().delay_sec_until_next_wake(
+        60.0,
+        cache_left_sec=math.inf,
+        call_left_sec=left,
+    ) == NextWake(delay_sec=max(left, 0.0), fires_even_without_new_output=True)
+
+
 @pytest.mark.parametrize(
     ("knobs", "message"),
     [

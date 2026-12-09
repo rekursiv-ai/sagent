@@ -330,6 +330,9 @@ async def test_a_new_user_line_reaches_the_running_claude(
     )
     events = await _stream(model, second)
     assert _response(events).records == (AssistantMessage(content="Again"),)
+    running = model._claude
+    assert running is not None
+    assert (running.seen.turns, running.seen.context_tokens) == (2, 0)
     ((_, said),) = claude.processes()
     assert _text(*said) == ["User: hi", "more\n\n[from lead]: ping\n\nunsigned"]
 
@@ -367,11 +370,50 @@ async def test_a_call_streams_under_our_tool_s_name_before_the_reply_ends(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
-    claude.script(_calls("toolu_1", "Echo", {"text": "x"}))
+    claude.script(
+        _streamed(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 3}}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text"},
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "Working"},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "mcp__sagent__Echo",
+                    "input": {},
+                },
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": '{"text": "x"}'},
+            },
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {},
+            },
+            {"type": "message_stop"},
+        ),
+    )
     request = Request(records=(UserMessage(content="echo x"),), tools=(_Echo(),))
     events = await _stream(_model(shared), request)
     call = ToolCall(call_id="toolu_1", name="Echo", arguments={"text": "x"})
-    assert [e for e in events if isinstance(e, CallChunk)] == [CallChunk(call=call)]
+    assert [e for e in events if isinstance(e, CallChunk)] == [
+        CallChunk(call=call, record=1),
+    ]
     assert isinstance(events[-1], Response)
 
 
@@ -552,7 +594,7 @@ async def test_a_stream_event_with_no_event_is_skipped(
 
 
 @pytest.mark.asyncio
-async def test_a_call_that_never_reached_the_mount_starts_a_fresh_claude(
+async def test_a_call_that_never_reached_the_mount_fails_without_replaying(
     claude: _Stub,
     shared: _Resources,
 ) -> None:
@@ -567,17 +609,9 @@ async def test_a_call_that_never_reached_the_mount_starts_a_fresh_claude(
         stdout=("x",),
         result=UncategorizedToolResult(),
     )
-    events = await _stream(model, Request(records=(*first.records, call, result)))
-    assert _response(events).records == (AssistantMessage(content="Recovered"),)
-    started = claude.processes()
-    assert len(started) == 2
-    assert _text(*started[1][1]) == [
-        (
-            "User: echo x\n\n"
-            'Assistant called Echo as toolu_1: {"text": "x"}\n\n'
-            "toolu_1 returned: x"
-        ),
-    ]
+    with pytest.raises(RuntimeError, match=r"^claude .*refusing to replay"):
+        await _stream(model, Request(records=(*first.records, call, result)))
+    assert len(claude.processes()) == 1
 
 
 @pytest.mark.asyncio

@@ -27,11 +27,11 @@ from sagent.agent.compaction.compactor import (
     _append_note,
     _asset,
     _jobs_note,
-    _request_tokens,
     _summary,
     halve,
     summary_parts,
     summary_tokens,
+    text,
 )
 from sagent.agent.compaction.usable import UnusableReplyError
 from sagent.journal.jsonl import JsonlJournal
@@ -69,10 +69,17 @@ from sagent.model.exceptions import (
     RefusedError,
 )
 from sagent.model.scripted import Reply, ScriptedModel, ScriptedProvider, call, reply
-from sagent.model.token_accounting import bound, digest, stamped
+from sagent.model.token_accounting import (
+    TokenAccounting,
+    bound,
+    digest,
+    request_chars,
+    stamped,
+)
 from sagent.model.types import Request, Response, TextChunk
 from sagent.runtime import types
 from sagent.runtime.context import Tape
+from sagent.runtime.runtime import Runtime
 from sagent.runtime.tape import TapeRef, coalesce_roles, full_tape_mask
 from sagent.tools.display import ToolDisplay
 from sagent.tools.read import Read
@@ -297,20 +304,185 @@ def test_the_trigger_is_the_largest_body_whose_summary_fits() -> None:
         runtime=Mock(system=()),
     )
     compactor = SummaryCompactor(agent)
-    room = 1_000_000 - compactor._prompt_tokens()
+    room = 950_000 - compactor._prompt_tokens()
     trigger = int(compactor.trigger_tokens())
 
     assert trigger + summary_tokens(trigger) <= room
     assert trigger + 1 + summary_tokens(trigger + 1) > room
 
 
-def test_a_1m_window_compacts_at_95_percent_and_holds_5_percent_for_the_summary() -> (
-    None
-):
+def test_the_trigger_leaves_the_reply_room_a_summary_needs() -> None:
+    """Past 95% of a 1M window the vendor caps a reply at one token."""
+    model = ScriptedProvider(capability=_capability(window=1_048_576))["scripted"]
+    compactor = SummaryCompactor(Mock(spec=Agent, model=model, runtime=Mock(system=())))
+    trigger = int(compactor.trigger_tokens())
+    fixed = compactor._system_tokens() + compactor._prompt_tokens()
+
+    assert compactor_module._room(model, trigger + fixed) >= summary_tokens(trigger)
+
+
+def test_a_request_the_window_accepts_without_reply_room_does_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """997,350 tokens on a 1,048,576 window left the summary one token."""
+    model = ScriptedProvider(capability=_capability(window=1_048_576))["scripted"]
+    compactor = SummaryCompactor(Mock(spec=Agent, model=model, runtime=Mock(system=())))
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=997_350))
+    request = Request(system=(), records=())
+
+    assert not compactor._fits_request(model, request)
+
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=900_000))
+    assert compactor._fits_request(model, request)
+
+
+@pytest.mark.parametrize(
+    ("window", "held", "fits"),
+    [(1, 2, False), (1_000, 999, True), (1_000, 1_000, True), (1_000, 1_001, False)],
+    ids=["one-token-window", "below", "at", "above"],
+)
+def test_a_truncating_vendor_fits_up_to_its_whole_window(
+    monkeypatch: pytest.MonkeyPatch,
+    window: int,
+    held: int,
+    fits: bool,
+) -> None:
+    """A vendor that stops the reply itself needs no 5% reserve."""
+    capability = replace(
+        _capability(window=window),
+        limits=ModelLimits(
+            max_request_tokens=window,
+            max_response_tokens=8_000,
+            truncates_at_context=True,
+        ),
+    )
+    model = ScriptedProvider(capability=capability)["scripted"]
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=Mock(system=())),
+        summary_tokens=lambda _: 0.0,
+    )
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=held))
+
+    assert compactor._fits_request(model, Request(system=(), records=())) is fits
+
+
+def test_a_replacement_is_sized_without_a_reply_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The size is the replacement's, not the room a capped reply would leave."""
+    model = ScriptedProvider(capability=_capability())["scripted"]
+    calls: list[tuple[tuple[ModelContextEvent, ...], int | None]] = []
+
+    def record_request(
+        *,
+        context: Sequence[ModelContextEvent] | None = None,
+        after: Sequence[SessionRecord] = (),
+        max_response_tokens: int | None = None,
+    ) -> Request:
+        del after
+        calls.append(
+            (tuple(context) if context is not None else (), max_response_tokens),
+        )
+        return Request(system=(), records=())
+
+    runtime = Mock(system=(), request=record_request)
+    compactor = SummaryCompactor(Mock(spec=Agent, model=model, runtime=runtime))
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=10))
+    monkeypatch.setattr(compactor, "_kept_size", Mock(return_value=0))
+    monkeypatch.setattr(compactor, "_prompt_tokens", Mock(return_value=0))
+    replacement = (_user("x"),)
+
+    assert compactor._fits_replacement(replacement, ())
+
+    assert calls == [(replacement, 0)]
+
+
+@dataclass(slots=True, kw_only=True)
+class _FitCase:
+    window: int
+    held: int
+    fits: bool
+    context: int = 0
+    pending: int = 0
+    prompt: int = 0
+    reserve: int = 0
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _FitCase(window=1_000, held=900, fits=True),
+        _FitCase(window=1, held=2, fits=False),
+        _FitCase(window=1_000, held=1_000, fits=True),
+        _FitCase(window=1_000, context=4_000, held=1_500, fits=False),
+        _FitCase(window=1_000, context=4_000, held=900, prompt=200, fits=False),
+        _FitCase(window=1_000, held=900, prompt=100, reserve=100, fits=False),
+    ],
+    ids=[
+        "below",
+        "one-token-window",
+        "at-the-input",
+        "input-bound-fails",
+        "prompt-past-the-input",
+        "summary-past-the-window",
+    ],
+)
+def test_a_replacement_fits_when_its_input_and_its_summary_do(
+    monkeypatch: pytest.MonkeyPatch,
+    case: _FitCase,
+) -> None:
+    capability = replace(
+        _capability(window=case.window, context=case.context),
+        limits=ModelLimits(
+            max_request_tokens=case.window,
+            max_response_tokens=8_000,
+            max_context_tokens=case.context,
+            truncates_at_context=True,
+        ),
+    )
+    model = ScriptedProvider(capability=capability)["scripted"]
+    runtime = Mock(system=(), request=Mock(return_value=Request(system=(), records=())))
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=runtime),
+        summary_tokens=lambda _: float(case.reserve),
+    )
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=case.held))
+    monkeypatch.setattr(compactor, "_kept_size", Mock(return_value=case.pending))
+    monkeypatch.setattr(compactor, "_prompt_tokens", Mock(return_value=case.prompt))
+
+    assert compactor._fits_replacement((), ()) is case.fits
+
+
+def test_a_body_with_nothing_to_summarize_reserves_no_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``held - pending`` at zero is an empty body, not a one-token one."""
+    capability = replace(
+        _capability(window=1_000),
+        limits=ModelLimits(
+            max_request_tokens=1_000,
+            max_response_tokens=8_000,
+            truncates_at_context=True,
+        ),
+    )
+    model = ScriptedProvider(capability=capability)["scripted"]
+    runtime = Mock(system=(), request=Mock(return_value=Request(system=(), records=())))
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=runtime),
+        summary_tokens=lambda body: 0.0 if body == 0 else 1_001.0,
+    )
+    monkeypatch.setattr(compactor, "_request_size", Mock(return_value=10))
+    monkeypatch.setattr(compactor, "_kept_size", Mock(return_value=10))
+    monkeypatch.setattr(compactor, "_prompt_tokens", Mock(return_value=0))
+
+    assert compactor._fits_replacement((), ())
+
+
+def test_a_1m_window_compacts_at_90_percent_and_reserves_the_summarys_room() -> None:
     trigger = _trigger(window=1_000_000)
 
-    assert summary_tokens(trigger) > 48_000
-    assert 0.95 * 1_000_000 < trigger < 0.96 * 1_000_000
+    assert summary_tokens(trigger) > 46_000
+    assert 0.90 * 1_000_000 < trigger < 0.91 * 1_000_000
 
 
 def _trigger(*, window: int, response: int = 0, context: int = 0) -> float:
@@ -344,12 +516,22 @@ def test_the_reply_limit_holds_back_none_of_the_window() -> None:
     assert _trigger(window=1_000_000, response=128_000) == _trigger(window=1_000_000)
 
 
-def test_a_shared_window_holds_back_the_summarys_room() -> None:
-    """With output apart, input alone bounds it; shared, the summary needs room."""
+def test_a_shared_window_holds_back_the_summary_and_the_estimates_room() -> None:
+    """Shared, the summary and the estimate share one window; apart, input alone bounds it."""
+    capability = _capability(window=272_000, context=1_050_000)
+    compactor = SummaryCompactor(
+        Mock(
+            spec=Agent,
+            model=ScriptedProvider(capability=capability)["scripted"],
+            runtime=Mock(system=()),
+        ),
+    )
+    fixed = compactor._system_tokens() + compactor._prompt_tokens()
     shared = _trigger(window=272_000)
     apart = _trigger(window=272_000, context=1_050_000)
 
-    assert apart - shared == pytest.approx(summary_tokens(shared), abs=2)
+    assert shared + fixed + summary_tokens(shared) == pytest.approx(258_400, abs=2)
+    assert apart + fixed == 272_000
 
 
 def test_with_output_apart_the_input_limit_alone_bounds_the_trigger() -> None:
@@ -381,15 +563,17 @@ def test_the_system_prompt_comes_out_of_the_trigger() -> None:
     assert plain_held - prompted_held == pytest.approx(system, abs=2)
 
 
-def test_the_models_chosen_size_is_a_smaller_window() -> None:
+def test_the_chosen_size_bounds_the_input_while_the_window_bounds_the_reply() -> None:
     model = ScriptedProvider(capability=_capability(window=1_000_000))["scripted"]
     agent = Mock(spec=Agent, model=model, runtime=Mock(system=()))
     model.settings = replace(
         model.settings,
         context_size=model.capability.prices[272_000],
     )
+    compactor = SummaryCompactor(agent)
+    fixed = compactor._system_tokens() + compactor._prompt_tokens()
 
-    assert SummaryCompactor(agent).trigger_tokens() == _trigger(window=272_000)
+    assert compactor.trigger_tokens() + fixed == 272_000
 
 
 def test_a_one_token_size_is_a_size() -> None:
@@ -491,6 +675,73 @@ def test_images_near_the_vendors_byte_ceiling_make_compaction_due(
     assert compactor.should_run() is due
 
 
+def test_the_token_trigger_is_logged_with_its_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    agent = Mock(
+        spec=Agent,
+        model=ScriptedProvider()["scripted"],
+        runtime=Mock(system=(), tape=Tape("s")),
+    )
+    compactor = SummaryCompactor(agent)
+    monkeypatch.setattr(compactor, "_held", lambda: 16)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 16.0)
+
+    with caplog.at_level(logging.INFO, logger="sagent.agent.compaction.compactor"):
+        assert compactor.should_run()
+
+    assert caplog.messages == ["compaction due: 16 tokens of 16"]
+
+
+def test_the_byte_ceiling_is_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    capability = replace(
+        _capability(),
+        limits=ModelLimits(max_request_tokens=32, max_request_bytes=32),
+    )
+    image = Attachment(mime_descriptor="image/png", data=b"\0" * 20)
+    agent = Agent(
+        model=ScriptedProvider(capability=capability)["scripted"],
+        tool_context=ToolContext(cwd=tmp_path),
+    )
+    agent.runtime.system = ()
+    _ = agent.runtime.tape.append_history(_user("", image))
+    compactor = SummaryCompactor(agent)
+    monkeypatch.setattr(compactor, "_held", lambda: 0)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 16.0)
+
+    with caplog.at_level(logging.INFO, logger="sagent.agent.compaction.compactor"):
+        assert compactor.should_run()
+
+    assert caplog.messages == ["compaction due: the request nears its byte ceiling"]
+
+
+def test_an_unreadable_summary_is_logged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, agent = _agent(tmp_path)
+    agent.runtime.tape.append_history(
+        ContextCompaction(
+            provider="openai",
+            block={"type": "compaction", "encrypted_content": "gAAA"},
+        ),
+    )
+    compactor = SummaryCompactor(agent)
+    monkeypatch.setattr(compactor, "_held", lambda: 0)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 16.0)
+
+    with caplog.at_level(logging.INFO, logger="sagent.agent.compaction.compactor"):
+        assert compactor.should_run()
+
+    assert caplog.messages == ["compaction due: a summary this provider cannot read"]
+
+
 def test_a_window_of_unknown_size_is_never_due(monkeypatch: pytest.MonkeyPatch) -> None:
     agent = Mock(
         spec=Agent,
@@ -505,55 +756,188 @@ def test_a_window_of_unknown_size_is_never_due(monkeypatch: pytest.MonkeyPatch) 
     assert not compactor.should_run()
 
 
+def _stale_thinking(
+    tmp_path: Path,
+    *replies: Reply,
+    thought: str = "t" * 400,
+    capability: ModelCapability | None = None,
+) -> Agent:
+    """Return an agent whose later turns' signed thinking a prune of the first result strips."""
+    _, agent = _agent(tmp_path, *replies, capability=capability)
+    runtime = agent.runtime
+    _ = runtime.tape.append_history(_user("go"))
+    for n in range(3):
+        asked = runtime.request(max_response_tokens=0)
+        records = stamped(
+            asked,
+            records=(
+                Thinking(content=thought if n else "t", encrypted=f"sig{n}"),
+                call("Read", f"c{n}", file_path="a.py"),
+            ),
+        )
+        _ = runtime.tape.append_history(
+            Response(records=records, stop_reason="tool_use"),
+        )
+        _ = runtime.tape.append_history(
+            ToolMessage(
+                call_id=f"c{n}",
+                state="done",
+                stdout=("r" * 400,),
+                result=UncategorizedToolResult(),
+            ),
+        )
+    context = runtime.tape.context().messages
+    runtime.drop([next(i for i, e in enumerate(context) if isinstance(e, ToolMessage))])
+    request = runtime.request(max_response_tokens=0)
+    assert len(_thinkings(request)) - len(_thinkings(bound(request))) == 2
+    return agent
+
+
+def _thinkings(request: Request) -> list[Thinking]:
+    return [r for r in request.records if isinstance(r, Thinking)]
+
+
+def _sent_tokens(agent: Agent) -> int:
+    """Return the next request's size as sent, by characters alone."""
+    sent = bound(agent.runtime.request(max_response_tokens=0))
+    return TokenAccounting().estimate_request(sent, model=agent.model)
+
+
+def test_an_unmeasured_size_leaves_out_the_thinking_a_prune_strips(
+    tmp_path: Path,
+) -> None:
+    agent = _stale_thinking(tmp_path)
+    compactor = SummaryCompactor(agent)
+    assert not agent.runtime.token_accounting.has_measurements
+
+    assert compactor._held() == _sent_tokens(agent) - compactor._system_tokens()
+
+
+def test_the_byte_ceiling_leaves_out_the_thinking_a_prune_strips(
+    tmp_path: Path,
+) -> None:
+    """Stripped, 80,000 characters of thinking would put the request past 80%."""
+    limits = ModelLimits(max_request_tokens=1_000_000, max_request_bytes=100_000)
+    agent = _stale_thinking(
+        tmp_path,
+        thought="t" * 40_000,
+        capability=replace(_capability(), limits=limits),
+    )
+
+    assert request_chars(agent.runtime.request(max_response_tokens=0)) < 20_000
+    assert not SummaryCompactor(agent)._wire_bytes_due()
+
+
+@pytest.mark.asyncio
+async def test_a_kept_tail_counts_none_of_the_thinking_a_summary_strips(
+    tmp_path: Path,
+) -> None:
+    """Our summary starts the window anew, so thinking kept after it is not sent."""
+    sizes: list[int] = []
+    for thought in ("t", "t" * 4_000):
+        agent = _stale_thinking(tmp_path, _SUMMARY, thought=thought)
+        compactor = SummaryCompactor(agent, keep_recent=4)
+
+        splice = await _compact(compactor, agent, agent.runtime.tape.context().messages)
+
+        assert splice.entries_kept_verbatim == 4
+        sizes.append(splice.replacement_tokens)
+
+    assert sizes[0] == sizes[1]
+
+
 def _tooled(
     *,
     tools: Sequence[_Wait],
     history: Sequence[ModelContextEvent] = (),
     system: Sequence[str] = (),
+    measured: int = 0,
+    after: Sequence[ModelContextEvent] = (),
 ) -> SummaryCompactor:
-    """Return the real estimator over supplied tools and resolved context."""
-    tape = Tape("s")
+    """Return the real estimator over ``tools`` and a context; ``after`` follows its measure."""
+    runtime = Runtime(model=ScriptedProvider()["scripted"], tools=tools)
+    runtime.system = tuple(system)
     for entry in (_user("hi"), *history):
-        _ = tape.append_history(entry)
-    agent = Mock(
-        spec=Agent,
-        model=ScriptedProvider()["scripted"],
-        runtime=Mock(
-            tools={tool.name: tool for tool in tools},
-            system=system,
-            tape=tape,
-            token_accounting=Mock(has_measurements=False),
-        ),
-    )
-    return SummaryCompactor(agent)
+        _ = runtime.tape.append_history(entry)
+    if measured:
+        sent = runtime.sending(runtime.request(max_response_tokens=0))
+        accounting = runtime.token_accounting
+        _ = accounting.observe(
+            accounting.capture(sent, model=runtime.model),
+            tokens=TokenCount(request=measured),
+        )
+    for entry in after:
+        _ = runtime.tape.append_history(entry)
+    return SummaryCompactor(Mock(spec=Agent, model=runtime.model, runtime=runtime))
 
 
-def test_an_unbilled_context_counts_the_tool_schemas_it_sends() -> None:
-    """A resumed or new session has no bill yet; its estimate must hold the tools."""
+def test_an_unmeasured_context_counts_the_tool_schemas_it_sends() -> None:
+    """A resumed or new session has no measure yet; its estimate must hold the tools."""
     plain = _tooled(tools=(_Wait(description=""),))
     tooled = _tooled(tools=(_Wait(description="d" * 40),))
 
     assert tooled._held() - plain._held() == 40 // 4
 
 
-def test_a_billed_context_counts_the_tool_schemas_once() -> None:
-    """The bill holds the tools already, so the estimate adds none."""
-    history = (reply("ok", tokens=TokenCount(request=23)),)
-    plain = _tooled(tools=(), history=history)
-    tooled = _tooled(tools=(_Wait(description="d" * 40),), history=history)
+def test_a_measured_context_counts_the_tool_schemas_once() -> None:
+    """The measure holds the tools already, so the estimate adds none."""
+    plain = _tooled(tools=(), measured=23)
+    tooled = _tooled(tools=(_Wait(description="d" * 40),), measured=23)
 
     assert tooled._held() == plain._held() == 23
 
 
-def test_a_billed_size_counts_the_system_prompt_once() -> None:
-    """The billed request holds the system prompt, which the trigger sets aside."""
-    compactor = _tooled(
-        tools=(),
-        system=("sys!",),
-        history=(reply("ok", tokens=TokenCount(request=23)),),
-    )
+def test_a_measured_size_counts_the_system_prompt_once() -> None:
+    """The measured request holds the system prompt, which the trigger sets aside."""
+    compactor = _tooled(tools=(), system=("sys!",), measured=23)
 
     assert compactor._held() == 22
+
+
+def test_the_headroom_is_the_trigger_less_what_is_held(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compactor = _tooled(tools=(), measured=23)
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: 100.0)
+
+    assert compactor.headroom() == 100.0 - 23
+
+
+@pytest.mark.parametrize(
+    ("entry", "said"),
+    [
+        (
+            ToolMessage(
+                call_id="c",
+                state="done",
+                stdout=("out",),
+                result=UncategorizedToolResult(),
+            ),
+            "out",
+        ),
+        (SessionContext(cwd=Path("/w")), SessionContext(cwd=Path("/w")).text()),
+        (
+            Response(
+                records=(
+                    Thinking(content="hm"),
+                    AssistantMessage(content="ok"),
+                    call("Read", "c", file_path="a"),
+                ),
+                stop_reason="tool_use",
+            ),
+            'hmok{"file_path": "a"}',
+        ),
+        (ContextCompaction(summary="gist"), "gist"),
+        (ContextCompaction(provider="openai"), ""),
+        (_user("hi"), "hi"),
+    ],
+    ids=["result", "context", "reply", "summary", "sealed", "user"],
+)
+def test_an_entry_reads_as_the_text_the_model_reads(
+    entry: ModelContextEvent,
+    said: str,
+) -> None:
+    assert text(entry) == said
 
 
 @pytest.mark.asyncio
@@ -595,47 +979,31 @@ async def test_what_a_summary_costs_the_agent_spends(tmp_path: Path) -> None:
     assert usage.measurement.tokenizer == snapshot.tokenizer
 
 
-@pytest.mark.parametrize(
-    ("context", "tokens"),
-    [
-        ((), 0),
-        ((_user("x" * 40), reply("ok", tokens=TokenCount(request=440))), 440),
-        ((reply("ok", tokens=TokenCount(request=440)), _user("y" * 40)), 450),
-        ((reply("ok", tokens=TokenCount(request=1)),), 1),
-    ],
-    ids=["empty", "billed-last", "billed-then-more", "one-token"],
-)
-def test_the_request_size_starts_from_the_newest_billed_reply(
-    context: tuple[ModelContextEvent, ...],
-    tokens: int,
-) -> None:
-    assert _request_tokens(ScriptedProvider()["scripted"], context) == tokens
-
-
 @pytest.mark.parametrize("carrier", ["user", "result"])
-def test_an_attachment_since_the_bill_counts_what_the_model_says(carrier: str) -> None:
-    model = ScriptedProvider()["scripted"]
+def test_an_attachment_past_the_measure_counts_what_the_model_says(
+    carrier: str,
+) -> None:
     image = Attachment(mime_descriptor="image/png", data=b"x" * 400)
-    billed = reply("ok", tokens=TokenCount(request=10))
     without_image, with_image = (
-        _user("y" * 40, *attachments)
+        (_user("y" * 40, *attachments),)
         if carrier == "user"
-        else ToolMessage(
-            call_id="c",
-            state="done",
-            stdout=("y" * 40, *attachments),
-            result=UncategorizedToolResult(),
+        else (
+            _turn("", call("Read", "c", file_path="a.py")),
+            ToolMessage(
+                call_id="c",
+                state="done",
+                stdout=("y" * 40, *attachments),
+                result=UncategorizedToolResult(),
+            ),
         )
         for attachments in ((), (image,))
     )
 
-    bare = _request_tokens(model, (billed, without_image))
-    attached = _request_tokens(model, (billed, with_image))
+    bare = _tooled(tools=(), measured=10, after=without_image)
+    attached = _tooled(tools=(), measured=10, after=with_image)
+    tokens = ScriptedProvider()["scripted"].attachment_tokens(image)
 
-    assert attached - bare == model.attachment_tokens(image) > 0
-    assert _request_tokens(model, (with_image,)) == (
-        40 // 4 + model.attachment_tokens(image)
-    )
+    assert attached._held() - bare._held() == tokens > 0
 
 
 @pytest.mark.asyncio
@@ -740,13 +1108,8 @@ def test_a_custom_partial_prompt_is_used_when_a_tail_is_kept() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "answer",
-    [
-        reply("I summarized nothing."),
-        reply("<summary>   </summary>"),
-        reply("<analysis>still thinking", stop_reason="max_tokens"),
-        reply(""),
-    ],
-    ids=["no-tag", "empty-tag", "cut-off-before-it", "empty"],
+    [reply("I summarized nothing."), reply("<summary>   </summary>"), reply("")],
+    ids=["no-tag", "empty-tag", "empty"],
 )
 async def test_a_reply_that_is_no_summary_preserves_history(
     tmp_path: Path,
@@ -765,6 +1128,54 @@ async def test_a_reply_that_is_no_summary_preserves_history(
     assert len(provider.requests) == 3
     assert all(r.records == provider.requests[0].records for r in provider.requests)
     assert agent.runtime.tape.context().messages == before
+
+
+_CUT_BEFORE_IT = reply("<analysis>still thinking", stop_reason="max_tokens")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_cut_off_before_its_summary_asks_a_shorter_prefix_next(
+    tmp_path: Path,
+) -> None:
+    """A vendor that stops the reply at the window leaves more room for less asked."""
+    provider, agent = _agent(tmp_path, *[_CUT_BEFORE_IT] * 3)
+    _hold(agent, _HISTORY)
+    before = agent.runtime.tape.context().messages
+
+    with pytest.raises(
+        UnusableReplyError,
+        match="last of 3 attempts returned no usable summary",
+    ):
+        _ = await _live(agent, SummaryCompactor(agent))
+
+    assert [_sent(r) for r in provider.requests] == [
+        _records(_HISTORY[:taken]) for taken in (4, 3, 1)
+    ]
+    assert agent.runtime.tape.context().messages == before
+
+
+@pytest.mark.asyncio
+async def test_a_cut_off_reply_with_no_shorter_prefix_is_asked_again(
+    tmp_path: Path,
+) -> None:
+    """Thinking varies between tries, so the same prefix may be summarized next time."""
+    provider, agent = _agent(tmp_path, _CUT_BEFORE_IT, _SUMMARY)
+    history = (
+        _turn("", call("Read", "c1")),
+        ToolMessage(
+            call_id="c1",
+            state="done",
+            stdout=("ok",),
+            result=UncategorizedToolResult(),
+        ),
+    )
+
+    splice = await _compact(SummaryCompactor(agent), agent, history)
+
+    assert splice.strategy == "summary"
+    assert "Summary:\nthe gist" in _lead(splice)
+    first, again = provider.requests
+    assert _sent(first) == _sent(again) == _records(history)
 
 
 _REFUSED = reply(
@@ -1428,6 +1839,37 @@ async def test_the_users_unanswered_turn_is_kept_by_default(tmp_path: Path) -> N
     assert "now the tests" not in _texts(_sent(provider.requests[0]))
 
 
+# A held failure notice can follow a detached tool's placeholder result.
+# Summarizing that one-time notice can hide the failure from the sender.
+@pytest.mark.parametrize("direction", ["from", "up_to"])
+@pytest.mark.asyncio
+async def test_news_after_a_detached_call_s_stub_is_kept_whole(
+    tmp_path: Path,
+    direction: Literal["from", "up_to"],
+) -> None:
+    provider, agent = _agent(tmp_path, _SUMMARY)
+    news = SystemMessage(
+        content="Your message to lead#412 was not delivered: withdrawn",
+        subtype="nudge",
+    )
+    history = (
+        *_HISTORY,
+        _user("go"),
+        _turn("", call("Read", "c9")),
+        ToolMessage(call_id="c9", state="pending", shown="[detached]"),
+        news,
+    )
+
+    splice = await _compact(
+        SummaryCompactor(agent, direction=direction),
+        agent,
+        history,
+    )
+
+    assert news in splice.replacement
+    assert news not in _sent(provider.requests[0])
+
+
 @pytest.mark.asyncio
 async def test_up_to_keeps_the_head_and_summarizes_the_rest(tmp_path: Path) -> None:
     provider, agent = _agent(tmp_path, _SUMMARY)
@@ -1771,21 +2213,98 @@ async def test_the_token_counts_are_the_models_estimate(tmp_path: Path) -> None:
         capability=ModelCapability(model_id="scripted", approx_chars_per_token=2.0),
     )
     history = [_user("x" * 400), _turn("y" * 200)]
+    frame = agent.runtime.token_accounting.estimate_request(
+        agent.runtime.request(context=(), max_response_tokens=0),
+        model=agent.model,
+    )
 
     splice = await _compact(SummaryCompactor(agent), agent, history)
 
-    assert splice.masked_tokens == 300
-    assert splice.replacement_tokens == len(_lead(splice)) // 2
+    assert frame > 0
+    assert splice.masked_tokens == frame + 300
+    assert splice.replacement_tokens == frame + len(_lead(splice)) // 2
+
+
+def test_what_is_kept_after_our_summary_counts_none_of_its_signed_thinking(
+    tmp_path: Path,
+) -> None:
+    """At the window's start the thinking is sent; after our summary, it is stripped."""
+    _, agent = _agent(tmp_path)
+    runtime = agent.runtime
+    _ = runtime.tape.append_history(_user("go"))
+    records = stamped(
+        bound(runtime.request(max_response_tokens=0)),
+        records=(
+            Thinking(content="t" * 4_000, encrypted="sig"),
+            AssistantMessage(content="d" * 40),
+        ),
+    )
+    answer = Response(records=records, stop_reason="end_turn")
+    compactor = SummaryCompactor(agent)
+    go = [_user("go")]
+    summary = [ContextCompaction(summary="the gist")]
+
+    def kept(
+        entries: Sequence[ModelContextEvent],
+        after: Sequence[ModelContextEvent],
+    ) -> int:
+        return compactor._kept_size(agent.model, entries, after=after)
+
+    assert kept([], summary) == 0
+    assert kept([*go, answer], []) - kept(go, []) == 4_000 // 4 + 40 // 4
+    assert kept([*go, answer], summary) - kept(go, summary) == 40 // 4
 
 
 @pytest.mark.asyncio
-async def test_the_size_before_is_the_last_bill_plus_what_followed_it(
+async def test_the_size_replaced_counts_the_signed_thinking_it_sent(
     tmp_path: Path,
 ) -> None:
-    """Only what no bill has counted yet is estimated."""
+    """Thinking stamped after the prefix sent is sent back, so the window held it."""
+    masked: list[int] = []
+    for thought in ("t", "t" * 4_000):
+        _, agent = _agent(tmp_path, _SUMMARY, system_prompt="S")
+        runtime = agent.runtime
+        _ = runtime.tape.append_history(_user("go"))
+        records = stamped(
+            bound(runtime.request(max_response_tokens=0)),
+            records=(
+                Thinking(content=thought, encrypted="sig"),
+                AssistantMessage(content="done"),
+            ),
+        )
+        _ = runtime.tape.append_history(
+            Response(records=records, stop_reason="end_turn"),
+        )
+        before = runtime.request(max_response_tokens=0)
+        assert _thinkings(bound(before)) == [records[0]]
+        sent = runtime.token_accounting.estimate_request(before, model=agent.model)
+
+        splice = await _compact(
+            SummaryCompactor(agent),
+            agent,
+            runtime.tape.context().messages,
+        )
+
+        assert splice.masked_tokens == sent
+        masked.append(splice.masked_tokens)
+
+    assert masked[1] - masked[0] == 4_000 // 4
+
+
+@pytest.mark.asyncio
+async def test_the_size_before_is_the_last_measure_plus_what_followed_it(
+    tmp_path: Path,
+) -> None:
+    """Only what no measure has counted yet is estimated."""
     _, agent = _agent(tmp_path, _SUMMARY)
-    billed = reply("ok", tokens=TokenCount(request=750_000))
-    history = [_user("go"), billed, _user("y" * 40)]
+    runtime = agent.runtime
+    accounting = runtime.token_accounting
+    history = [_user("go"), reply("ok"), _user("y" * 40)]
+    sent = runtime.request(context=history[:2], max_response_tokens=0)
+    _ = accounting.observe(
+        accounting.capture(runtime.sending(sent), model=agent.model),
+        tokens=TokenCount(request=750_000),
+    )
 
     splice = await _compact(SummaryCompactor(agent), agent, history)
 
@@ -2097,7 +2616,10 @@ async def test_the_summary_runs_at_a_lower_effort_then_restores_it(
         capability=_capability(efforts=frozenset({"none", "low", "high", "max"})),
     )["scripted"]
     model.settings = replace(model.settings, thinking_effort="high")
-    compactor = SummaryCompactor(Mock(spec=Agent), effort=effort)
+    compactor = SummaryCompactor(
+        Mock(spec=Agent, model=model, runtime=Runtime(model=model)),
+        effort=effort,
+    )
     seen = _EffortSeen()
     monkeypatch.setattr(compactor, "_summarize", AsyncMock(side_effect=seen.__call__))
 
@@ -2243,18 +2765,6 @@ async def test_a_compaction_brings_back_no_file_the_model_read(tmp_path: Path) -
     assert "fn encode()" not in lead
     assert str(read) not in lead
     assert splice.replacement_tokens < 1_000
-
-
-def test_thinking_counts_toward_the_token_estimate() -> None:
-    thought = Response(
-        records=(Thinking(content="tttt"), AssistantMessage(content="ok")),
-        stop_reason="end_turn",
-    )
-
-    assert (
-        _request_tokens(ScriptedProvider()["scripted"], (_user("go"), thought))
-        == (len("go") + 4 + len("ok")) // 4
-    )
 
 
 @dataclass(slots=True, kw_only=True)
@@ -2566,9 +3076,9 @@ async def test_a_reply_the_summary_keeps_does_not_make_it_due_again(
         _hold(
             agent,
             [
-                _user("x" * 3_000),
+                _user("x" * 5_000),
                 reply("first"),
-                _user("y" * 3_000),
+                _user("y" * 5_000),
                 reply("second"),
                 _user("z" * 3_000),
                 reply("noted", tokens=TokenCount(request=3_900)),
@@ -3186,23 +3696,21 @@ def test_the_reply_room_counts_the_system_prompt_once() -> None:
     compactor = _tooled(
         tools=(),
         system=("sys!",),
-        history=(reply("ok", tokens=TokenCount(request=23)), _user("yyyy")),
+        history=(reply("ok"),),
+        measured=23,
+        after=(_user("yyyy"),),
     )
 
     assert compactor.reply_room() == 190_000 - 23 - 4 // 4
 
 
-def test_a_bill_of_the_system_prompt_alone_holds_nothing_past_it() -> None:
-    compactor = _tooled(
-        tools=(),
-        system=("sys!",),
-        history=(reply("ok", tokens=TokenCount(request=1)),),
-    )
+def test_a_measure_of_the_system_prompt_alone_holds_nothing_past_it() -> None:
+    compactor = _tooled(tools=(), system=("sys!",), measured=1)
 
     assert compactor._held() == 0
 
 
-def test_an_unbilled_context_counts_each_tools_schema() -> None:
+def test_an_unmeasured_context_counts_each_tools_schema() -> None:
     plain = _tooled(
         tools=(
             _Wait(schema={"type": "object", "properties": {"x": {"description": ""}}}),
@@ -3431,30 +3939,6 @@ def test_a_summary_said_in_parts_is_read_whole() -> None:
     assert _summary(answer) == "Summary:\nthe gist"
 
 
-def test_a_calls_arguments_and_sealed_thinking_count_as_the_model_reads_them() -> None:
-    turn = Response(
-        records=(Thinking(encrypted="sealed"), call("Read", "c1", file_path="pppp")),
-        stop_reason="tool_use",
-    )
-
-    assert (
-        _request_tokens(
-            ScriptedProvider()["scripted"],
-            (
-                _user("go"),
-                turn,
-                ToolMessage(
-                    call_id="c1",
-                    state="done",
-                    stdout=("ok",),
-                    result=UncategorizedToolResult(),
-                ),
-            ),
-        )
-        == (len("go") + len('{"file_path": "pppp"}') + len("ok")) // 4
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("result", ["ab", "r" * 100, "r" * 20_000])
 async def test_error_results_are_sent_whole_regardless_of_length(
@@ -3656,10 +4140,11 @@ def test_without_the_skill_tool_no_skill_is_restored() -> None:
 async def test_a_payload_exactly_the_target_is_left_whole(tmp_path: Path) -> None:
     provider, agent = _tiny(tmp_path, _Answer(summary="q"))
     compactor = _unreserved(agent)
+    target = 2_000 * 95 // 100
     probe = await _compact(compactor, agent, _HISTORY)
     request = agent.runtime.request(context=probe.replacement, max_response_tokens=0)
     fixed = agent.runtime.token_accounting.estimate_request(request, model=agent.model)
-    extra = 2_000 - fixed - compactor._prompt_tokens()
+    extra = target - fixed - compactor._prompt_tokens()
     provider.replies.clear()
     provider.replies.append(_Answer(summary="q" * (1 + extra * 4)))
     provider.requests.clear()
@@ -3668,7 +4153,7 @@ async def test_a_payload_exactly_the_target_is_left_whole(tmp_path: Path) -> Non
 
     request = agent.runtime.request(context=splice.replacement, max_response_tokens=0)
     held = agent.runtime.token_accounting.estimate_request(request, model=agent.model)
-    assert held + compactor._prompt_tokens() == 2_000
+    assert held + compactor._prompt_tokens() == target
     assert len(provider.requests) == 1
 
 
@@ -3725,8 +4210,9 @@ async def test_an_audits_request_and_its_summary_fit_the_window(
     tmp_path: Path,
     offset: int,
 ) -> None:
-    """As the trigger requires: ``B + s + p ≤ R`` and ``B + s + p + S(B) ≤ C``."""
+    """As the trigger requires: ``B + s + p ≤ R`` and ``B + s + p + S(B) ≤ 0.95C``."""
     window = 4_000
+    ceiling = window * 95 // 100
     provider, agent, compactor = _auditing(
         tmp_path,
         *[_Answer(summary="s")] * 2,
@@ -3751,8 +4237,8 @@ async def test_an_audits_request_and_its_summary_fit_the_window(
     lines = session.removesuffix("\n</session>").splitlines()
     held = sum(map(len, lines)) / 4
     fixed = (len(provider.requests[-1].system[0]) + len(body)) / 4
-    assert held + fixed <= window
-    assert held + fixed + summary_tokens(held) <= window
+    assert held + fixed <= ceiling
+    assert held + fixed + summary_tokens(held) <= ceiling
 
 
 @pytest.mark.asyncio
@@ -4060,10 +4546,11 @@ async def test_the_largest_fitting_prefix_reserves_summary_output(
         records=[*_records(history[: selected + 1]), first.records[-1]],
     )
     accounting = agent.runtime.token_accounting
-    assert accounting.estimate_request(first, model=agent.model) + reserve <= 4_000
-    assert accounting.estimate_request(larger, model=agent.model) + reserve > 4_000
+    ceiling = 4_000 * 95 // 100
+    assert accounting.estimate_request(first, model=agent.model) + reserve <= ceiling
+    assert accounting.estimate_request(larger, model=agent.model) + reserve > ceiling
     assert all(
-        accounting.estimate_request(r, model=agent.model) + reserve <= 4_000
+        accounting.estimate_request(r, model=agent.model) + reserve <= ceiling
         for r in provider.requests
     )
 

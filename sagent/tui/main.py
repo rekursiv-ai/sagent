@@ -1090,7 +1090,11 @@ async def _agent_action(argv: Sequence[str]) -> int:
 
         async def apply_flags(action: Setting, tail: list[str]) -> list[str]:
             rest, given = flags(tail, static=_action_options(action, tail, settings))
-            await _configure(settings, catalog=catalog, given=given)
+            commands.provider_named = await _configure(
+                settings,
+                catalog=catalog,
+                given=given,
+            )
             return rest
 
         found = await _dispatch(settings, argv, configure=apply_flags)
@@ -1250,8 +1254,8 @@ async def _configure(
     *,
     catalog: Catalog,
     given: Sequence[tuple[str, str]],
-) -> None:
-    """Apply each setting ``given``, as the prompt would, from ``harvested``."""
+) -> bool:
+    """Apply the settings ``given``; return whether one of them named the provider."""
     settings = [s for s in harvested if s.cli]
     chosen: list[tuple[Setting, str]] = []
     for name, value in given:
@@ -1278,6 +1282,7 @@ async def _configure(
         except ValueError as e:
             name = ".".join(setting.name)
             raise SettingError(f"[--{name}] {error_text(e)}") from e
+    return provider in named
 
 
 def _owned(catalog: Catalog, model: str) -> bool:

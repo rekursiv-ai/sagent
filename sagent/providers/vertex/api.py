@@ -42,6 +42,9 @@ class Vertex(Google):
     aliases: ClassVar[tuple[str, ...]] = ("vertex-ai",)
     package: ClassVar[ModuleType] = google
     base_url_variable: ClassVar[str] = "VERTEX_BASE_URL"
+    # Not Gemini's, which it would inherit: an access token lasts an hour, so
+    # one saved would sign nothing by the next session.
+    key_variable: ClassVar[str] = ""
 
     @override
     def __getitem__(self, model: str) -> GoogleModel:

@@ -595,6 +595,7 @@ class WakeSchedule:
         elapsed_sec: float,
         *,
         cache_left_sec: float,
+        call_left_sec: float = math.inf,
     ) -> NextWake:
         """Return when the next wake comes, and whether it fires without new output.
 
@@ -602,15 +603,17 @@ class WakeSchedule:
           elapsed_sec: How long the call has run.
           cache_left_sec: How long the prompt cache stays warm, less a margin;
             ``math.inf`` when it does not bound the wait.
+          call_left_sec: How long the provider still holds the call open;
+            ``math.inf`` when it has no limit. Past that limit, wake at once.
 
         Returns:
           next_wake: Its delay; a cap set it when it fires without new output.
 
         """
         paced = max(self.first_gap_sec, self.gap_growth * elapsed_sec)
-        cap = min(cache_left_sec, self.max_gap_sec)
+        cap = min(cache_left_sec, self.max_gap_sec, call_left_sec)
         return NextWake(
-            delay_sec=min(paced, cap),
+            delay_sec=max(0.0, min(paced, cap)),
             fires_even_without_new_output=cap <= paced,
         )
 

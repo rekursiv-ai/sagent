@@ -107,7 +107,6 @@ from sagent.runtime.tape import (
     TapeRef,
     calls,
     full_tape_mask,
-    parts_model_turns,
     sent_records,
     unpaired_call_ids,
     unreadable,
@@ -734,7 +733,11 @@ class Runtime:
     # to it field for field, may end first.
     def submit(
         self,
-        request: SessionCompact | SessionPrune | SessionClear | UserMessage,
+        request: SessionCompact
+        | SessionPrune
+        | SessionClear
+        | UserMessage
+        | AgentMessage,
     ) -> asyncio.Future[Outcome[SessionCompacted] | Outcome[None]]:
         """Push ``request`` now; return what resolves to how it ends.
 
@@ -1328,9 +1331,10 @@ class Runtime:
             self.recheck_quota = True
             self._end_suspension()
         if isinstance(item, SystemMessage):
-            # A nudge to a busy agent is moot: it is told again at its next idle if
-            # it still owes. Waiting on calls is busy too, and a note there would
-            # come between a call and its result, which no provider takes.
+            # Dropping a reply reminder while busy is safe: each model call lists
+            # replies owed, and the agent gets another reminder when it goes idle.
+            # A one-time notice needs ``due_after`` or it can be lost. Providers
+            # reject notes between a tool call and its result.
             if self.model_call is None and not self.running_tools:
                 self._note(item)
             else:
@@ -1738,6 +1742,7 @@ class Runtime:
         next_wake = schedule.delay_sec_until_next_wake(
             now - watch.started,
             cache_left_sec=cache_left,
+            call_left_sec=self._held_call_left_sec(watch, now),
         )
         forced = next_wake.fires_even_without_new_output
         watch.cached = (
@@ -1766,6 +1771,10 @@ class Runtime:
     def _cache_bound(self, watch: _Watch, now: float) -> float:
         """Return how long a wake of ``watch``'s call may wait for the prompt cache's sake."""
         return math.inf if watch.every_sec is not None else self._cache_left(now)
+
+    def _held_call_left_sec(self, watch: _Watch, now: float) -> float:
+        """Return how long the model's transport still holds ``watch``'s call."""
+        return self.model.capability.max_held_call_sec - (now - watch.started)
 
     # Past its lifetime the cache is cold already, and no wake can keep it.
     def _cache_left(self, now: float) -> float:
@@ -2090,10 +2099,11 @@ class Runtime:
             return True
         if at is None:
             return False
-        last = messages[at]
-        # Our summary is user text, and tells the model how to resume.
-        return isinstance(last, (UserMessage, AgentMessage, ToolMessage)) or (
-            isinstance(last, ContextCompaction) and parts_model_turns(last)
+        # A summary stands for the history it replaced, ours or the vendor's: the
+        # model goes on from it, whichever side the vendor sends its block on.
+        return isinstance(
+            messages[at],
+            (UserMessage, AgentMessage, ToolMessage, ContextCompaction),
         )
 
     def _note(self, note: SystemMessage) -> None:

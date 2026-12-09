@@ -58,20 +58,20 @@
 #   name that no longer exists.
 #
 #   # Run only the diffed files from the CWD (the AGENTS.md gate).
-#     { git --no-pager diff -z --name-only --relative --diff-filter=d --merge-base origin/main .
-#       git ls-files -z --others --exclude-standard .
-#     } | xargs -0 -r uvr --group pre-commit pre-commit run --files
+#     { git --no-pager diff --name-only --relative --diff-filter=d --merge-base -z origin/main .
+#       git ls-files --others --exclude-standard -z .
+#     } | xargs -r0 uvr --group pre-commit pre-commit run --files
 #
 #   # Harvest all changed files from the perspective of CWD.
-#     git -C "$(git rev-parse --show-toplevel)" diff -z --name-only --diff-filter=d HEAD \
-#       | xargs -0 --no-run-if-empty uvr --group pre-commit pre-commit run --files
+#     git -C "$(git rev-parse --show-toplevel)" diff --name-only --diff-filter=d HEAD -z . \
+#       | xargs -r0 uvr --group pre-commit pre-commit run --files
 #
 #   # Run only the staged files from the CWD.
-#     git --no-pager diff -z --name-only --cached --relative \
-#       | xargs -0 --no-run-if-empty uvr --group pre-commit pre-commit run --files
+#     git --no-pager diff --name-only --cached --relative -z . \
+#       | xargs -r0 uvr --group pre-commit pre-commit run --files
 #
 #   # Run all the files from CWD.
-#     git ls-files -z . | xargs -0 -r uvr --group pre-commit pre-commit run --files
+#     git ls-files -z . | xargs -r0 uvr --group pre-commit pre-commit run --files
 #
 #   One hook at a time, by id (`ruff-check`, `ty-check`, `pytest-global`, ...):
 #     uvr --group pre-commit pre-commit run ruff-check --all-files

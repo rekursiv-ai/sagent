@@ -5,7 +5,7 @@ so a rate limit one caller meets holds back every other caller on the host:
 none sends into a 429 another has already met. A rate limit holds the key until
 the server's advised time, or trips it into a doubling cooldown when the server
 named none; a reply whose headers say a window is spent holds it until the
-window resets.
+window resets. A provider that distrusts its server's advice caps both holds.
 
 Typical usage example:
 
@@ -59,6 +59,7 @@ async def retried[T](
     key: str,
     retries: int = 4,
     recheck_quota: bool = False,
+    advise_cap_sec: float | None = None,
 ) -> AsyncIterator[T]:
     """Yield what ``stream`` yields, starting it again after a short early failure.
 
@@ -75,6 +76,10 @@ async def retried[T](
       retries: The most attempts started again; ``0`` for a stream that cannot
         be, as one a process holds the conversation of.
       recheck_quota: Clear this key's cached hold once for a user-requested retry.
+      advise_cap_sec: The longest wait to trust from this endpoint's rate
+        limits; ``None`` trusts what they advise. A provider whose throttles
+        overstate their wait caps it, so the shared hold ends when the account
+        serves again.
 
     Yields:
       event: Each event of the attempt that streams.
@@ -98,10 +103,13 @@ async def retried[T](
             await asyncio.to_thread(gate.reset, key)
             return
         except RateLimitedError as failure:
+            capped = failure.capped(cap_sec=advise_cap_sec)
             # The hold or cooldown is the backoff: the next admission sits it out.
-            await _limited(gate, key, failure)
-            if attempt == retries or failure.retry_after_sec > 30.0:
-                raise
+            await _limited(gate, key, capped)
+            if attempt == retries or capped.retry_after_sec > 30.0:
+                if capped is failure:
+                    raise
+                raise capped from failure
             attempt += 1
             continue
         except RetryableError as failure:
@@ -152,20 +160,31 @@ def account_key(
     return f"{section}@{who}/{model}"
 
 
-async def observed(gate: Gate, key: str, windows: Iterable[UsageWindow]) -> None:
+async def observed(
+    gate: Gate,
+    key: str,
+    windows: Iterable[UsageWindow],
+    *,
+    advise_cap_sec: float | None = None,
+) -> None:
     """Hold ``key`` until the last spent window a reply's headers report resets.
 
     Args:
       gate: The shared state.
       key: The model and account the reply was billed to, as ``account_key``.
       windows: The windows the reply reported.
+      advise_cap_sec: The longest hold to trust from this endpoint's rate
+        limits, as ``retried`` takes it; ``None`` trusts the reported reset.
 
     """
+    now = time.time()
     until = max(
         (w.resets_at for w in windows if w.blocked and w.resets_at is not None),
-        default=0.0,
+        default=now,
     )
-    if until > time.time():
+    if advise_cap_sec is not None:
+        until = min(until, now + advise_cap_sec)
+    if until > now:
         await asyncio.to_thread(gate.hold, key, until=until)
 
 

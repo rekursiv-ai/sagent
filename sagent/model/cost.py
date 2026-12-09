@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
-from typing import Literal, Self, overload, override
+from typing import Final, Literal, Self, overload, override
 
 import math
 
@@ -20,6 +20,7 @@ from sagent.model.context import ContextSize, ContextSizeName
 
 
 __all__ = [
+    "CREDIT_USD",
     "PriceCatalog",
     "PriceCondition",
     "ServiceTier",
@@ -28,6 +29,10 @@ __all__ = [
     "TokenPrice",
     "TokenStats",
 ]
+
+
+CREDIT_USD: Final = 0.04
+"""What a Kiro credit costs, USD, as kiro.dev/pricing publishes add-on credits."""
 
 
 type ServiceTier = Literal["auto", "default", "flex", "priority", "ultrafast"]

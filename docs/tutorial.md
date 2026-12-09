@@ -18,21 +18,7 @@ pip install sagent
 
 Sagent requires Python 3.12.
 
-### Set up a provider key
-
-The examples below use Google, but any public provider works. Save your Google
-API key in the system keyring.
-
-```bash
-sagent keyring set google
-```
-
-Paste your key at the hidden prompt. Both the CLI and the Python agent below
-can use the saved key. Repeat the command to replace it. From a checkout,
-prefix `sagent` and `python` commands with `uv run`. [System keyring setup](providers.md#system-keyring)
-
-If you prefer to use an environment variable, Sagent also accepts the following.
-An environment key takes precedence over the saved keyring entry.
+Set one provider key. The examples below use Google, but any public provider works.
 
 ```bash
 export GOOGLE_API_KEY=...
@@ -182,7 +168,7 @@ Then pass `word_count` into `Agent(..., tools=[word_count])`.
 
 ## Troubleshooting
 
-- If Google reports a missing API key, run `sagent keyring set google`, set `GOOGLE_API_KEY`, or choose a configured provider with `--provider`.
+- Missing API key: set the provider key or choose another provider with `--provider`.
 - Unknown model: pass a model ID supported by the selected provider.
 - Session surprises: use `--session PATH` to name a journal file, or `--ephemeral` to keep no journal and no memories.
 - Tool access: tools operate in the user's environment. Only pass tools the agent needs.

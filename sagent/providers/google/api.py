@@ -18,12 +18,12 @@ import os
 
 from treekle import from_plain, json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError
+from sagent.model.exceptions import DisconnectedError
 from sagent.providers import google
 from sagent.providers.google import wire
-from sagent.providers.keyring import stored_key
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, retried
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.table import HasModels
 from sagent.types import AsyncResource
 
@@ -48,14 +48,15 @@ else:
 __all__ = ["Google", "GoogleModel"]
 
 
-class Google(HasModels, AsyncResource):
+class Google(HasSavedKey, HasModels, AsyncResource):
     """Gemini models, billed to the API key in ``GOOGLE_API_KEY`` or ``GEMINI_API_KEY``.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      api_key: The API key; empty reads Google's environment variables.
+      api_key: The API key; empty reads Google's environment variables, then
+        the key saved.
       base_url: The endpoint, up to and including its version (``/v1beta``);
         empty reads ``base_url_variable``, then uses Google's Generative
         Language API.
@@ -65,8 +66,8 @@ class Google(HasModels, AsyncResource):
 
     section: ClassVar[str] = "google"
     aliases: ClassVar[tuple[str, ...]] = ("google-api", "gapi")
-    key_variable: ClassVar[str] = "GOOGLE_API_KEY"
     package: ClassVar[ModuleType] = google
+    key_variable: ClassVar[str] = "GOOGLE_API_KEY"
 
     # Google's SDK names it, but holds the origin there and adds the version
     # itself; here it holds what ``base_url`` holds.
@@ -104,12 +105,11 @@ class Google(HasModels, AsyncResource):
         """Return ``()``: Gemini reports no rate-limit windows."""
         return ()
 
-    def gate_key(self, model: str, *, api_key: str = "") -> str:
+    def gate_key(self, model: str) -> str:
         """Return the key every call to ``model`` on this account is paced by.
 
         Args:
           model: The model called, as the catalog names it.
-          api_key: The API key used for the request, when already resolved.
 
         Returns:
           key: As ``account_key`` makes it, for this API key and endpoint.
@@ -118,7 +118,7 @@ class Google(HasModels, AsyncResource):
         return account_key(
             self.section,
             model=model,
-            credential=f"{self._base_url}\0{api_key or self._key()}",
+            credential=f"{self._base_url}\0{self._key()}",
         )
 
     def __getitem__(self, model: str) -> GoogleModel:
@@ -141,19 +141,22 @@ class Google(HasModels, AsyncResource):
           headers: The Google API key header.
 
         """
-        key = self._key() or await stored_key(self.key_variable, "GEMINI_API_KEY")
+        key = self._key()
         if not key:
-            raise AuthError("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set.")
+            raise self._missing_key_error(
+                "Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set",
+                fix="set one",
+            )
         return {"x-goog-api-key": key}
 
     def _key(self) -> str:
-        """Return the API key given, else the environment's; ``""`` for none."""
+        """Return the API key given, else the environment's, else the saved one."""
         # Google's own SDK reads both, the first winning.
         return (
             self._api_key
-            or os.environ.get(self.key_variable)
+            or os.environ.get("GOOGLE_API_KEY")
             or os.environ.get("GEMINI_API_KEY")
-            or ""
+            or self.saved_key()
         )
 
     async def reauthenticate(self, *, rejected: Mapping[str, str]) -> bool:
@@ -249,25 +252,17 @@ class Google(HasModels, AsyncResource):
         """
         url = f"{self.endpoint('streamGenerateContent', model=model)}?alt=sse"
         posted = await self.envelope(body, model=model, request=request)
-        first = [await self.credentials()]
-        key = self.gate_key(model, api_key=first[0].get("x-goog-api-key", ""))
         opened: list[AsyncGenerator[dict[str, object]]] = []
 
         def started() -> AsyncGenerator[dict[str, object]]:
-            opened.append(
-                self._attempt(
-                    url,
-                    body=posted,
-                    credentials=first.pop() if first else None,
-                ),
-            )
+            opened.append(self._attempt(url, body=posted))
             return opened[-1]
 
         try:
             async for event in retried(
                 started,
                 gate=self.resources.gate,
-                key=key,
+                key=self.gate_key(model),
                 recheck_quota=request.recheck_quota,
             ):
                 yield event
@@ -312,10 +307,9 @@ class Google(HasModels, AsyncResource):
         url: str,
         *,
         body: Mapping[str, object],
-        credentials: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[dict[str, object]]:
         """Stream one attempt at the reply to ``body``, as events."""
-        async with self._reply(url, body=body, credentials=credentials) as response:
+        async with self._reply(url, body=body) as response:
             async for event in wire.events(response.aiter_lines()):
                 yield self.unwrap(event)
 
@@ -325,16 +319,13 @@ class Google(HasModels, AsyncResource):
         url: str,
         *,
         body: Mapping[str, object],
-        credentials: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[httpx2.Response]:
         """Open the reply to ``body``, renewing the login once on a 401."""
         renewable = True
         try:
             while True:
-                sent = await self.credentials() if credentials is None else credentials
-                credentials = None
                 headers = {
-                    **sent,
+                    **await self.credentials(),
                     "content-type": "application/json",
                 }
                 async with contextlib.aclosing(
