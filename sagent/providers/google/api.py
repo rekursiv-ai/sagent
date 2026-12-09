@@ -18,11 +18,12 @@ import os
 
 from treekle import from_plain, json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError
+from sagent.model.exceptions import DisconnectedError
 from sagent.providers import google
 from sagent.providers.google import wire
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, retried
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.table import HasModels
 from sagent.types import AsyncResource
 
@@ -47,14 +48,15 @@ else:
 __all__ = ["Google", "GoogleModel"]
 
 
-class Google(HasModels, AsyncResource):
+class Google(HasSavedKey, HasModels, AsyncResource):
     """Gemini models, billed to the API key in ``GOOGLE_API_KEY`` or ``GEMINI_API_KEY``.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      api_key: The API key; empty reads Google's environment variables.
+      api_key: The API key; empty reads Google's environment variables, then
+        the key saved.
       base_url: The endpoint, up to and including its version (``/v1beta``);
         empty reads ``base_url_variable``, then uses Google's Generative
         Language API.
@@ -65,6 +67,7 @@ class Google(HasModels, AsyncResource):
     section: ClassVar[str] = "google"
     aliases: ClassVar[tuple[str, ...]] = ("google-api", "gapi")
     package: ClassVar[ModuleType] = google
+    key_variable: ClassVar[str] = "GOOGLE_API_KEY"
 
     # Google's SDK names it, but holds the origin there and adds the version
     # itself; here it holds what ``base_url`` holds.
@@ -140,17 +143,20 @@ class Google(HasModels, AsyncResource):
         """
         key = self._key()
         if not key:
-            raise AuthError("Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set.")
+            raise self._missing_key_error(
+                "Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set",
+                fix="set one",
+            )
         return {"x-goog-api-key": key}
 
     def _key(self) -> str:
-        """Return the API key given, else the environment's; ``""`` for none."""
+        """Return the API key given, else the environment's, else the saved one."""
         # Google's own SDK reads both, the first winning.
         return (
             self._api_key
             or os.environ.get("GOOGLE_API_KEY")
             or os.environ.get("GEMINI_API_KEY")
-            or ""
+            or self.saved_key()
         )
 
     async def reauthenticate(self, *, rejected: Mapping[str, str]) -> bool:

@@ -109,6 +109,7 @@ class KimiCode(Moonshot):
 
     # ``HasLogin`` declares ``headless``'s default, so callers may omit it; a key
     # needs no browser, so no value is observable.
+    @override
     async def login(
         self,
         *,

@@ -96,10 +96,12 @@ def _port(argv: list[str]) -> str:
 
 
 @pytest.mark.asyncio
-async def test_the_key_is_the_one_given_else_its_variable_else_local(
+async def test_the_key_is_the_one_given_else_its_variable_else_saved_else_local(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert await LlamaCpp().credentials() == {"authorization": "Bearer local"}
+    await LlamaCpp().save_key("sk-saved")
+    assert await LlamaCpp().credentials() == {"authorization": "Bearer sk-saved"}
     monkeypatch.setenv("LLAMA_CPP_API_KEY", "sk-env")
     assert await LlamaCpp().credentials() == {"authorization": "Bearer sk-env"}
     assert await LlamaCpp(api_key="sk-given").credentials() == {

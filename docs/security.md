@@ -53,7 +53,9 @@ With a journal file, `Bash` writes a cut command's whole output beside it. Journ
 
 ## Credentials
 
-Public providers read API keys from environment variables. Keep keys in your shell, secret manager, or CI secret store.
+Public providers read an API key from its environment variable first, then from a key saved with `sagent login --provider NAME` (or `save_key` in Python). In CI, and wherever a secret manager is at hand, keep keys there and pass them by the environment.
+
+A saved key is a plaintext file, `<config>/rekursiv-ai/secrets/<provider>.json`, with owner-only permissions (`0600`; a directory Sagent makes for it is `0700`). It is not encrypted: any process running as that user, and anyone who can read that user's files or backups of them, can read the key. Delete the file to forget the key.
 
 Common environment variables:
 
@@ -68,7 +70,9 @@ SEMANTIC_SCHOLAR_API_KEY=...
 OPENALEX_EMAIL=...
 ```
 
-Keep keys in the environment so secrets stay out of shell history and process listings.
+Give a key by the environment, or to `sagent login` at its prompt or on standard input, never as a command-line argument: that keeps it out of shell history and process listings. `sagent login` does not echo the key or print it back.
+
+If you sign in to a subscription for everyday work and also hold an API key billed per call, such as an organization's, keep the key out of your shell profile and out of `sagent login`, and give it only to the jobs meant to spend it: [Subscriptions and API keys](providers.md#subscriptions-and-api-keys) shows how.
 
 ## Shell and filesystem safety
 

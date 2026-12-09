@@ -1337,6 +1337,54 @@ def test_login_to_a_provider_without_one_is_an_error(
     del script
 
 
+def test_login_with_a_key_piped_saves_it_and_prints_none_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``sagent login --provider anthropic < key``: all a cron job's sign-in takes."""
+    _argv(monkeypatch, "login", "--provider", "anthropic")
+    _stdin(monkeypatch, "sk-piped\n")
+    assert main.main() == 0
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ("anthropic signed in\n", "anthropic API key: ")
+    saved = config_dir() / "rekursiv-ai" / "secrets" / "anthropic.json"
+    assert json_loads(saved.read_text(), dict[str, str]) == {"api_key": "sk-piped"}
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600
+
+
+def test_login_saves_no_key_for_a_provider_the_command_did_not_name(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A key saved for the provider a session starts on would bill every later one."""
+    monkeypatch.setenv("SAGENT_PROVIDER", "anthropic")
+    _argv(monkeypatch, "login")
+    _stdin(monkeypatch, "sk-piped\n")
+    assert main.main() == 1
+    said = capsys.readouterr()
+    assert (said.out, said.err) == (
+        "",
+        (
+            "Error: anthropic has no interactive sign-in; save an API key with"
+            " `sagent login --provider anthropic`, or sign in to a subscription"
+            ' (docs/providers.md, "Subscriptions and API keys")\n'
+        ),
+    )
+    assert not (config_dir() / "rekursiv-ai" / "secrets").exists()
+
+
+def test_login_to_a_provider_that_takes_no_key_says_so(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _argv(monkeypatch, "login", "--provider", "ollama")
+    _stdin(monkeypatch, "sk-piped\n")
+    assert main.main() == 1
+    said = capsys.readouterr()
+    assert (said.out, said.err) == ("", "Error: AuthError: ollama takes no API key.\n")
+    assert not (config_dir() / "rekursiv-ai" / "secrets").exists()
+
+
 class _Pasting(ScriptedProvider):
     """Signs in by asking the terminal for the address its page landed on."""
 

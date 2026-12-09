@@ -20,11 +20,12 @@ import time
 
 from treekle import from_plain, json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError
+from sagent.model.exceptions import DisconnectedError
 from sagent.providers import anthropic
 from sagent.providers.anthropic import wire
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, observed, retried
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.table import HasModels
 from sagent.providers.workload_identity import WorkloadIdentity
 from sagent.types import AsyncResource
@@ -57,13 +58,13 @@ __all__ = ["EXCHANGE_URL", "Anthropic", "AnthropicModel", "exchange"]
 EXCHANGE_URL: Final = "https://api.anthropic.com/v1/oauth/token"
 
 
-class Anthropic(HasModels, AsyncResource):
+class Anthropic(HasSavedKey, HasModels, AsyncResource):
     """Claude models, billed to the API key in ``ANTHROPIC_API_KEY``.
 
     With no key, ``ANTHROPIC_IDENTITY_TOKEN_COMMAND`` turns on workload identity,
     with ``ANTHROPIC_FEDERATION_RULE_ID``, ``ANTHROPIC_ORGANIZATION_ID``,
     ``ANTHROPIC_SERVICE_ACCOUNT_ID`` and ``ANTHROPIC_WORKSPACE_ID``. A key wins, as in
-    Anthropic's own SDK.
+    Anthropic's own SDK; a saved key signs only when the command is not set.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
@@ -77,6 +78,7 @@ class Anthropic(HasModels, AsyncResource):
     section: ClassVar[str] = "anthropic"
     aliases: ClassVar[tuple[str, ...]] = ("anthropic-api", "aapi")
     package: ClassVar[ModuleType] = anthropic
+    key_variable: ClassVar[str] = "ANTHROPIC_API_KEY"
 
     base_url_variable: ClassVar[str] = "ANTHROPIC_BASE_URL"
     """The environment variable overriding the endpoint's origin, as in Claude Code."""
@@ -128,8 +130,7 @@ class Anthropic(HasModels, AsyncResource):
         return account_key(
             self.section,
             model=model,
-            credential=os.environ.get("ANTHROPIC_ORGANIZATION_ID")
-            or os.environ.get("ANTHROPIC_API_KEY", ""),
+            credential=os.environ.get("ANTHROPIC_ORGANIZATION_ID") or self._key(),
         )
 
     def __getitem__(self, model: str) -> AnthropicModel:
@@ -148,18 +149,19 @@ class Anthropic(HasModels, AsyncResource):
         """Return the headers that authenticate a request.
 
         Returns:
-          headers: The stored key, or a workload identity bearer token.
+          headers: The key set, else a workload identity bearer token, else the
+            key saved.
 
         Raises:
-          AuthError: Neither a key nor an identity command is set.
+          AuthError: No key is set or saved, and no identity command is set.
 
         """
-        key = os.environ.get("ANTHROPIC_API_KEY") or ""
+        key = self._key()
         if key:
             return {"x-api-key": key}
         command = os.environ.get("ANTHROPIC_IDENTITY_TOKEN_COMMAND", "")
         if not command:
-            raise AuthError("ANTHROPIC_API_KEY is not set.")
+            raise self._missing_key_error(f"{self.key_variable} is not set")
         if self._identity is None:
             self._identity = WorkloadIdentity(
                 resources=self._resources,
@@ -270,6 +272,15 @@ class Anthropic(HasModels, AsyncResource):
             headers=headers,
         ) as response:
             return json_loads(await response.aread(), dict[str, object])
+
+    # What paces a call is what signs it: with the identity command set, a saved
+    # key is never sent.
+    def _key(self) -> str:
+        """Return the key sent: the variable's, else the saved one unless the command signs."""
+        key = os.environ.get(self.key_variable, "")
+        if key or os.environ.get("ANTHROPIC_IDENTITY_TOKEN_COMMAND", "") != "":
+            return key
+        return self.saved_key()
 
     @contextlib.asynccontextmanager
     async def _reply(

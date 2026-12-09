@@ -153,7 +153,10 @@ def test_a_scripted_provider_is_a_provider_too() -> None:
 
 
 def test_a_provider_without_a_login_is_no_login() -> None:
-    assert not isinstance(OpenAI(), HasLogin)
+    assert not isinstance(SelfHosted(), HasLogin)
+    # An API key's sign-in saves its one key; it keeps no accounts.
+    assert isinstance(OpenAI(), HasLogin)
+    assert not isinstance(OpenAI(), HasLogins)
     assert isinstance(OpenAISub(), HasLogin)
     assert isinstance(GoogleCLI(), HasLogin)
     assert isinstance(OpenAISub(), HasLogins)

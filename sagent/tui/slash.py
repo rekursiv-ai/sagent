@@ -59,6 +59,7 @@ from sagent.host.strings import ServeDirs
 from sagent.journal.types import AgentIdle, UserMessage
 from sagent.lib.userdirs import config_dir, state_dir
 from sagent.providers.login import SIGN_IN_ERRORS, headless_wanted
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.types import HasLogin, HasLogins
 from sagent.runtime import types
 from sagent.settings.exceptions import SettingError
@@ -87,7 +88,7 @@ if TYPE_CHECKING:
 
     from sagent.agent.team import Team
     from sagent.agent.types import Agent
-    from sagent.providers.types import ModelCatalog
+    from sagent.providers.types import ModelCatalog, Provider
     from sagent.settings.types import HasSettings
     from sagent.tui.types import ThinkingView
 
@@ -156,6 +157,9 @@ class Commands:
         self.allowed = allowed
         self.done = False
         """Whether ``/quit`` or ``/exit`` ran."""
+        self.provider_named = False
+        """Whether the command line named the provider, as ``sagent login --provider``
+        does: only then does ``login`` save an API key."""
         self._tasks: set[asyncio.Task[None]] = set()
         self._children: dict[str, Commands] = {}
 
@@ -687,8 +691,11 @@ class Commands:
         if parsed is None:
             return parser.format_help()
         provider = self.agent.model.provider
-        if not isinstance(provider, HasLogin):
-            raise SettingError(f"{provider.name} has no interactive sign-in")
+        # A key saved from the provider a session merely started on would bill
+        # every later session that finds it, unasked.
+        keyed = isinstance(provider, HasSavedKey) and provider.signs_in_by_key()
+        if not isinstance(provider, HasLogin) or (keyed and not self.provider_named):
+            raise SettingError(_no_sign_in(provider))
         if self.catalog.account is not None and not isinstance(provider, HasLogins):
             raise SettingError(
                 f"{provider.name} supports only the default account; use /account default",
@@ -912,6 +919,18 @@ def help_text(
 
 def _print_note(print_output: Callable[[CommandOutput], None], text: str) -> None:
     print_output(CommandOutput(text=text, tone="note"))
+
+
+def _no_sign_in(provider: Provider) -> str:
+    """Return why ``login`` refuses ``provider``, and how an API key is saved instead."""
+    refusal = f"{provider.name} has no interactive sign-in"
+    if not isinstance(provider, HasSavedKey) or not provider.key_variable:
+        return refusal
+    return (
+        f"{refusal}; save an API key with `sagent login --provider {provider.name}`,"
+        ' or sign in to a subscription (docs/providers.md, "Subscriptions and API'
+        ' keys")'
+    )
 
 
 def _login_parser() -> ActionParser:

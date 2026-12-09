@@ -22,6 +22,113 @@ that prints an identity token, with `OPENAI_IDENTITY_PROVIDER_ID` and
 `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_SERVICE_ACCOUNT_ID` and
 `ANTHROPIC_WORKSPACE_ID`. A key wins when both are set.
 
+## Subscriptions and API keys
+
+A provider is billed one of two ways:
+
+| Kind | Providers | Billed | Signed in by |
+| --- | --- | --- | --- |
+| Subscription | `anthropic-cli` (the `claude` login), `openai-sub` (a ChatGPT plan), `google-cli`, `kiro-cli`, `kimi-code` (a Kimi Code plan) | A monthly plan, within its quota | The vendor's own login: `sagent login --provider NAME` |
+| API key | `anthropic`, `openai`, `google`, `deepseek`, and every other provider that names a key variable | Every call | Its environment variable, or a key saved with `sagent login --provider NAME` |
+
+What decides the kind is how a call is billed, not what signs it: `kimi-code` signs with a key the plan issues, `KIMI_CODE_API_KEY`, yet each call spends the plan's quota, so it is a subscription, with a named account per plan and a spent quota moving to the next, as the others do.
+
+A call on a subscription costs nothing beyond the plan, and a call on an API key is billed, so use subscriptions by default and API keys on purpose.
+
+Say which you mean. Sagent starts on the first provider in its list, `anthropic`, an API key, unless `--provider` or `SAGENT_PROVIDER` names another; and a model named without its provider (`--model opus-5.5`) is asked of the provider in use first, then of each provider in list order, where an API-key provider comes before its subscription.
+
+### Subscriptions only
+
+```bash
+sagent login --provider anthropic-cli    # once per login
+sagent login --provider openai-sub
+```
+
+and in your shell profile:
+
+```bash
+export SAGENT_PROVIDER=anthropic-cli
+export SAGENT_ALLOW_PROVIDERS=anthropic-cli,openai-sub
+```
+
+The allow-list keeps a session, and every agent it starts, off the API-key providers. A second login of one subscription is a named account: `sagent login --provider anthropic-cli --account work`, chosen with `--account work`. When a call spends a login's quota, Sagent moves it to the next login with quota left, in the order `/login.precedence` sets.
+
+### API keys only
+
+With no subscription, as with DeepSeek, give the key once and start on its provider:
+
+```bash
+printf '%s\n' "$KEY" | sagent login --provider deepseek   # or export DEEPSEEK_API_KEY
+export SAGENT_PROVIDER=deepseek
+```
+
+Saving the key is safe here: no subscription stands to be displaced by it. A rate limit on the key is waited out. One key is saved for each provider; a second key of the same provider is not stored: give it in the environment of the job that spends it, as below.
+
+### Both on one machine
+
+Keep the key out of everyday sessions and give it only to the jobs meant to spend it:
+
+- Do not export the key from your shell profile, and do not save it with `sagent login`. Either way every later session can find it. `claude` itself also prefers an exported `ANTHROPIC_API_KEY` over its login, so a key in the profile quietly moves your own work onto it.
+- Limit everyday sessions to your subscriptions, as above.
+- Run a job that should use the key through a small wrapper that puts the key in that one command's environment and allows only the API-key providers. A missing or rejected key then fails the job, instead of falling back to your subscription:
+
+  ```bash
+  #!/usr/bin/env bash
+  # with-api-keys: run one command with the API keys in ~/.secrets/api-keys.env (mode 600).
+  set -euo pipefail
+  set -a; . ~/.secrets/api-keys.env; set +a   # ANTHROPIC_API_KEY=..., OPENAI_API_KEY=...
+  export SAGENT_ALLOW_PROVIDERS=anthropic,openai
+  unset SAGENT_PROVIDER                       # a provider named here joins the allowed ones
+  exec "$@"
+  ```
+
+  ```bash
+  with-api-keys sagent --provider anthropic < task.md
+  ```
+
+The wrapper reads the key from a file rather than taking it as an argument, so it stays out of process listings. A rate limit on the key is the key's own: Sagent waits it out and never moves the job to a subscription or to another key.
+
+## Where a key comes from
+
+Every API-key provider looks for its key in the same order, and uses the first
+it finds:
+
+1. `api_key=`, where the provider's constructor takes one.
+2. Its environment variable (`OPENAI_API_KEY`; Google reads `GOOGLE_API_KEY`,
+   then `GEMINI_API_KEY`).
+3. Workload identity, for `OpenAI` and `Anthropic`, when its token command is
+   set.
+4. The key saved for the provider.
+
+A key is saved from a program, with no terminal and no environment variable:
+
+```python
+from sagent.providers.openai.api import OpenAI
+
+await OpenAI().save_key(key)
+```
+
+or from a shell, typed without echo at a terminal, else read from standard
+input:
+
+```bash
+sagent login --provider openai
+printf '%s\n' "$KEY" | sagent login --provider openai
+```
+
+Neither prints the key. It is kept in
+`<config>/rekursiv-ai/secrets/<provider>.json`, one key for each provider: a
+plaintext file that only its owner can read (mode `0600`; a directory Sagent
+makes for it is `0700`). Anyone who can read that user's files can read the
+key. In CI, or wherever a secret manager is at hand, keep the key there and
+pass it by the environment variable instead.
+
+`sagent login` saves a key only for the provider `--provider` names. Without
+it, and at the prompt, `/login` on an API-key provider saves nothing and says
+how. A request with no key says which variable is unset and the `sagent login`
+command that saves one. A provider that takes no key (`Ollama`, `LMStudio`,
+`Vertex`, `SelfHosted`) saves none.
+
 An environment variable moves each provider's endpoint, to a proxy or a
 gateway; `base_url=` wins over it:
 
@@ -50,7 +157,7 @@ async with ModelCatalog() as catalog:
     utility = catalog["google"]["utility"]
 ```
 
-A provider also works alone. API-key providers read their key from the environment when a request is made:
+A provider also works alone. API-key providers look for their key when a request is made, in the environment and then in the key saved:
 
 ```python
 from sagent.providers.google.api import Google
@@ -85,8 +192,9 @@ sagent --provider google --model gemini-pro-3.1
 
 `--provider` takes the name `ModelCatalog` offers the provider under, in any case and with or without separators (`Google`, `openai_sub`), or an alias (`gapi`, `acli`).
 
-If no provider answers to the name, Sagent reports an error. Keep API keys in
-the environment so secrets do not land in shell history.
+If no provider answers to the name, Sagent reports an error. No flag takes a
+key, so none lands in shell history: set the provider's variable, or save the
+key with `sagent login --provider NAME`.
 
 ## Provider inference
 
@@ -135,6 +243,9 @@ async with Kimi() as kimi:
 
 `Kimi(api_key=..., base_url=...)` overrides the key and the class `url` at construction time.
 Set `base_url_variable` to name an environment variable read between the two.
+A subclass that names a `key_variable` saves and reads a key as every API-key
+provider does: `await Kimi().save_key(key)` writes `moonshot.json`, named for
+its `section`. One that names none takes no key.
 
 ## Self-hosted HuggingFace models
 

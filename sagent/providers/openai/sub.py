@@ -106,6 +106,7 @@ class OpenAISub(OpenAI):
         account = credentials["chatgpt-account-id"]
         return account_key(self.section, model=model, account=account)
 
+    @override
     async def login(self, *, headless: bool = False) -> None:
         """Sign in through the browser, or with a device code when headless."""
         await self._login.sign_in(headless=headless)

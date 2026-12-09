@@ -27,10 +27,11 @@ import os
 
 from treekle import json_dumps, json_loads
 
-from sagent.model.exceptions import AuthError, DisconnectedError, UnknownModelError
+from sagent.model.exceptions import DisconnectedError, UnknownModelError
 from sagent.providers.openai import chat, responses, token_count, wire
 from sagent.providers.resources import SharedResources
 from sagent.providers.retry import account_key, observed, retried
+from sagent.providers.saved_key import HasSavedKey
 from sagent.providers.table import HasModels, ModelTable
 from sagent.types import AsyncResource
 
@@ -67,14 +68,14 @@ class Reader(Protocol):
         ...
 
 
-class OpenAICompatible(HasModels, AsyncResource):
+class OpenAICompatible(HasSavedKey, HasModels, AsyncResource):
     """Models of one OpenAI-compatible endpoint, over Chat Completions.
 
     Args:
       name: The name the catalog knows this provider by; the section by default.
       resources: What this shares with other providers; ``None`` makes and
         closes its own.
-      api_key: The key; empty reads ``key_variable``.
+      api_key: The key; empty reads ``key_variable``, then the key saved.
       base_url: The endpoint; empty reads ``base_url_variable``, then ``url``.
       models: A caller's priced model catalog; ``None`` uses the shipped catalog.
 
@@ -82,9 +83,6 @@ class OpenAICompatible(HasModels, AsyncResource):
 
     url: ClassVar[str] = ""
     """The endpoint, up to and including its version (``.../v1``)."""
-
-    key_variable: ClassVar[str] = ""
-    """The environment variable holding the key; empty for an endpoint with none."""
 
     path: ClassVar[str] = "/chat/completions"
     """Where under ``url`` a reply is streamed from."""
@@ -206,8 +204,12 @@ class OpenAICompatible(HasModels, AsyncResource):
         return self.key_variable
 
     def api_key(self) -> str:
-        """Return the key this account sends, from its constructor or environment."""
-        return self._api_key or os.environ.get(self.key_variable_name()) or ""
+        """Return the key this account sends: its constructor's, environment's, or saved."""
+        return (
+            self._api_key
+            or os.environ.get(self.key_variable_name())
+            or self.saved_key()
+        )
 
     async def credentials(self) -> dict[str, str]:
         """Return the headers that authenticate a request.
@@ -216,7 +218,7 @@ class OpenAICompatible(HasModels, AsyncResource):
           headers: The bearer key; none for an endpoint that takes no key.
 
         Raises:
-          AuthError: The key variable is named but not set.
+          AuthError: The key variable is named, but neither set nor saved.
 
         """
         variable = self.key_variable_name()
@@ -224,7 +226,7 @@ class OpenAICompatible(HasModels, AsyncResource):
         if key:
             return {self.key_header: f"{self.key_prefix}{key}"}
         if variable:
-            raise AuthError(f"{variable} is not set.")
+            raise self._missing_key_error(f"{variable} is not set")
         return {}
 
     async def reauthenticate(self) -> bool:

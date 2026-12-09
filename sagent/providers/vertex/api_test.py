@@ -13,6 +13,7 @@ import pytest
 
 from sagent.journal.types import ToolCall, UserMessage
 from sagent.lib.posix.child import Child
+from sagent.lib.userdirs import config_dir
 from sagent.model.exceptions import AuthError
 from sagent.model.types import Request, Response
 from sagent.providers.google.api import Google
@@ -209,6 +210,29 @@ async def test_vertex_command_start_failure_is_actionable(
     monkeypatch.setattr(Child, "start", failed)
     with pytest.raises(AuthError, match="configure gcloud ADC"):
         await Vertex().credentials()
+
+
+@pytest.mark.asyncio
+async def test_vertex_saves_no_key_and_reads_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its token is short-lived; a saved one would sign nothing an hour on."""
+    for name in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    left = config_dir() / "rekursiv-ai" / "secrets" / "vertex.json"
+    left.parent.mkdir(parents=True)
+    left.write_text('{"api_key": "left"}')
+    provider = Vertex()
+    assert provider.saved_key() == ""
+    assert provider.gate_key("m") == Google().gate_key("m").replace(
+        "google@",
+        "vertex@",
+    )
+    with pytest.raises(AuthError, match=r"^vertex takes no API key\.$"):
+        await provider.save_key("token")
+    with pytest.raises(AuthError, match=r"^vertex takes no API key\.$"):
+        await provider.login()
+    assert left.read_text() == '{"api_key": "left"}'
 
 
 def _resources(handler: Callable[[httpx2.Request], httpx2.Response]) -> SharedResources:

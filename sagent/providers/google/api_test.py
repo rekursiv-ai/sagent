@@ -114,11 +114,30 @@ def test_the_endpoint_is_the_base_url_given_else_google_gemini_base_url(
 @pytest.mark.asyncio
 async def test_no_key_is_an_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GOOGLE_API_KEY")
-    with pytest.raises(
-        AuthError,
-        match=r"^Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set\.$",
-    ):
+    with pytest.raises(AuthError) as missing:
         await Google().credentials()
+    assert str(missing.value) == (
+        "Neither GOOGLE_API_KEY nor GEMINI_API_KEY is set; set one, or run"
+        " `sagent login --provider google` to save one."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_saved_key_signs_when_neither_variable_is_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await Google().save_key("AIza-saved")
+    assert await Google().credentials() == {"x-goog-api-key": "AIza-test"}
+    assert await Google(api_key="AIza-given").credentials() == {
+        "x-goog-api-key": "AIza-given",
+    }
+    monkeypatch.delenv("GOOGLE_API_KEY")
+    assert await Google().credentials() == {"x-goog-api-key": "AIza-saved"}
+    saved = Google().gate_key("gemini-pro")
+    assert saved == Google(api_key="AIza-saved").gate_key("gemini-pro")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-m")
+    assert await Google().credentials() == {"x-goog-api-key": "AIza-m"}
+    assert Google().gate_key("gemini-pro") != saved
 
 
 @pytest.mark.asyncio

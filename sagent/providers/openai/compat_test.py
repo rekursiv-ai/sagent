@@ -232,6 +232,49 @@ async def test_credentials_are_the_key_given_else_the_keys_variable(
 
 
 @pytest.mark.asyncio
+async def test_a_saved_key_signs_a_request_when_none_is_given_or_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _Vendor().save_key("sk-saved")
+    assert await _Vendor(api_key="sk-given").credentials() == {
+        "authorization": "Bearer sk-given",
+    }
+    assert await _Vendor().credentials() == {"authorization": "Bearer sk-vendor"}
+    monkeypatch.delenv("VENDOR_API_KEY")
+    server = _Server(replies=[_ok()])
+    async with _Served(server) as shared:
+        await _stream(_Vendor(resources=shared)["default"])
+    assert server.requests[0].headers["authorization"] == "Bearer sk-saved"
+    # The key sent paces the call, whether saved or given.
+    paced = _Vendor().gate_key("kimi-3.0", credentials={})
+    assert paced == _Vendor(api_key="sk-saved").gate_key("kimi-3.0", credentials={})
+    assert "sk-saved" not in paced
+
+
+@pytest.mark.asyncio
+async def test_a_missing_key_names_its_variable_and_how_to_save_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VENDOR_API_KEY")
+    with pytest.raises(AuthError) as missing:
+        await _Vendor(name="kimi-work").credentials()
+    assert str(missing.value) == (
+        "VENDOR_API_KEY is not set; set it, or run"
+        " `sagent login --provider moonshot` to save one."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_vendor_that_names_no_key_variable_saves_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_Vendor, "key_variable", "")
+    with pytest.raises(AuthError, match=r"^moonshot takes no API key\.$"):
+        await _Vendor().save_key("sk-a")
+    assert await _Vendor().credentials() == {}
+
+
+@pytest.mark.asyncio
 async def test_the_endpoint_is_the_base_url_given_else_the_vendors() -> None:
     assert await _Vendor().endpoint() == "https://api.vendor.test/v1"
     assert (
