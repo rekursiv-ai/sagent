@@ -1,271 +1,531 @@
-"""Test the Harbor launcher at its process boundary."""
+"""Tests for the sandbox runner's command line, with trials and hosts faked."""
 
 from __future__ import annotations
 
-from importlib.machinery import ModuleSpec
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
-from unittest.mock import Mock
 
-import subprocess
-import sys
+import logging
+
+from treekle import json_dumps, to_plain
 
 import pytest
 
-from sagent.scripts.terminalbench import cli
+from sagent.scripts.swebench.cli import Usage
+from sagent.scripts.terminalbench import agents, cli, process
+from sagent.scripts.terminalbench.agents import Agent, SagentConfig
+from sagent.scripts.terminalbench.process import Command, Exit
+from sagent.scripts.terminalbench.task import Task, load
+from sagent.scripts.terminalbench.trial import Grade, Host, Solve
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+    from sagent.scripts.terminalbench.process import Runner
+
+
+_TOML = '[verifier]\nenvironment_mode = "separate"\n[environment]\n'
+
+
+def _package(root: Path, name: str, *, toml: str = _TOML) -> Path:
+    package = root / "tbs" / name / "d1"
+    for folder in ("tests", "solution"):
+        (package / folder).mkdir(parents=True)
+    _ = (package / "tests" / "Dockerfile").write_text("")
+    _ = (package / "solution" / "solve.sh").write_text("true\n")
+    _ = (package / "instruction.md").write_text("Do it.")
+    _ = (package / "task.toml").write_text(toml)
+    return package
+
+
+def _trial(out: Path, name: str, *, reward: float, wall_sec: float) -> Path:
+    trial = out / name / "0"
+    trial.mkdir(parents=True)
+    solve = Solve(exit_code=0, timed_out=False, wall_sec=wall_sec)
+    _ = (trial / "solve.json").write_text(json_dumps(to_plain(solve, target=Solve)))
+    grade = Grade(rewards={"reward": reward}, exit_code=0, wall_sec=1.0)
+    _ = (trial / "grade.json").write_text(json_dumps(to_plain(grade, target=Grade)))
+    return trial
+
+
+@dataclass(slots=True, kw_only=True)
+class _Ssh:
+    free: int
+    fail: str = ""
+    calls: list[list[str]] = field(default_factory=list[list[str]])
+
+    def __call__(self, command: Command) -> Exit:
+        self.calls.append(list(command.argv))
+        if command.argv[0] == self.fail:
+            return Exit(code=255)
+        if command.argv[0] == "ssh" and command.output is not None:
+            _ = command.output.write_text(f"Avail\n{self.free}\n")
+        return Exit(code=0)
 
 
 @pytest.mark.parametrize(
-    ("pair", "arm", "agent", "model", "surface"),
-    [
-        (
-            "opus",
-            "cli",
-            "claude-code",
-            "anthropic/claude-opus-5-5",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-        ),
-        ("sol", "cli", "codex", "openai/gpt-6.2-sol", "OPENAI_API_KEY"),
-        ("neon", "cli", "antigravity-cli", "gemini/gemini-4-neon", "GEMINI_API_KEY"),
-        (
-            "opus",
-            "sagent",
-            "sagent.scripts.terminalbench.agent:Sagent",
-            "anthropic-cli/opus-5.5",
-            "container Bash",
-        ),
-        (
-            "sol",
-            "sagent",
-            "sagent.scripts.terminalbench.agent:Sagent",
-            "openai-sub/sol-6.2",
-            "container Bash",
-        ),
-        (
-            "neon",
-            "sagent",
-            "sagent.scripts.terminalbench.agent:Sagent",
-            "google-cli/gemini-neon-4.0",
-            "container Bash",
-        ),
-    ],
+    ("fail", "error"),
+    [("ssh", "ssh sf-a could not read its free space"), ("rsync", "rsync to sf-a:")],
 )
-def test_main_passes_every_pair_arm_to_harbor(
-    *,
-    pair: str,
-    arm: str,
-    agent: str,
-    model: str,
-    surface: str,
+def test_distribute_raises_when_a_copy_step_fails(
+    tmp_path: Path,
+    fail: str,
+    error: str,
+) -> None:
+    task = load(_package(tmp_path, "demo"), suite="tbs")
+    with pytest.raises(RuntimeError, match=error):
+        cli.distribute(
+            [task],
+            root=tmp_path,
+            node="sf-a",
+            run=_Ssh(free=10**9, fail=fail),
+            headroom_bytes=0,
+        )
+
+
+def test_main_distributes_to_the_named_node(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _package(tmp_path, "a")
+    sent: list[str] = []
+
+    def distribute(chosen: list[Task], *, root: Path, node: str, run: Runner) -> None:
+        del run
+        sent.extend(f"{t.name} {root} {node}" for t in chosen)
+
+    monkeypatch.setattr(cli, "distribute", distribute)
+    argv = ["distribute", "--suite", "tbs", "--images", str(tmp_path), "--node", "sf-a"]
+    assert cli.main(argv) == 0
+    assert sent == [f"a {tmp_path} sf-a"]
+
+
+@pytest.mark.parametrize("named", ["sagent", "dsh"])
+def test_main_gives_every_trial_the_same_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    named: str,
+) -> None:
+    _ = _package(tmp_path, "a")
+    made = Agent(name=named, run="go")
+    asked: list[str] = []
+
+    def venv(wheel: Path, *, root: Path, run: Runner) -> Path:
+        del run
+        asked.append(f"venv {wheel.name} {root}")
+        return tmp_path / "venv"
+
+    def sagent(config: SagentConfig, *, venv: Path) -> Agent:
+        asked.append(f"sagent {config.model} {config.effort} {venv.name}")
+        return made
+
+    def cli_agent(name: str, *, model: str, effort: str) -> Agent:
+        asked.append(f"cli {name} {model} {effort}")
+        return made
+
+    def solving(
+        task: Task,
+        agent: Callable[[Path], Agent],
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, host
+        assert cap_sec == 6000.0
+        assert agent(trial / "scratch") is made
+        return Solve(exit_code=0, timed_out=False, wall_sec=1.0)
+
+    monkeypatch.setattr(agents, "sagent_venv", venv)
+    monkeypatch.setattr(agents, "sagent", sagent)
+    monkeypatch.setattr(agents, "cli", cli_agent)
+    monkeypatch.setattr(cli, "solve", solving)
+    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", named]
+    argv += ["--out", str(tmp_path / "out"), "--model", "m", "--effort", "high"]
+    assert cli.main([*argv, "--wheel", "/w/s.whl", "--trials", "2"]) == 0
+    expected = {
+        "sagent": [
+            "venv s.whl /opt/scratch/caches/tb-sandbox/sagent",
+            "sagent m high venv",
+        ],
+        "dsh": ["cli dsh m high"],
+    }
+    assert asked == expected[named]
+
+
+def test_main_reads_a_sagent_setup_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _package(tmp_path, "a")
+    setup = tmp_path / "swarm.toml"
+    _ = setup.write_text('model = "deepseek/x"\neffort = "max"\n')
+    seen: list[SagentConfig] = []
+
+    def sagent(config: SagentConfig, *, venv: Path) -> Agent:
+        del venv
+        seen.append(config)
+        return Agent(name="sagent", run="go")
+
+    def venv(wheel: Path, *, root: Path, run: Runner) -> Path:
+        del wheel, root, run
+        return tmp_path
+
+    def solving(
+        task: Task,
+        agent: Callable[[Path], Agent],
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, agent, trial, host, cap_sec
+        return Solve(exit_code=0, timed_out=False, wall_sec=1.0)
+
+    monkeypatch.setattr(agents, "sagent_venv", venv)
+    monkeypatch.setattr(agents, "sagent", sagent)
+    argv = [
+        "report",
+        "--suite",
+        "tbs",
+        "--images",
+        str(tmp_path),
+        "--config",
+        str(setup),
+    ]
+    assert cli.main(argv) == 0
+    assert seen == []
+    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    monkeypatch.setattr(cli, "solve", solving)
+    argv[0] = "solve"
+    assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
+    assert seen == [SagentConfig(model="deepseek/x", effort="max")]
+
+
+def test_report_shows_means_per_trial_with_units(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = tmp_path / "o"
+    _ = _trial(out, "a", reward=1.0, wall_sec=60.0)
+    _ = _trial(out, "b", reward=0.0, wall_sec=180.0)
+    # A verifier that wrote no reward counts as reward 0.
+    unrewarded = _trial(out, "c", reward=1.0, wall_sec=60.0)
+    grade = Grade(exit_code=1, wall_sec=1.0, error="no reward file")
+    _ = (unrewarded / "grade.json").write_text(
+        json_dumps(to_plain(grade, target=Grade)),
+    )
+    (out / "d" / "0").mkdir(parents=True)
+
+    def spent(agent: str, log: Path) -> Usage:
+        raise AssertionError(f"only sagent's spend is read, not {agent}'s at {log}")
+
+    monkeypatch.setattr(cli, "usage", spent)
+    assert cli.report(out, agent="oracle", per_trial=True).splitlines() == [
+        "| trial | reward | graded | rate | min/trial | $/trial | in/trial | out/trial |",
+        "|-------|--------|--------|------|-----------|---------|----------|-----------|",
+        "| o     |      1 |      3 |  33% |       1.7 |       ? |        ? |         ? |",
+        "| a/0   |      1 |      1 | 100% |       1.0 |       ? |        ? |         ? |",
+        "| b/0   |      0 |      1 |   0% |       3.0 |       ? |        ? |         ? |",
+        "| c/0   |      0 |      1 |   0% |       1.0 |       ? |        ? |         ? |",
+    ]
+    assert len(cli.report(out, agent="oracle").splitlines()) == 3
+
+
+def test_report_prices_sagent_trials_from_their_journals(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = tmp_path / "sagent-x"
+    _ = _trial(out, "a", reward=1.0, wall_sec=60.0)
+    _ = _trial(out, "b", reward=1.0, wall_sec=60.0)
+    seen: list[Path] = []
+
+    def spent(agent: str, log: Path) -> Usage:
+        assert agent == "sagent"
+        seen.append(log)
+        return Usage(cost_usd=0.5, input_tokens=2000, output_tokens=300)
+
+    monkeypatch.setattr(cli, "usage", spent)
+    row = cli.report(out, agent="sagent").splitlines()[2]
+    assert (
+        row
+        == "| sagent-x |      2 |      2 | 100% |       1.0 |  $0.500 |       2k |      0.3k |"
+    )
+    assert seen == [
+        out / "a" / "0" / "logs" / "agent",
+        out / "b" / "0" / "logs" / "agent",
+    ]
+
+
+def test_report_without_graded_trials(tmp_path: Path) -> None:
+    assert cli.report(tmp_path, agent="dsh").splitlines()[2].split() == [
+        "|",
+        tmp_path.name,
+        "|",
+        "-",
+        "|",
+        "0",
+        "|",
+        "-",
+        "|",
+        "-",
+        "|",
+        "?",
+        "|",
+        "?",
+        "|",
+        "?",
+        "|",
+    ]
+
+
+def test_distribute_copies_images_and_packages_when_room_remains(
+    tmp_path: Path,
+) -> None:
+    task = load(_package(tmp_path, "demo"), suite="tbs")
+    for name in (
+        "demo@d1.sqsh",
+        "demo@d1.json",
+        "demo@d1.verifier.sqsh",
+        "demo@d1.verifier.json",
+    ):
+        _ = (tmp_path / "tbs" / name).write_bytes(b"x" * 10)
+    ssh = _Ssh(free=10**6)
+    cli.distribute([task], root=tmp_path, node="sf-a", run=ssh, headroom_bytes=100)
+    assert ssh.calls[0] == [
+        "ssh",
+        "sf-a",
+        f"mkdir -p {tmp_path} && df -B1 --output=avail {tmp_path} | tail -1",
+    ]
+    assert ssh.calls[1] == [
+        "rsync",
+        "-a",
+        "--partial",
+        "--mkpath",
+        *(str(tmp_path / "tbs" / n) for n in ("demo@d1.sqsh", "demo@d1.json")),
+        *(
+            str(tmp_path / "tbs" / n)
+            for n in ("demo@d1.verifier.sqsh", "demo@d1.verifier.json")
+        ),
+        str(tmp_path / "tbs" / "demo"),
+        f"sf-a:{tmp_path / 'tbs'}/",
+    ]
+    assert not (tmp_path / ".free").exists()
+
+
+def test_distribute_refuses_to_fill_the_node(tmp_path: Path) -> None:
+    task = load(_package(tmp_path, "demo"), suite="tbs")
+    for name in (
+        "demo@d1.sqsh",
+        "demo@d1.json",
+        "demo@d1.verifier.sqsh",
+        "demo@d1.verifier.json",
+    ):
+        _ = (tmp_path / "tbs" / name).write_bytes(b"x" * 10)
+    ssh = _Ssh(free=139)
+    with pytest.raises(RuntimeError, match="139 bytes free; the copy needs 140"):
+        cli.distribute([task], root=tmp_path, node="sf-a", run=ssh, headroom_bytes=100)
+    assert len(ssh.calls) == 1
+
+
+def test_label_names_the_setup(tmp_path: Path) -> None:
+    parser_flags = _flags(
+        tmp_path,
+        "report",
+        "--agent",
+        "sagent",
+        "--model",
+        "deepseek/x",
+        "--effort",
+        "high",
+    )
+    assert cli.label(parser_flags) == "sagent-deepseek_x-high"
+    assert cli.label(_flags(tmp_path, "--config", "swarm.toml")) == "sagent-swarm"
+    assert cli.label(_flags(tmp_path, "--agent", "oracle")) == "oracle"
+
+
+def _flags(tmp_path: Path, *argv: str) -> cli.Flags:
+    captured: list[cli.Flags] = []
+
+    def stop(flags: cli.Flags) -> list[Task]:
+        captured.append(flags)
+        raise SystemExit(0)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, "_chosen", stop)
+        with pytest.raises(SystemExit):
+            _ = cli.main(["--images", str(tmp_path), *argv])
+    return captured[0]
+
+
+def test_main_builds_from_harbor_packages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _package(tmp_path / "harbor", "a")
+    _ = _package(tmp_path / "harbor", "b", toml="[environment]\n")
+    built: list[str] = []
+
+    def build(task: Task, *, root: Path, run: Runner) -> None:
+        del run
+        built.append(f"{task.name} {root}")
+
+    monkeypatch.setattr(cli, "build", build)
+    argv = ["build", "--suite", "tbs", "--packages", str(tmp_path / "harbor")]
+    assert cli.main([*argv, "--images", str(tmp_path / "img")]) == 0
+    assert built == [f"a {tmp_path / 'img'}"]
+
+
+def test_main_builds_past_a_failure_and_names_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    calls: list[list[str]] = []
+    for name in ("a", "b", "c"):
+        _ = _package(tmp_path / "harbor", name)
+    caplog.set_level(logging.INFO)
+    built: list[str] = []
 
-    def run(argv: list[str], *, check: bool) -> subprocess.CompletedProcess[str]:
-        assert check is False
-        calls.append(argv)
-        return subprocess.CompletedProcess(argv, 3)
+    def build(task: Task, *, root: Path, run: Runner) -> None:
+        del root
+        assert run is process.run
+        if task.name != "b":
+            raise RuntimeError(f"docker build failed for {task.name}")
+        built.append(task.name)
 
-    monkeypatch.setattr(cli, "find_spec", _harbor_spec)
-    monkeypatch.delenv("CODEX_AUTH_JSON_PATH", raising=False)
-    monkeypatch.delenv("CODEX_FORCE_AUTH_JSON", raising=False)
-    monkeypatch.setattr(subprocess, "run", run)
-    bench = "terminal-bench" if (pair, arm) == ("sol", "sagent") else "swe-bench"
-    code = cli.main(
-        [
-            "--bench",
-            bench,
-            "--pair",
-            pair,
-            "--arm",
-            arm,
-            "--effort",
-            "low",
-            "--jobs-dir",
-            str(tmp_path),
-            "--n-tasks",
-            "2",
-        ],
-    )
-    assert code == 3
-    dataset = (
-        "terminal-bench/terminal-bench@5"
-        if bench == "terminal-bench"
-        else "swe-bench/swe-bench-verified@sha256:235d6032d549851a936db3b5fe08807c4d385c12ee10e7be9c9786a1ff60563c"
-    )
-    assert calls == [
-        [
-            sys.executable,
-            "-m",
-            "harbor.cli.main",
-            "run",
-            "--dataset",
-            dataset,
-            "--agent",
-            agent,
-            "--model",
-            model,
-            "--effort",
-            "low",
-            "--jobs-dir",
-            str(tmp_path / bench / pair / arm / "low"),
-            "--n-concurrent",
-            "1",
-            "--n-tasks",
-            "2",
-        ],
+    monkeypatch.setattr(cli, "build", build)
+    argv = ["build", "--suite", "tbs", "--packages", str(tmp_path / "harbor")]
+    assert cli.main([*argv, "--images", str(tmp_path / "img")]) == 1
+    assert built == ["b"]
+    assert capsys.readouterr().err == "2 failed to build: a c\n"
+    assert [(r.getMessage(), r.exc_info is not None) for r in caplog.records] == [
+        ("build a", False),
+        ("build a failed", True),
+        ("build b", False),
+        ("build c", False),
+        ("build c failed", True),
     ]
-    assert surface in capsys.readouterr().out
 
 
-def test_main_uses_defaults_and_omits_task_limit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cli, "find_spec", _harbor_spec)
-    run = Mock(return_value=subprocess.CompletedProcess([], 0))
-    monkeypatch.setattr(subprocess, "run", run)
-    assert (
-        cli.main(
-            [
-                "--bench",
-                "terminal-bench-science",
-                "--pair",
-                "neon",
-                "--arm",
-                "sagent",
-                "--concurrency",
-                "4",
-            ],
-        )
-        == 0
-    )
-    run.assert_called_once_with(
-        [
-            sys.executable,
-            "-m",
-            "harbor.cli.main",
-            "run",
-            "--dataset",
-            "terminal-bench-science/terminal-bench-science@10",
-            "--agent",
-            "sagent.scripts.terminalbench.agent:Sagent",
-            "--model",
-            "google-cli/gemini-neon-4.0",
-            "--effort",
-            "medium",
-            "--jobs-dir",
-            "/opt/scratch/artifacts/bench/harbor/terminal-bench-science/neon/sagent/medium",
-            "--n-concurrent",
-            "4",
-        ],
-        check=False,
-    )
+def test_main_refuses_an_unknown_task(tmp_path: Path) -> None:
+    _ = _package(tmp_path, "a")
+    argv = ["report", "--suite", "tbs", "--images", str(tmp_path)]
+    with pytest.raises(SystemExit) as raised:
+        _ = cli.main([*argv, "--task", "zz", "--task", "a", "--task", "y"])
+    assert str(raised.value) == "No such task in tbs: y, zz"
 
 
-def test_run_requires_harbor(
+def test_main_solves_then_grades_each_trial_then_reports(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    monkeypatch.setattr(cli, "find_spec", Mock(return_value=None))
-    run = Mock()
-    monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(SystemExit, match="2"):
-        cli.main(["--bench", "terminal-bench", "--pair", "sol", "--arm", "sagent"])
-    run.assert_not_called()
-    assert "sagent[terminalbench]" in capsys.readouterr().err
+    for name in ("a", "b"):
+        _ = _package(tmp_path, name)
+    _ = _package(tmp_path, "c", toml="[environment]\n")
+    calls: list[str] = []
+
+    def solving(
+        task: Task,
+        agent: Callable[[Path], Agent],
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        assert cap_sec == float("inf")
+        made = agent(trial / "scratch")
+        assert made.layers == (trial / "scratch" / "solution-tree",)
+        calls.append(f"solve {task.suite} {task.name} {trial.name} {host.using}")
+        done = Solve(exit_code=0, timed_out=False, wall_sec=60.0)
+        _ = (trial / "solve.json").write_text(json_dumps(to_plain(done, target=Solve)))
+        return done
+
+    def grading(task: Task, *, trial: Path, host: Host) -> Grade:
+        calls.append(f"grade {task.name} {trial.name} {host.using}")
+        done = Grade(rewards={"reward": 1.0}, exit_code=0, wall_sec=1.0)
+        _ = (trial / "grade.json").write_text(json_dumps(to_plain(done, target=Grade)))
+        return done
+
+    monkeypatch.setattr(cli, "solve", solving)
+    monkeypatch.setattr(cli, "grade", grading)
+    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    argv = ["--suite", "tbs", "--images", str(tmp_path), "--out", str(tmp_path / "out")]
+    caplog.set_level(logging.INFO)
+    named = ["--task", "a", "--task", "c"]
+    assert cli.main([*argv, *named, "--agent", "oracle", "--trials", "2"]) == 0
+    assert calls == [
+        "solve tbs a 0 bwrap",
+        "solve tbs a 1 bwrap",
+        "grade a 0 bwrap",
+        "grade a 1 bwrap",
+    ]
+    out = tmp_path / "out" / "tbs" / "oracle"
+    printed = capsys.readouterr().out.splitlines()
+    assert printed[0] == str(out)
+    assert printed[3].startswith("| oracle |      2 |      2 | 100% |")
+    assert [r.args for r in caplog.records] == [
+        ("c", "shared verifier"),
+        (out / "a" / "0", 0, 60.0),
+        (out / "a" / "1", 0, 60.0),
+        (out / "a" / "0", {"reward": 1.0}, ""),
+        (out / "a" / "1", {"reward": 1.0}, ""),
+    ]
 
 
-@pytest.mark.parametrize("missing", ["--bench", "--pair", "--arm"])
-def test_required_options_have_no_defaults(
-    missing: str,
+def test_main_logs_a_failed_solve_and_skips_its_grade(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    lookup = Mock()
-    monkeypatch.setattr(cli, "find_spec", lookup)
-    with pytest.raises(SystemExit, match="2"):
-        cli.main(
-            [
-                word
-                for flag, value in (
-                    ("--bench", "terminal-bench"),
-                    ("--pair", "sol"),
-                    ("--arm", "sagent"),
-                )
-                if flag != missing
-                for word in (flag, value)
-            ],
-        )
-    lookup.assert_not_called()
-    assert f"required: {missing}" in capsys.readouterr().err
+    _ = _package(tmp_path, "a")
+
+    def failing(
+        task: Task,
+        agent: object,
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, agent, trial, host, cap_sec
+        raise RuntimeError("squashfuse could not mount")
+
+    monkeypatch.setattr(cli, "solve", failing)
+    monkeypatch.setattr(cli, "launcher", lambda: "nsenter")
+    argv = ["--suite", "tbs", "--images", str(tmp_path), "--out", str(tmp_path / "out")]
+    assert cli.main([*argv, "--agent", "oracle"]) == 0
+    trial = tmp_path / "out" / "tbs" / "oracle" / "a" / "0"
+    [record] = caplog.records
+    assert (record.args, record.exc_info is not None) == ((trial,), True)
+    assert not trial.exists()
 
 
-@pytest.mark.parametrize("flag", ["--n-tasks", "--concurrency"])
-def test_trial_counts_require_integers(
-    flag: str,
+def test_grade_logs_a_failed_grade(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    lookup = Mock()
-    monkeypatch.setattr(cli, "find_spec", lookup)
-    with pytest.raises(SystemExit, match="2"):
-        cli.main(
-            [
-                "--bench",
-                "terminal-bench",
-                "--pair",
-                "sol",
-                "--arm",
-                "sagent",
-                flag,
-                "all",
-            ],
-        )
-    lookup.assert_not_called()
-    assert f"{flag}: invalid int value" in capsys.readouterr().err
+    _ = _package(tmp_path, "a")
+    trial = _trial(tmp_path / "out" / "tbs" / "oracle", "a", reward=1.0, wall_sec=1.0)
+    (trial / "grade.json").unlink()
 
+    def failing(task: Task, *, trial: Path, host: Host) -> Grade:
+        del task, trial, host
+        raise OSError("no image")
 
-@pytest.mark.parametrize("variable", ["CODEX_AUTH_JSON_PATH", "CODEX_FORCE_AUTH_JSON"])
-def test_cli_refuses_to_copy_codex_logins(
-    variable: str,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.setattr(cli, "find_spec", _harbor_spec)
-    monkeypatch.setenv(variable, "set")
-    with pytest.raises(SystemExit, match="2"):
-        cli.main(["--bench", "terminal-bench", "--pair", "sol", "--arm", "cli"])
-    assert "use OPENAI_API_KEY" in capsys.readouterr().err
-
-
-def test_help_documents_both_arms(capsys: pytest.CaptureFixture[str]) -> None:
-    with pytest.raises(SystemExit, match="0"):
-        cli.main(["--help"])
-    help_text = capsys.readouterr().out
-    for text in ("container Bash", "subscription", "native", "ADC", "swe-bench"):
-        assert text in help_text
-    _, _, options = help_text.partition("options:\n")
-    options = " ".join(options.split())
-    for text in (
-        "--bench {terminal-bench,terminal-bench-science,swe-bench} Harbor dataset to run (required; no default).",
-        "--pair {opus,sol,neon} Model pair to compare (required; no default).",
-        "--arm {sagent,cli} Agent to run from the pair (required; no default).",
-        "--effort {low,medium,high} Reasoning effort for the selected arm (default: medium).",
-        "--jobs-dir JOBS_DIR Output root for Harbor results (default: /opt/scratch/artifacts/bench/harbor).",
-        "--n-tasks N_TASKS Run the first N tasks in Harbor's order (default: all tasks).",
-        "--concurrency CONCURRENCY Trials to run at once (default: 1).",
-    ):
-        assert text in options
-
-
-def _harbor_spec(name: str) -> ModuleSpec:
-    assert name == "harbor"
-    return ModuleSpec(name, loader=None)
+    monkeypatch.setattr(cli, "grade", failing)
+    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    argv = ["grade", "--suite", "tbs", "--images", str(tmp_path), "--agent", "oracle"]
+    assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
+    [record] = caplog.records
+    assert (record.args, record.exc_info is not None) == ((trial,), True)
 
 
 if __name__ == "__main__":
