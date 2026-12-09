@@ -650,6 +650,20 @@ async def test_a_provider_may_distrust_its_throttle_s_advice() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_distrusted_window_in_a_reply_holds_only_to_the_cap() -> None:
+    spent = {
+        "x-ratelimit-remaining-requests": "0",
+        "x-ratelimit-reset-requests": "3599",
+    }
+    server = _Server(replies=[_ok(headers=spent)])
+    async with _Served(server) as shared:
+        await _stream(_Capped(resources=shared)["default"])
+        held = [state.held_until for state in shared.gate.states().values()]
+    assert len(held) == 1
+    assert 59.0 <= held[0] - time.time() <= 61.0
+
+
+@pytest.mark.asyncio
 async def test_a_dropped_connection_is_a_disconnect_and_is_retried(
     slept: list[float],
 ) -> None:

@@ -5,7 +5,7 @@ so a rate limit one caller meets holds back every other caller on the host:
 none sends into a 429 another has already met. A rate limit holds the key until
 the server's advised time, or trips it into a doubling cooldown when the server
 named none; a reply whose headers say a window is spent holds it until the
-window resets.
+window resets. A provider that distrusts its server's advice caps both holds.
 
 Typical usage example:
 
@@ -160,20 +160,31 @@ def account_key(
     return f"{section}@{who}/{model}"
 
 
-async def observed(gate: Gate, key: str, windows: Iterable[UsageWindow]) -> None:
+async def observed(
+    gate: Gate,
+    key: str,
+    windows: Iterable[UsageWindow],
+    *,
+    advise_cap_sec: float | None = None,
+) -> None:
     """Hold ``key`` until the last spent window a reply's headers report resets.
 
     Args:
       gate: The shared state.
       key: The model and account the reply was billed to, as ``account_key``.
       windows: The windows the reply reported.
+      advise_cap_sec: The longest hold to trust from this endpoint's rate
+        limits, as ``retried`` takes it; ``None`` trusts the reported reset.
 
     """
+    now = time.time()
     until = max(
         (w.resets_at for w in windows if w.blocked and w.resets_at is not None),
-        default=0.0,
+        default=now,
     )
-    if until > time.time():
+    if advise_cap_sec is not None:
+        until = min(until, now + advise_cap_sec)
+    if until > now:
         await asyncio.to_thread(gate.hold, key, until=until)
 
 
