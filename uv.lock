@@ -680,8 +680,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.17.dev9+g08830d304"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#08830d30474c91d2fe70707104f85a1ceb2eee2c" }
+version = "0.1.17.dev11+gaa4f9aad1"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#aa4f9aad1fd790a7fc7167daef5b64c8a0bdf102" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -4002,8 +4002,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.30.dev5+g5890a9f21"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#5890a9f21e415700dc59b25966017a1477028c6f" }
+version = "0.1.30.dev6+gab7ca1981"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#ab7ca19816c84337a9a778f65a1ec889bf65b30b" }
 
 [[package]]
 name = "requests"
@@ -4346,6 +4346,9 @@ cu134 = [
     { name = "torchao" },
     { name = "torchvision" },
 ]
+keyring = [
+    { name = "keyring" },
+]
 selfhosted = [
     { name = "accelerate" },
     { name = "auto-round" },
@@ -4359,9 +4362,6 @@ selfhosted = [
     { name = "torch" },
     { name = "torchvision" },
     { name = "transformers" },
-]
-keyring = [
-    { name = "keyring" },
 ]
 terminalbench = [
     { name = "harbor" },
@@ -5408,8 +5408,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev6+ga82bc96a4"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#a82bc96a4bb13a6ca8b17131683a5815deb0e960" }
+version = "0.1.23.dev7+g30af0d63e"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#30af0d63e14bab4425ef5b60518a5ae76eb5c835" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
