@@ -222,6 +222,33 @@ def test_a_child_given_relocated_base_dir_variables_lays_out_its_folder_as_a_hom
     )
 
 
+@pytest.mark.parametrize("plat", ["linux", "darwin"])
+def test_a_child_given_relocated_state_alone_keeps_its_parent_s_other_dirs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    plat: str,
+) -> None:
+    """Its state goes under ``folder``; its config, data and cache stay its parent's."""
+    own = tmp_path / "own"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "parent"))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    others = [helper(platform=plat) for helper in (data_dir, config_dir, cache_dir)]
+    given = relocated_base_dir_variables(own, bases=("state",))
+
+    for name, value in given.items():
+        monkeypatch.setenv(name, value)
+
+    # Windows reads all four from LOCALAPPDATA, so moving one alone leaves it be.
+    assert "LOCALAPPDATA" not in given
+    assert state_dir(platform=plat) == own / ".local" / "state"
+    assert [
+        helper(platform=plat) for helper in (data_dir, config_dir, cache_dir)
+    ] == others
+
+
 @pytest.mark.parametrize(
     ("plat", "made", "found"),
     [("linux", True, True), ("linux", False, False), ("darwin", True, False)],
