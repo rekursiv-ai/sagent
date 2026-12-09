@@ -1,0 +1,22 @@
+# A sagent setup for the Terminal-Bench runner (this directory's cli.py):
+# pass it as --config. Its trials go under .../<suite>/sagent-swarm/, named for
+# this file.
+# Every key but model is optional; agents.SagentConfig documents them.
+
+model = "deepseek/deepseek-flash-4.1"
+effort = "high"
+
+# Extra sagent flags, after the runner's own (--session, --model, --tools ...).
+args = [
+  "--append-system-prompt",
+  """Work as a small team. First write a plan to /tmp/plan.md. \
+Then spawn one helper per independent part with AgentSpawn, each told its \
+part, its inputs and what it returns. Check each helper's result yourself \
+before you combine them.""",
+]
+
+# Empty: the wheel's built-in tools less the web and Paper ones.
+tools = []
+
+# Host directories the agent sees, read-only: host path = path in the sandbox.
+[binds]

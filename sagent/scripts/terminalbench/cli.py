@@ -1,88 +1,111 @@
-"""Compare sagent and a provider CLI on the same Harbor dataset.
+r"""Run Terminal-Bench tasks in a rootless sandbox, without Harbor or Docker.
 
-Install the ``terminalbench`` extra (``pip install 'sagent[terminalbench]'``)
-or, in the source checkout, install the optional ``bench`` dependency group.
-Run one arm at a time with the same dataset, task count and effort. Harbor
-writes the scores and per-trial results under --jobs-dir. Use only tasks and
-images you trust; the native tools can read credentials in their container.
+Docker only packs each task's images into squashfs files (``build``, once per
+task, where Docker runs); every trial then runs in a user-namespace sandbox
+over them (``sandbox`` says how: nsenter with many users mapped where the host
+allows it, else bubblewrap). The agent is root in the task's image with the
+task's network; the verifier runs as Harbor's separate-verifier mode runs it.
+Rerunning a command resumes it: a solved or graded trial is not run again.
 
-  sagent: host subscription login (anthropic-cli, openai-sub, or google-cli);
-    container Bash only.
-  cli: native in-container tools; configure short-lived benchmark credentials:
-    opus: Claude Code with ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN.
-      Set CLAUDE_FORCE_OAUTH=1 to select the token when both are configured.
-    sol: Codex with OPENAI_API_KEY; do not enable auth.json copying.
-    neon: Antigravity CLI with GEMINI_API_KEY or enterprise ADC (AGY_ADC_AUTH=true
-      and an existing environment-side ADC identity).
+Usage, to benchmark a sagent setup:
+  1. Write the setup as TOML; ``swarm.toml`` beside this file is a sample.
+  2. Run it: ``python -m sagent.scripts.terminalbench
+     --config my.toml --wheel sagent.whl --jobs 8``. Add ``--task NAME``
+     (repeatable) for a subset, ``--trials N`` for repeats.
+  3. Read the table it prints: per trial, reward, wall minutes, dollars and
+     tokens; ``report --config my.toml --per-trial`` prints it again.
 
-These compare distinct tool and authentication surfaces, not identical setups.
+The images must be on the host first: ``build`` packs them where Docker runs,
+``distribute --node HOST`` copies them to another host's own disk.
+
+  build:      pack the images, and copy the task packages, into --images.
+  distribute: copy --images' tasks to another host's own disk (--node).
+  run:        (default) solve, then grade, then report.
+  solve:      each trial: the agent in its sandbox, <=100 agent-minutes.
+  grade:      each solved trial: the task's verifier, in a fresh sandbox.
+  report:     reward, wall time, tokens and cost; --per-trial for each trial.
+
+Agents: oracle (the task's solution/), sagent (a wheel, on --config's setup or
+--model and --effort), and, experimental and not yet gated, dsh and kiro
+(installed per trial). The gated path is sagent under the nsenter launcher;
+the bwrap launcher is experimental too. Keys come from
+<VENDOR>_API_KEY or config_dir()/rekursiv-ai/secrets/<vendor>. Trials go to
+--out/<suite>/<setup>/<task>/<n>/; see ``trial`` for what each holds, sagent's
+journal included (``logs/agent/session.jsonl``).
 
 Examples:
-  python -m sagent.scripts.terminalbench --bench terminal-bench --pair sol --arm sagent
-  python -m sagent.scripts.terminalbench --bench terminal-bench --pair sol --arm cli
-  python -m sagent.scripts.terminalbench --bench terminal-bench-science --pair opus --arm cli
-  python -m sagent.scripts.terminalbench --bench swe-bench --pair opus --arm sagent
+  python -m sagent.scripts.terminalbench build
+  python -m sagent.scripts.terminalbench --agent oracle --jobs 8
+  python -m sagent.scripts.terminalbench --config swarm.toml \\
+      --wheel /opt/scratch/runs/wheels/sagent-0.1.dev1+gd2b32a0b7-py3-none-any.whl
+  python -m sagent.scripts.terminalbench report --config swarm.toml --per-trial
 
 """
 
 from __future__ import annotations
 
-from importlib.util import find_spec
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import argparse
-import os
-import subprocess
+import logging
 import sys
+
+from sagent.lib.userdirs import cache_dir
+from sagent.scripts.swebench.cli import Usage, usage
+from sagent.scripts.terminalbench import agents
+from sagent.scripts.terminalbench.image import build, image_files
+from sagent.scripts.terminalbench.process import Command, run
+from sagent.scripts.terminalbench.sandbox import launcher
+from sagent.scripts.terminalbench.task import tasks
+from sagent.scripts.terminalbench.trial import Host, grade, graded, solve, solved
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+
+    from sagent.scripts.terminalbench.agents import Agent
+    from sagent.scripts.terminalbench.process import Runner
+    from sagent.scripts.terminalbench.task import Task
 
 
-_DATASETS: Final = {
-    "terminal-bench": "terminal-bench/terminal-bench@5",
-    "terminal-bench-science": "terminal-bench-science/terminal-bench-science@10",
-    "swe-bench": "swe-bench/swe-bench-verified@sha256:235d6032d549851a936db3b5fe08807c4d385c12ee10e7be9c9786a1ff60563c",
-}
-_PAIRS: Final = {
-    "opus": (
-        "anthropic-cli/opus-5.5",
-        "claude-code",
-        "anthropic/claude-opus-5-5",
-        "ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN",
-    ),
-    "sol": ("openai-sub/sol-6.2", "codex", "openai/gpt-6.2-sol", "OPENAI_API_KEY"),
-    "neon": (
-        "google-cli/gemini-neon-4.0",
-        "antigravity-cli",
-        "gemini/gemini-4-neon",
-        "GEMINI_API_KEY or enterprise ADC",
-    ),
-}
+__all__ = ["Flags", "distribute", "label", "main", "report"]
+
+logger = logging.getLogger(__name__)
 
 
 class Flags(Protocol):
     """Parsed command-line flags."""
 
-    bench: str
-    pair: str
-    arm: str
+    command: str
+    suite: str
+    packages: Path
+    task: list[str]
+    images: Path
+    out: Path
+    agent: str
+    config: Path | None
+    model: str
     effort: str
-    jobs_dir: Path
-    n_tasks: int | None
-    concurrency: int
+    wheel: Path
+    trials: int
+    jobs: int
+    nice: int
+    node: str
+    per_trial: bool
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run one arm through Harbor and return its exit code.
+    """Run the command ``argv`` names.
 
     Args:
-      argv: Arguments after the program name; sys.argv when omitted.
+      argv: The command line, less the program; ``sys.argv``'s when ``None``.
 
     Returns:
-      code: Harbor's exit code.
+      code: The process exit code.
 
     """
     parser = argparse.ArgumentParser(
@@ -91,91 +114,362 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     _add_arguments(parser)
     flags = cast(Flags, parser.parse_args(argv))
-    if find_spec("harbor") is None:
-        parser.error(
-            "Install Harbor with pip install 'sagent[terminalbench]' or, "
-            "in the source checkout, uv sync --group bench.",
-        )
-    host_model, agent, model, auth = _PAIRS[flags.pair]
-    tools = "native in-container CLI tools"
-    if flags.arm == "sagent":
-        agent, model = "sagent.scripts.terminalbench.agent:Sagent", host_model
-        tools, auth = "host sagent with container Bash only", "host subscription login"
-    elif agent == "codex" and (
-        "CODEX_AUTH_JSON_PATH" in os.environ or "CODEX_FORCE_AUTH_JSON" in os.environ
-    ):
-        parser.error(
-            "Unset CODEX_AUTH_JSON_PATH and CODEX_FORCE_AUTH_JSON; use OPENAI_API_KEY.",
-        )
-    jobs_dir = flags.jobs_dir / flags.bench / flags.pair / flags.arm / flags.effort
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    chosen = _chosen(flags)
+    out = flags.out / flags.suite / label(flags)
+    if flags.command == "build":
+        failed = [t.name for t in chosen if not _build(t, root=flags.images)]
+        if failed:
+            sys.stderr.write(f"{len(failed)} failed to build: {' '.join(failed)}\n")
+        return 1 if failed else 0
+    if flags.command == "distribute":
+        distribute(chosen, root=flags.images, node=flags.node, run=run)
+        return 0
+    host = Host(images=flags.images, using=launcher(), run=run, nice=flags.nice)
+    picked = [t for t in chosen for _ in range(flags.trials)]
+    trials = [out / t.name / str(i) for t in chosen for i in range(flags.trials)]
+    if flags.command in {"run", "solve"}:
+        # The reference solution gets its task's own time, as Harbor's oracle does.
+        cap_sec = float("inf") if flags.agent == "oracle" else 6000.0
+        solving = partial(_solve, agent=_agent(flags), host=host, cap_sec=cap_sec)
+        with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
+            _ = list(pool.map(solving, picked, trials))
+    if flags.command in {"run", "grade"}:
+        with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
+            _ = list(pool.map(partial(_grade, host=host), picked, trials))
     sys.stdout.write(
-        f"{agent} {model} ({flags.effort}): {tools}; {auth}\nResults: {jobs_dir}\n",
+        f"{out}\n{report(out, agent=flags.agent, per_trial=flags.per_trial)}\n",
     )
-    sys.stdout.flush()
-    return subprocess.run(  # noqa: S603 -- Built here.
-        [
-            sys.executable,
-            "-m",
-            "harbor.cli.main",
-            "run",
-            "--dataset",
-            _DATASETS[flags.bench],
-            "--agent",
-            agent,
-            "--model",
-            model,
-            "--effort",
-            flags.effort,
-            "--jobs-dir",
-            str(jobs_dir),
-            "--n-concurrent",
-            str(flags.concurrency),
-            *(("--n-tasks", str(flags.n_tasks)) if flags.n_tasks is not None else ()),
-        ],
-        check=False,
-    ).returncode
+    return 0
+
+
+def label(flags: Flags) -> str:
+    """Return the directory name of the agent's setup: the same flags, the same name."""
+    if flags.config is not None:
+        return f"{flags.agent}-{flags.config.stem}"
+    parts = [flags.agent, flags.model.replace("/", "_"), flags.effort]
+    return "-".join(p for p in parts if p)
+
+
+def distribute(
+    chosen: Sequence[Task],
+    *,
+    root: Path,
+    node: str,
+    run: Runner,
+    headroom_bytes: int = 200 * 2**30,
+) -> None:
+    """Copy ``chosen``'s images and packages to ``node``'s own ``root``, keeping disk free.
+
+    Args:
+      chosen: The tasks that go, as read from ``root``.
+      root: The images' directory, the same path on both hosts.
+      node: An ssh destination, e.g. ``sf-a``.
+      run: What runs ssh and rsync.
+      headroom_bytes: What must stay free on the node after the copy.
+
+    Raises:
+      RuntimeError: The node would keep less than ``headroom_bytes`` free, or a
+        copy failed.
+
+    """
+    files = [
+        path
+        for task in chosen
+        for side in ("environment", "verifier")
+        for path in image_files(task, side, root=root)
+    ] + [task.root.parent for task in chosen]
+    free = root / ".free"
+    query = f"mkdir -p {root} && df -B1 --output=avail {root} | tail -1"
+    if run(Command(argv=["ssh", node, query], cwd=root, output=free)).code != 0:
+        raise RuntimeError(f"ssh {node} could not read its free space")
+    available = int(free.read_bytes().split()[-1])
+    free.unlink()
+    # Packages are small beside their images; the headroom covers them.
+    needed = sum(p.stat().st_size for p in files if p.is_file()) + headroom_bytes
+    if needed > available:
+        raise RuntimeError(
+            f"{node} has {available} bytes free; the copy needs {needed}.",
+        )
+    for folder in sorted({p.parent for p in files}):
+        argv = ["rsync", "-a", "--partial", "--mkpath"]
+        argv += [*(str(p) for p in files if p.parent == folder), f"{node}:{folder}/"]
+        if run(Command(argv=argv, cwd=root)).code != 0:
+            raise RuntimeError(f"rsync to {node}:{folder} failed")
+
+
+def report(out: Path, *, agent: str, per_trial: bool = False) -> str:
+    """Return a table of the experiment's rewards, wall time, tokens and cost.
+
+    Args:
+      out: The experiment's directory: ``<task>/<trial>/``.
+      agent: Who solved, which says how its logs report spend.
+      per_trial: One row per trial, after the summary row.
+
+    Returns:
+      text: A Markdown table; a mean is over graded trials, and cost is ``?``
+        unless every graded trial reports one.
+
+    """
+    entries = [
+        _Entry(
+            name=f"{path.parent.name}/{path.name}",
+            reward=done.rewards.get("reward", 0.0),
+            wall_sec=solve_.wall_sec,
+            spent=usage("sagent", path / "logs" / "agent")
+            if agent == "sagent"
+            else None,
+        )
+        for path in sorted(out.glob("*/*"))
+        if (done := graded(path)) is not None and (solve_ := solved(path)) is not None
+    ]
+    head = [
+        "trial",
+        "reward",
+        "graded",
+        "rate",
+        "min/trial",
+        "$/trial",
+        "in/trial",
+        "out/trial",
+    ]
+    rows = [head, _row(out.name, entries)]
+    rows += [_row(e.name, [e]) for e in entries] if per_trial else []
+    widths = [max(len(r[c]) for r in rows) for c in range(len(head))]
+
+    def line(row: Sequence[str]) -> str:
+        cells = [row[0].ljust(widths[0])]
+        cells += [row[i].rjust(widths[i]) for i in range(1, len(widths))]
+        return "| " + " | ".join(cells) + " |"
+
+    rule = "|" + "|".join("-" * (w + 2) for w in widths) + "|"
+    return "\n".join([line(rows[0]), rule, *map(line, rows[1:])])
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Entry:
+    name: str
+    reward: float
+    wall_sec: float
+    spent: Usage | None
+
+
+def _row(name: str, entries: Sequence[_Entry]) -> list[str]:
+    """Return a row of per-trial means over ``entries``."""
+    n = len(entries)
+    if not n:
+        return [name, "-", "0", "-", "-", "?", "?", "?"]
+    known = [e.spent for e in entries if e.spent is not None]
+    costs = [u.cost_usd for u in known if u.cost_usd is not None]
+    reward = sum(e.reward for e in entries)
+    return [
+        name,
+        f"{reward:g}",
+        str(n),
+        f"{100.0 * reward / n:.0f}%",
+        f"{sum(e.wall_sec for e in entries) / n / 60:.1f}",
+        f"${sum(costs) / n:.3f}" if len(costs) == n else "?",
+        f"{sum(u.input_tokens for u in known) / len(known) / 1e3:.0f}k"
+        if known
+        else "?",
+        f"{sum(u.output_tokens for u in known) / len(known) / 1e3:.1f}k"
+        if known
+        else "?",
+    ]
+
+
+# ``build`` reads Harbor's packages; every other command reads the copies ``build``
+# keeps beside the images.
+def _chosen(flags: Flags) -> list[Task]:
+    """Return the tasks the flags name (every one when none), less the unsupported."""
+    packages = flags.packages if flags.command == "build" else flags.images
+    found = tasks(packages / flags.suite, suite=flags.suite)
+    named = [t for t in found if not flags.task or t.name in flags.task]
+    missing = set(flags.task) - {t.name for t in found}
+    if missing:
+        raise SystemExit(f"No such task in {flags.suite}: {', '.join(sorted(missing))}")
+    for task in named:
+        if task.unsupported:
+            logger.info(
+                "skip %s: %s",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+                task.name,
+                task.unsupported,
+            )
+    return [t for t in named if not t.unsupported]
+
+
+def _agent(flags: Flags) -> Callable[[Task, Path], Agent]:
+    """Return what makes the flags' agent for one task, given a private directory."""
+    if flags.agent == "oracle":
+        return _oracle
+    if flags.agent == "sagent":
+        config = (
+            agents.sagent_config(flags.config)
+            if flags.config is not None
+            else agents.SagentConfig(model=flags.model, effort=flags.effort)
+        )
+        venv = agents.sagent_venv(
+            flags.wheel,
+            root=Path("/opt/scratch/caches/tb-sandbox/sagent"),
+            run=run,
+        )
+        return partial(_same, agents.sagent(config, venv=venv))
+    return partial(
+        _same,
+        agents.cli(flags.agent, model=flags.model, effort=flags.effort),
+    )
+
+
+def _build(task: Task, *, root: Path) -> bool:
+    """Pack ``task``'s images; return whether it worked, logging why not."""
+    # pragma: no mutate[diagnostic-text] start -- Only a person reads the log lines.
+    logger.info("build %s", task.name)
+    try:
+        build(task, root=root, run=run)
+    except RuntimeError:
+        logger.exception("build %s failed", task.name)
+        return False
+    # pragma: no mutate end
+    return True
+
+
+def _oracle(task: Task, scratch: Path) -> Agent:
+    return agents.oracle(task, scratch=scratch)
+
+
+def _same(made: Agent, task: Task, scratch: Path) -> Agent:
+    del task, scratch
+    return made
+
+
+def _solve(
+    task: Task,
+    trial: Path,
+    *,
+    agent: Callable[[Task, Path], Agent],
+    host: Host,
+    cap_sec: float,
+) -> None:
+    # pragma: no mutate[diagnostic-text] start -- Only a person reads the log lines.
+    try:
+        done = solve(
+            task,
+            partial(agent, task),
+            trial=trial,
+            host=host,
+            cap_sec=cap_sec,
+        )
+    except (OSError, RuntimeError):
+        logger.exception("solve %s failed", trial)
+        return
+    logger.info("solved %s: exit %d in %.0f s", trial, done.exit_code, done.wall_sec)
+    # pragma: no mutate end
+
+
+def _grade(task: Task, trial: Path, *, host: Host) -> None:
+    if solved(trial) is None:
+        return
+    # pragma: no mutate[diagnostic-text] start -- Only a person reads the log lines.
+    try:
+        done = grade(task, trial=trial, host=host)
+    except (OSError, RuntimeError):
+        logger.exception("grade %s failed", trial)
+        return
+    logger.info("graded %s: %s %s", trial, done.rewards, done.error)
+    # pragma: no mutate end
 
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
-    """Register benchmark selection and run options."""
+    """Register the commands and their flags."""
     parser.add_argument(
-        "--bench",
-        choices=_DATASETS,
-        required=True,
-        help="Harbor dataset to run (required; no default).",
+        "command",
+        nargs="?",
+        default="run",
+        choices=["build", "distribute", "run", "solve", "grade", "report"],
     )
     parser.add_argument(
-        "--pair",
-        choices=_PAIRS,
-        required=True,
-        help="Model pair to compare (required; no default).",
+        "--suite",
+        default="terminal-bench-science",
+        help="Harbor dataset name (default: %(default)s).",
     )
     parser.add_argument(
-        "--arm",
-        choices=("sagent", "cli"),
-        required=True,
-        help="Agent to run from the pair (required; no default).",
+        "--packages",
+        type=Path,
+        default=cache_dir() / "harbor" / "tasks" / "packages",
+        help="Harbor's downloaded task packages (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--task",
+        action="append",
+        default=[],
+        help="A task to run; repeat for more (default: all).",
+    )
+    parser.add_argument(
+        "--images",
+        type=Path,
+        default=Path("/opt/scratch/datasets/terminalbench"),
+        help="Where packed images are kept (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("/opt/scratch/artifacts/sagent/terminalbench-sandbox"),
+        help="Where trials go, under <suite>/<agent setup>/ (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--agent",
+        choices=["oracle", "sagent", "dsh", "kiro"],
+        default="sagent",
+        help="Who solves (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        help="A sagent setup TOML (see above); names the experiment.",
+    )
+    parser.add_argument(
+        "--model",
+        default="",
+        help="sagent's or kiro's --model, without --config.",
     )
     parser.add_argument(
         "--effort",
-        choices=("low", "medium", "high"),
-        default="medium",
-        help="Reasoning effort for the selected arm (default: %(default)s).",
+        default="",
+        help="The agent's reasoning effort, without --config.",
     )
     parser.add_argument(
-        "--jobs-dir",
+        "--wheel",
         type=Path,
-        default=Path("/opt/scratch/artifacts/bench/harbor"),
-        help="Output root for Harbor results (default: %(default)s).",
+        default=Path(
+            "/opt/scratch/runs/wheels/sagent-0.1.dev1+gd2b32a0b7-py3-none-any.whl",
+        ),
+        help="The sagent wheel installed in the sandbox (default: %(default)s).",
     )
     parser.add_argument(
-        "--n-tasks",
-        type=int,
-        help="Run the first N tasks in Harbor's order (default: all tasks).",
-    )
-    parser.add_argument(
-        "--concurrency",
+        "--trials",
         type=int,
         default=1,
-        help="Trials to run at once (default: %(default)s).",
+        help="Trials per task (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=1,
+        help="Trials at once (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--nice",
+        type=int,
+        default=0,
+        help="Niceness of every sandbox (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--node",
+        default="",
+        help="distribute: the ssh destination, e.g. sf-a.",
+    )
+    parser.add_argument(
+        "--per-trial",
+        action="store_true",
+        help="report: one row per trial too.",
     )
