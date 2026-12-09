@@ -84,7 +84,7 @@ from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
 
 from sagent.journal.jsonl import read_record
 from sagent.journal.types import TokenUsage
-from sagent.lib.userdirs import cache_dir
+from sagent.lib.userdirs import cache_dir, relocated_base_dir_variables
 from sagent.providers.moonshot.sub import KimiCode
 
 
@@ -719,6 +719,14 @@ def command(
     if agent in ("sagent", "sagent-noskills"):
         tools = ["--tools", *_NO_SKILL_TOOLS] if agent == "sagent-noskills" else []
         return [
+            # Sagent finds peers through the daemon under its state dir: a shared one
+            # lets one task's agent see and message another's, and swaps the user's
+            # own daemon for this build's.
+            "env",
+            *(
+                f"{k}={v}"
+                for k, v in relocated_base_dir_variables(log, bases=("state",)).items()
+            ),
             "sh",
             str(_SAGENT_MAIN),
             "--session",

@@ -57,15 +57,20 @@ a very tiny surface: four base directories on Linux, macOS, and Windows.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import os
 import re
 import sys
 
 
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+
 __all__ = [
     "RUNTIME_DIR_VARIABLE",
+    "BaseDir",
     "base_dir_variables",
     "browser_caches",
     "cache_dir",
@@ -79,6 +84,9 @@ __all__ = [
 
 RUNTIME_DIR_VARIABLE: Final = "XDG_RUNTIME_DIR"
 """The variable naming a login session's runtime folder, which ends with it."""
+
+type BaseDir = Literal["data", "config", "cache", "state"]
+"""A base directory, by the name of the function that resolves it, less ``_dir``."""
 
 
 def data_dir(*, platform: str | None = None) -> Path:
@@ -321,29 +329,41 @@ def base_dir_variables() -> dict[str, str]:
     }
 
 
-def relocated_base_dir_variables(folder: Path) -> dict[str, str]:
-    """Return the variables that lay out each base directory under ``folder``.
+def relocated_base_dir_variables(
+    folder: Path,
+    *,
+    bases: Collection[BaseDir] = ("data", "config", "cache", "state"),
+) -> dict[str, str]:
+    """Return the variables that lay out each of ``bases`` under ``folder``.
 
     A child process given them keeps its own files in ``folder`` while its ``HOME``
     stays another's: one that signs in with a login a vendor keeps under ``~``
     (``~/.codex``), say. Each lies where a ``HOME`` of ``folder`` puts it, and apart
-    from the others, so deleting the cache loses no data or state.
+    from the others, so deleting the cache loses no data or state. Moving some
+    alone keeps the rest the parent's: its own state -- a daemon, its peers --
+    beside the parent's config, data and logins.
 
     Args:
       folder: The folder that stands in for ``HOME``.
+      bases: Which base directories move; every one by default.
 
     Returns:
-      variables: The four ``XDG_*_HOME``, as on Linux, and ``LOCALAPPDATA``, as on
-        Windows.
+      variables: An ``XDG_*_HOME`` per base, as on Linux; and ``LOCALAPPDATA``, as
+        on Windows, when all four move, since Windows reads every one from it.
 
     """
-    return {
-        "XDG_DATA_HOME": str(folder / ".local" / "share"),
-        "XDG_CONFIG_HOME": str(folder / ".config"),
-        "XDG_CACHE_HOME": str(folder / ".cache"),
-        "XDG_STATE_HOME": str(folder / ".local" / "state"),
-        "LOCALAPPDATA": str(folder / "AppData" / "Local"),
+    placed: dict[BaseDir, tuple[str, Path]] = {
+        "data": ("XDG_DATA_HOME", folder / ".local" / "share"),
+        "config": ("XDG_CONFIG_HOME", folder / ".config"),
+        "cache": ("XDG_CACHE_HOME", folder / ".cache"),
+        "state": ("XDG_STATE_HOME", folder / ".local" / "state"),
     }
+    variables = {
+        name: str(path) for base, (name, path) in placed.items() if base in bases
+    }
+    if set(placed) <= set(bases):
+        variables["LOCALAPPDATA"] = str(folder / "AppData" / "Local")
+    return variables
 
 
 def runtime_dir_variables(*, logind: Path = Path("/run/user")) -> dict[str, str]:

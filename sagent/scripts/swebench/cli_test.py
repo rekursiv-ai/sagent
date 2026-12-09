@@ -223,6 +223,8 @@ def test_each_agent_runs_headless_with_its_permission_prompts_off(
 ) -> None:
     main_py = Path(cli.__file__).resolve().parents[2] / "__main__.py"
     assert command("sagent", _TASK, log=tmp_path, model=None, effort="low") == [
+        "env",
+        f"XDG_STATE_HOME={tmp_path / '.local' / 'state'}",
         "sh",
         str(main_py),
         "--session",
@@ -267,7 +269,9 @@ def test_each_agent_runs_headless_with_its_permission_prompts_off(
         "neon",
     ]
     bare = command("sagent-noskills", _TASK, log=tmp_path, model=None, effort="high")
-    assert bare[:7] == [
+    assert bare[:9] == [
+        "env",
+        f"XDG_STATE_HOME={tmp_path / '.local' / 'state'}",
         "sh",
         str(main_py),
         "--session",
@@ -276,7 +280,7 @@ def test_each_agent_runs_headless_with_its_permission_prompts_off(
         "high",
         "--tools",
     ]
-    assert bare[7:] == [
+    assert bare[9:] == [
         "Bash",
         "Read",
         "Write",
@@ -297,6 +301,33 @@ def test_each_agent_runs_headless_with_its_permission_prompts_off(
         "AgentSelf",
         "AgentSession",
         "BackgroundTask",
+    ]
+
+
+def test_sagent_tasks_never_share_the_state_their_peers_are_found_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each task's sagent sees only its own team: no other task is a peer to message.
+
+    sagent finds peers through the daemon under its state dir; a shared one let
+    one task's agent message another's.
+    """
+    said = tmp_path / "said"
+    script = tmp_path / "bin" / "sh"
+    script.parent.mkdir()
+    # Stands in for ``sh __main__.py``: records the state dir sagent would read.
+    script.write_text(f'#!/bin/sh\necho "$XDG_STATE_HOME" >> {said}\n')
+    script.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{script.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "shared"))
+    logs = [tmp_path / "logs" / n for n in ("a", "b")]
+    for log in logs:
+        log.mkdir(parents=True)
+        argv = command("sagent", _TASK, log=log, model=None, effort="low")
+        assert cli._run(argv, log, "", 5.0, None) == 0
+    assert said.read_text().splitlines() == [
+        str(log / ".local" / "state") for log in logs
     ]
 
 
@@ -2001,6 +2032,16 @@ def test_the_new_clis_run_headless_each_signed_in_apart(tmp_path: Path) -> None:
         "stream-json",
         prompt(_TASK),
     ]
+
+
+def test_kiro_is_given_an_effort_only_when_there_is_one(tmp_path: Path) -> None:
+    high = command("kiro", _TASK, log=tmp_path, model="m", effort="high")
+    none = command("kiro", _TASK, log=tmp_path, model="m", effort="none")
+    assert high[high.index("--effort") : high.index("--effort") + 2] == [
+        "--effort",
+        "high",
+    ]
+    assert "--effort" not in none
 
 
 def test_the_kiro_arm_shares_the_warmed_runtime(tmp_path: Path) -> None:
