@@ -336,7 +336,12 @@ class OpenAICompatible(HasModels, AsyncResource):
                     attempt=attempt_number,
                 ) as response
             ):
-                await observed(gate, key, wire.rate_limits(response.headers))
+                await observed(
+                    gate,
+                    key,
+                    wire.rate_limits(response.headers),
+                    advise_cap_sec=self.advised_wait_cap_sec,
+                )
                 async for event in wire.events(response.aiter_lines()):
                     yield event
 
