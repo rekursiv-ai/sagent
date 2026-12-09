@@ -8,14 +8,14 @@ Typical usage example:
   mount = await resources.tool_server.mount()
   mount.offer(request.tools)          # claude --mcp-config '{... "url": mount.url}'
   ...                                 # claude calls a tool, and the call waits.
-  await mount.answer(call, result)    # The caller's result; claude continues.
+  mount.answer([(call, result)])      # The caller's results; claude continues.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Protocol, override
+from typing import TYPE_CHECKING, Protocol, override
 
 import asyncio
 import base64
@@ -73,14 +73,13 @@ class McpMount:
 
     """
 
-    answer_wait_sec: ClassVar[float] = 60.0
-    """How long an answer waits for the call it answers to arrive."""
-
     def __init__(self, url: str) -> None:
         self._url = url
         self._tools: dict[str, Tool] = {}
         self._held: list[_Held] = []
         self._unreported: list[_Held] = []
+        # Results answered before their call arrived, oldest first.
+        self._early: list[_Early] = []
         self._arrived = asyncio.Condition()
 
     @property
@@ -108,34 +107,42 @@ class McpMount:
             held = self._unreported.pop(0)
         return ToolCall(call_id=held.call_id, name=held.name, arguments=held.arguments)
 
-    async def answer(self, call: ToolCall, result: ToolMessage) -> None:
-        """Complete the waiting call that ``call`` describes with ``result``.
+    def answer(self, answers: Sequence[tuple[ToolCall, ToolMessage]]) -> None:
+        """Complete one reply's calls, each now or when it arrives.
 
-        A CLI's call carries no id, so it is matched by name and arguments.
+        A CLI's call carries no id, so it is matched by name and arguments, the
+        oldest first. A CLI may send a call only once those before it are
+        answered, so a result whose call has not arrived waits for it, until the
+        next reply's calls are answered: by then each call of this reply arrived
+        or never will, and a result left over must not answer a later call.
 
         Args:
-          call: The call, as the model made it.
-          result: What the caller's tool returned.
-
-        Raises:
-          TimeoutError: No matching call arrived within ``answer_wait_sec``.
+          answers: Each call, as the model made it, and what the caller's tool
+            returned.
 
         """
-        arguments = immutable(dict(call.arguments))
-        async with asyncio.timeout(self.answer_wait_sec), self._arrived:
-            while (held := self._find(call.name, arguments=arguments)) is None:
-                await self._arrived.wait()
-        self._held.remove(held)
-        if held in self._unreported:
-            self._unreported.remove(held)
-        if not held.reply.done():
-            held.reply.set_result(_reply(result))
+        self._early = []
+        for call, result in answers:
+            arguments = immutable(dict(call.arguments))
+            held = self._find(call.name, arguments=arguments)
+            if held is None:
+                self._early.append(
+                    _Early(name=call.name, arguments=arguments, reply=_reply(result)),
+                )
+                continue
+            self._held.remove(held)
+            if held in self._unreported:
+                self._unreported.remove(held)
+            # A call the CLI gave up on takes its result, which then goes nowhere.
+            if not held.reply.done():
+                held.reply.set_result(_reply(result))
 
     def cancel(self) -> None:
-        """Fail every waiting call."""
+        """Fail every waiting call, and forget results no call took."""
         held = self._held
         self._held = []
         self._unreported = []
+        self._early = []
         for one in held:
             one.reply.cancel()
 
@@ -173,13 +180,16 @@ class McpMount:
           reply: The MCP ``tools/call`` reply carrying the result.
 
         """
-        reply = asyncio.Future[mcp_types.CallToolResult]()
-        held = _Held(
-            call_id=uuid.uuid4().hex,
-            name=name,
-            arguments=immutable(arguments),
-            reply=reply,
+        kept = immutable(arguments)
+        early = next(
+            (e for e in self._early if e.name == name and e.arguments == kept),
+            None,
         )
+        if early is not None:
+            self._early.remove(early)
+            return early.reply
+        reply = asyncio.Future[mcp_types.CallToolResult]()
+        held = _Held(call_id=uuid.uuid4().hex, name=name, arguments=kept, reply=reply)
         async with self._arrived:
             self._held.append(held)
             self._unreported.append(held)
@@ -342,6 +352,15 @@ class _Held:
     name: str
     arguments: Mapping[str, PlainTree]
     reply: asyncio.Future[mcp_types.CallToolResult]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Early:
+    """The caller's result to a call the CLI has yet to make."""
+
+    name: str
+    arguments: Mapping[str, PlainTree]
+    reply: mcp_types.CallToolResult
 
 
 def _reply(result: ToolMessage) -> mcp_types.CallToolResult:

@@ -372,7 +372,7 @@ class AnthropicCLIModel(AsyncResource):
                     env=env,
                 )
             elif held:
-                await answer_held(
+                claude.waiting += answer_held(
                     [
                         _shrunk(r, limits=self.capability.limits)
                         if isinstance(r, ToolMessage)
@@ -381,10 +381,6 @@ class AnthropicCLIModel(AsyncResource):
                     ],
                     held=held,
                     mount=mount,
-                    cli="claude",
-                )
-                claude.waiting += tuple(
-                    r for r in unseen if isinstance(r, (SystemMessage, SessionContext))
                 )
             else:
                 told = (*claude.waiting, *unseen)
@@ -734,7 +730,7 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 UserMessage(content=str() as text) | AgentMessage(content=str() as text)
             ) if text:
                 lines.append(f"User: {_prompt_line(record)}")
-            case SystemMessage() | SessionContext():
+            case SystemMessage() | SessionContext() | ToolMessage():
                 if note := _prompt_line(record):
                     lines.append(note)
             case AssistantMessage(content=str() as text) if text:
@@ -743,8 +739,6 @@ def _transcript(records: Sequence[SessionRecord]) -> list[str]:
                 lines.append(
                     f"Assistant called {name} as {call_id}: {json_dumps(mutable(arguments))}",
                 )
-            case ToolMessage():
-                lines.append(f"{record.call_id} returned: {record.text()}")
             case _:
                 continue
     return lines
@@ -791,11 +785,13 @@ def _failure(event: dict[str, object], *, headers: dict[str, str]) -> Exception:
 
 
 def _prompt_line(record: SessionRecord) -> str:
-    """Return what a new user line carries for ``record``: words, or a reminder."""
+    """Return what a new user line carries for ``record``: words, a reminder, or a result."""
     if isinstance(record, UserMessage | AgentMessage):
         return labeled_text(record)
     if isinstance(record, SystemMessage) and record.content is not None:
         return f"<system-reminder>\n{record.content}\n</system-reminder>"
     if isinstance(record, SessionContext) and record.text():
         return f"<system-reminder>\n{record.text()}\n</system-reminder>"
+    if isinstance(record, ToolMessage):
+        return f"{record.call_id} returned: {record.text()}"
     return ""

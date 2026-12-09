@@ -20,6 +20,7 @@ import traceback
 
 from treekle import PlainTree, json_dumps, json_loads
 
+import mcp.types as mcp_types
 import pytest
 import pytest_asyncio
 
@@ -27,7 +28,6 @@ from sagent.journal.types import (
     AgentMessage,
     AssistantMessage,
     Attachment,
-    SessionContext,
     SystemMessage,
     ToolCall,
     ToolMessage,
@@ -53,6 +53,7 @@ from sagent.providers.cli_conversation import (
 from sagent.providers.google import cli
 from sagent.providers.google.api import Google
 from sagent.providers.google.cli import GoogleCLI, GoogleCLIModel
+from sagent.providers.tool_server import McpMount
 from sagent.tools.display import ToolDisplay
 from sagent.tools.types import ToolOutput, ToolStreamingResult, whole_output
 
@@ -383,23 +384,15 @@ def test_missing_or_null_input_tokens_count_as_zero(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("held", "eligible", "worn", "answered", "restart"),
+    ("held", "eligible", "worn", "restart"),
     [
-        (False, True, False, True, False),
-        (True, True, False, True, False),
-        (True, True, False, False, True),
-        (True, False, False, True, True),
-        (True, True, True, True, False),
-        (False, True, True, True, True),
+        (False, True, False, False),
+        (True, True, False, False),
+        (True, False, False, True),
+        (True, True, True, False),
+        (False, True, True, True),
     ],
-    ids=[
-        "new-message",
-        "held-result",
-        "late-result",
-        "mixed-message",
-        "held-worn",
-        "worn",
-    ],
+    ids=["new-message", "held-result", "mixed-message", "held-worn", "worn"],
 )
 async def test_stream_reuses_only_a_conversation_that_can_continue(
     monkeypatch: pytest.MonkeyPatch,
@@ -407,7 +400,6 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     held: bool,
     eligible: bool,
     worn: bool,
-    answered: bool,
     restart: bool,
 ) -> None:
     result = ToolMessage(
@@ -418,7 +410,7 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     )
     addition = (result,) if held else (UserMessage(content="and now?"),)
     unseen = Mock(return_value=addition if eligible else None)
-    answered_call = AsyncMock(side_effect=None if answered else TimeoutError)
+    answered_call = Mock()
     prompted = AsyncMock()
     remembered = Mock()
     previous_read = Mock(side_effect=_reply)
@@ -456,12 +448,6 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     monkeypatch.setattr(model, "count", counted)
     request = Request(records=(*_HELLO, *addition), tools=(_Echo(),))
 
-    if held and eligible and not answered:
-        with pytest.raises(RuntimeError, match="refusing to replay"):
-            _ = [event async for event in model._stream(request)]
-        started.assert_not_awaited()
-        stopped.assert_awaited_once_with()
-        return
     chunk, response = [event async for event in model._stream(request)]
 
     assert chunk == TextChunk(text="reply")
@@ -475,8 +461,8 @@ async def test_stream_reuses_only_a_conversation_that_can_continue(
     assert started.await_args_list == (
         [call(request, started_with=identity)] if restart else []
     )
-    assert answered_call.await_args_list == (
-        [call(held_call, result)] if held and eligible else []
+    assert answered_call.call_args_list == (
+        [call([(held_call, result)])] if held and eligible else []
     )
     assert prompted.await_args_list == (
         [call("and now?")] if not held and not restart else []
@@ -513,7 +499,7 @@ async def test_a_note_with_a_held_result_joins_the_next_agy_prompt(
         pending=(),
     )
     model._session = session
-    model._mount = Mock(offer=Mock(), answer=AsyncMock())
+    model._mount = Mock(offer=Mock(), answer=Mock())
 
     _ = [event async for event in model._stream(Request(records=_HELLO))]
     session.held = ()
@@ -553,10 +539,61 @@ async def test_stdout_keeps_streaming_while_a_tool_call_has_not_arrived(
     assert response.stop_reason == "tool_use"
     assert response.tokens == TokenCount(request=7, response=2)
     stdout.feed_data(json_dumps(_result()).encode() + b"\n")
-    assert await agy._next(mount) == _result()
+    assert await agy._next() == _result()
     assert agy._call is None
-    assert agy._expecting is False
+    assert not agy._open
     received.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_agy_s_calls_one_at_a_time_each_reach_the_turn_that_opened_them(
+    agy_stream: tuple[cli._Agy, asyncio.StreamReader],
+) -> None:
+    """``agy`` opens a reply's calls one at a time, each reaching our server late.
+
+    A step agy refuses itself never reaches us; every other step's call is the one
+    its turn returns, and takes its own result.
+    """
+    agy, stdout = agy_stream
+    mount = McpMount("http://127.0.0.1:9/mount")
+
+    def feed(*steps: dict[str, object]) -> None:
+        stdout.feed_data("".join(json_dumps(s) + "\n" for s in steps).encode())
+
+    feed(
+        _step("tool", state="ACTIVE", index=2),
+        _step("tool", state="ERROR", index=2),
+        _step("tool", state="ACTIVE", index=3),
+    )
+    async with asyncio.timeout(1.0):
+        for n in range(3):
+            turn = Turn()
+            reading = asyncio.create_task(_chunks(agy.read(turn, mount=mount)))
+            feed(_step("agent_response", text=f"step {n}", state="ACTIVE"))
+            holding = asyncio.create_task(
+                mount.hold("Echo", arguments={"text": str(n)}),
+            )
+            assert await reading == [TextChunk(text=f"step {n}")]
+            (call,) = turn.calls
+            assert call.arguments == {"text": str(n)}
+            result = ToolMessage(
+                call_id=call.call_id,
+                state="done",
+                stdout=(f"echo {n}",),
+                result=UncategorizedToolResult(),
+            )
+            _ = answer_held((result,), held=(call,), mount=mount)
+            (block,) = (await holding).content
+            assert isinstance(block, mcp_types.TextContent)
+            assert block.text == f"echo {n}"
+            feed(
+                _step("tool", state="DONE", index=3 + n),
+                _step("tool", state="ACTIVE", index=4 + n),
+            )
+
+
+async def _chunks(stream: AsyncIterator[TextChunk]) -> list[TextChunk]:
+    return [chunk async for chunk in stream]
 
 
 def test_the_cli_cache_lives_as_long_as_agy_keeps_it() -> None:
@@ -881,66 +918,26 @@ async def test_agy_quiet_too_long_is_a_disconnect(
             DisconnectedError,
             match=r"^agy went quiet for 600 seconds$",
         ):
-            await agy._next(Mock())
+            await agy._next()
         assert agy._line is line
-        waited.assert_awaited_once_with(
-            {line},
-            timeout=600.0,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
+        waited.assert_awaited_once_with({line}, timeout=600.0)
+        # Waiting on a call as well, its silence is the same.
+        called = asyncio.get_running_loop().create_future()
+        with pytest.raises(
+            DisconnectedError,
+            match=r"^agy went quiet for 600 seconds$",
+        ):
+            await agy._arrived(Mock(called=Mock(return_value=called)))
+        assert agy._line is line
+        assert waited.await_args is not None
+        assert waited.await_args.args == ({line, agy._call},)
+        assert waited.await_args.kwargs == {
+            "timeout": 600.0,
+            "return_when": asyncio.FIRST_COMPLETED,
+        }
     finally:
         agy.close()
         await asyncio.gather(line, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("late", [False, True])
-async def test_answer_forwards_only_results_in_record_order(late: bool) -> None:
-    first = ToolCall(call_id="first", name="Echo")
-    second = ToolCall(call_id="second", name="Echo")
-    first_result = ToolMessage(
-        call_id="first",
-        state="done",
-        stdout=("one",),
-        result=UncategorizedToolResult(),
-    )
-    second_result = ToolMessage(
-        call_id="second",
-        state="done",
-        stdout=("two",),
-        result=UncategorizedToolResult(),
-    )
-    agy = cli._Agy(Mock(), home=Path("/nowhere"), started_with=(), quiet_sec=1.0)
-    agy.saw(
-        _HELLO,
-        response=Response(records=(first, second), stop_reason="tool_use"),
-        context_tokens=0,
-    )
-    answered = AsyncMock(side_effect=TimeoutError if late else None)
-
-    if late:
-        with pytest.raises(RuntimeError, match="refusing to replay"):
-            await answer_held(
-                (first_result,),
-                held=(first, second),
-                mount=Mock(answer=answered),
-                cli="agy",
-            )
-        return
-    await answer_held(
-        (
-            SystemMessage(content="note"),
-            second_result,
-            SessionContext(cwd=Path("/work")),
-            first_result,
-        ),
-        held=(first, second),
-        mount=Mock(answer=answered),
-        cli="agy",
-    )
-
-    expected = [call(second, second_result), call(first, first_result)]
-    assert answered.await_args_list == (expected[:1] if late else expected)
 
 
 @pytest.mark.asyncio
@@ -965,7 +962,7 @@ async def test_steps_that_say_nothing_or_are_no_reply_add_no_text(
     stdout.feed_data("".join(json_dumps(line) + "\n" for line in lines).encode())
     stdout.feed_eof()
     called = AsyncMock()
-    answered = AsyncMock()
+    answered = Mock()
     turn = Turn()
 
     assert [
@@ -974,7 +971,7 @@ async def test_steps_that_say_nothing_or_are_no_reply_add_no_text(
     ] == [TextChunk(text="hi")]
     assert turn.tokens == TokenCount(request=5, response=1)
     called.assert_not_awaited()
-    answered.assert_not_awaited()
+    answered.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1317,10 +1314,12 @@ def _step(
     state: str = "DONE",
     usage: tuple[int, int, int] | None = None,
     tool: str = "",
+    index: int = 0,
 ) -> dict[str, object]:
     """Return one ``step_update``; ``usage`` is input, output, and cache-read tokens."""
     step: dict[str, object] = {
         "conversation_id": "c1",
+        "step_index": index,
         "state": state,
         "step_type": kind,
     }
