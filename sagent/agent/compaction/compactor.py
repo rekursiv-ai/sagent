@@ -156,8 +156,8 @@ class SummaryCompactor:
         body; see :func:`summary_tokens`. ``B + S(B)`` must never fall as
         ``B`` grows: :meth:`trigger_tokens` bisects it.
       max_attempts: The most calls each summary, audit, or digest makes, as
-        :func:`~sagent.agent.compaction.usable.usable` retries; an overflow shortens
-        a summary's prefix.
+        :func:`~sagent.agent.compaction.usable.usable` retries; an overflow, or a
+        reply cut off before its summary, shortens a summary's prefix.
       keep_recent: Entries kept verbatim beside the summary.
       direction: ``"from"`` keeps the tail after the summary; ``"up_to"``
         keeps the head before it.
@@ -624,7 +624,9 @@ class SummaryCompactor:
         to_keep: list[ModelContextEvent],
         history: list[ModelContextEvent],
     ) -> tuple[ModelContextEvent, ...]:
-        content = "\n\n".join(text(entry) for entry in [*summaries, *remaining])
+        content = "\n\n".join(  # pragma: no mutate -- The separator between audit parts is not part of the summary's contract.
+            text(entry) for entry in [*summaries, *remaining]
+        )
         replacement = self._resumed(content, direction="from", to_keep=to_keep)
         return self._enrich(replacement, history=history)
 
@@ -1441,7 +1443,13 @@ def _extract(records: Iterable[SessionRecord]) -> list[str]:
 
 def _asset(name: str) -> str:
     """Return the text of ``assets/<name>.md``."""
-    asset = files(__package__) / "assets" / f"{name}.md"
+    asset = (
+        files(
+            __package__,  # pragma: no mutate -- files(None) infers the caller's package.
+        )
+        / "assets"
+        / f"{name}.md"
+    )
     return asset.read_bytes().decode()
 
 
