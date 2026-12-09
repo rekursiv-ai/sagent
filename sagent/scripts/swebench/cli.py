@@ -223,10 +223,12 @@ class Usage:
     cost_usd: float | None
     """``None`` when the agent reports tokens but no price."""
 
-    input_tokens: int
-    """Every prompt token, cached or not."""
+    input_tokens: int | None
+    """Every prompt token, cached or not; ``None`` when the log leaves any unsaid."""
 
-    output_tokens: int
+    output_tokens: int | None
+    """``None`` when the log leaves any unsaid."""
+
     cache_read_tokens: int | None = None
     """Prompt tokens served from cache; ``None`` when the log leaves any unsaid."""
 
@@ -932,9 +934,10 @@ def usage(agent: Agent, log: Path) -> Usage | None:
         # As sagent's google-cli counts it: input_tokens leaves out the cache reads.
         return Usage(
             cost_usd=None,
-            input_tokens=spent.get("input_tokens", 0)
-            + spent.get("cache_read_tokens", 0),
-            output_tokens=spent.get("output_tokens", 0),
+            input_tokens=_summed(
+                [spent.get("input_tokens"), spent.get("cache_read_tokens")],
+            ),
+            output_tokens=spent.get("output_tokens"),
         )
     if agent == "dsh":
         return _dsh_usage(lines)
@@ -1007,18 +1010,25 @@ def _sagent_usage(path: Path) -> Usage | None:
     ]
     # A charge names the agent it is for; only the session's own replies are turns.
     own = [i for i in infos if "agent" not in i]
-    unknown = any("cache_read" in i.get("unreported", []) for i in own)
+    # The journal leaves out a meter the provider did not report (agent.py,
+    # ``_journaled``), so an absent key is a count unknown, never a zero.
     return Usage(
         cost_usd=sum(i.get("spend_usd", 0.0) for i in infos),
-        input_tokens=sum(
-            i.get("request", 0)
-            + i.get("cache_write", 0)
-            + i.get("cache_write_1h", 0)
-            + i.get("cache_read", 0)
-            for i in infos
+        input_tokens=_summed(
+            [
+                _summed(
+                    [
+                        i.get("request"),
+                        i.get("cache_write"),
+                        i.get("cache_write_1h"),
+                        i.get("cache_read"),
+                    ],
+                )
+                for i in infos
+            ],
         ),
-        output_tokens=sum(i.get("response", 0) for i in infos),
-        cache_read_tokens=None if unknown else sum(i.get("cache_read", 0) for i in own),
+        output_tokens=_summed([i.get("response") for i in infos]),
+        cache_read_tokens=_summed([i.get("cache_read") for i in own]),
         turns=len(own),
         model=next((m for i in reversed(own) if (m := i.get("model", ""))), ""),
         credits=sum(credits)
@@ -1039,8 +1049,8 @@ def _dsh_usage(lines: Sequence[str]) -> Usage | None:
     spent = _object(results[-1].get("usage"))
     return Usage(
         cost_usd=None,
-        input_tokens=_int(spent.get("prompt_tokens")) or 0,
-        output_tokens=_int(spent.get("completion_tokens")) or 0,
+        input_tokens=_int(spent.get("prompt_tokens")),
+        output_tokens=_int(spent.get("completion_tokens")),
         cache_read_tokens=_int(spent.get("prompt_cache_hit_tokens")),
         turns=_int(results[-1].get("num_turns")),
         model=str(results[-1].get("model") or ""),
@@ -1072,16 +1082,17 @@ def _kimi_usage(home: Path) -> Usage | None:
         for o in records
         if o.get("type") == "llm.request" and (m := str(o.get("model") or ""))
     ]
-    reads = sum(_int(u.get("inputCacheRead")) or 0 for u in spent)
     return Usage(
         cost_usd=None,
-        input_tokens=reads
-        + sum(
-            (_int(u.get("inputOther")) or 0) + (_int(u.get("inputCacheCreation")) or 0)
-            for u in spent
+        input_tokens=_summed(
+            [
+                _int(u.get(meter))
+                for u in spent
+                for meter in ("inputOther", "inputCacheRead", "inputCacheCreation")
+            ],
         ),
-        output_tokens=sum(_int(u.get("output")) or 0 for u in spent),
-        cache_read_tokens=reads,
+        output_tokens=_summed([_int(u.get("output")) for u in spent]),
+        cache_read_tokens=_summed([_int(u.get("inputCacheRead")) for u in spent]),
         turns=len(spent),
         model=models[-1] if models else "",
     )
@@ -1103,14 +1114,16 @@ def _kiro_usage(lines: Sequence[str]) -> Usage | None:
     ]
     if not spent and not errors and not charged:
         return None
-    reads = [_int(u.get("cacheReadInputTokens")) for u in spent]
-    cached = [r for r in reads if r is not None]
     models = [m for o in objects if (m := str(o.get("model") or ""))]
+    # A run that printed no usage line said no count at all.
+    counted = spent or [{}]
     return Usage(
         cost_usd=None,
-        input_tokens=sum(_int(u.get("inputTokens")) or 0 for u in spent),
-        output_tokens=sum(_int(u.get("outputTokens")) or 0 for u in spent),
-        cache_read_tokens=sum(cached) if spent and len(cached) == len(reads) else None,
+        input_tokens=_summed([_int(u.get("inputTokens")) for u in counted]),
+        output_tokens=_summed([_int(u.get("outputTokens")) for u in counted]),
+        cache_read_tokens=_summed(
+            [_int(u.get("cacheReadInputTokens")) for u in counted],
+        ),
         turns=len(spent),
         model=models[-1] if models else "",
         throttles=sum(
@@ -1245,6 +1258,12 @@ def _object(value: object) -> dict[str, object]:
 def _int(value: object) -> int | None:
     """Return ``value`` if a log gave a count there; ``None`` if it gave none."""
     return value if isinstance(value, int) else None
+
+
+def _summed(counts: Sequence[int | None]) -> int | None:
+    """Return the counts' sum; ``None`` if any is unknown, as their total then is."""
+    known = [c for c in counts if c is not None]
+    return sum(known) if len(known) == len(counts) else None
 
 
 def _done(predictions: Path) -> set[str]:
@@ -1720,9 +1739,11 @@ def _row(out: Path, agent: Agent, *, graded: Mapping[str, bool]) -> list[str]:
     ran = [predicted[i] for i in graded if i in predicted]
     walls = [p["wall_sec"] for p in ran if "wall_sec" in p]
     turns = [u.turns for u in known if u.turns is not None]
-    reads = [u.cache_read_tokens for u in known]
-    cached = [r for r in reads if r is not None]
-    prompted = sum(u.input_tokens for u in known)
+    # One task whose log leaves a count unsaid leaves its total, and any rate of it,
+    # unknown.
+    prompted = _summed([u.input_tokens for u in known])
+    replied = _summed([u.output_tokens for u in known])
+    cached = _summed([u.cache_read_tokens for u in known])
     throttles = [u.throttles for u in known if u.throttles is not None]
     charges = [u.credits for u in known if u.credits is not None]
     return [
@@ -1731,14 +1752,14 @@ def _row(out: Path, agent: Agent, *, graded: Mapping[str, bool]) -> list[str]:
         str(len(graded)),
         f"{100.0 * resolved / len(graded):.0f}%",
         f"${sum(costs) / len(costs):.3f}" if priced else "?",
-        f"{prompted / n / 1e3:.0f}k" if n else "?",
-        f"{sum(u.output_tokens for u in known) / n / 1e3:.1f}k" if n else "?",
+        f"{prompted / n / 1e3:.0f}k" if n and prompted is not None else "?",
+        f"{replied / n / 1e3:.1f}k" if n and replied is not None else "?",
         f"{statistics.median(walls):.0f}s" if walls else "?",
         f"{sum(turns) / len(turns):.1f}" if turns else "?",
         ",".join(sorted({u.model for u in known if u.model})) or "?",
-        # One task whose log leaves its cache unsaid leaves the rate unknown.
-        f"{100.0 * sum(cached) / prompted:.0f}%"
-        if prompted and len(cached) == len(reads)
+        # No prompt token at all has no cache rate either.
+        f"{100.0 * cached / prompted:.0f}%"
+        if prompted is not None and prompted > 0 and cached is not None
         else "?",
         str(sum(throttles)) if throttles else "?",
         str(sum(p.get("exit_code") == 124 for p in ran)) if ran else "?",
