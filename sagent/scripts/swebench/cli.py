@@ -1,23 +1,40 @@
 """Run SWE-bench Verified with sagent and provider CLIs; grade and compare them.
 
-The provider CLIs are Claude Code (claude), Codex (codex), and Antigravity CLI
-(agy). Each agent solves each task alone, headless, in a fresh checkout of only the
+The provider CLIs are Claude Code (claude), Codex (codex), Antigravity CLI (agy),
+DeepSeek's dsh, Kimi Code CLI (kimi), and Kiro CLI (kiro). Each agent solves each
+task alone, headless, in a fresh checkout of only the
 task's base commit, and its patch is what it changed there. Grading runs the
 SWE-bench harness, which applies each patch in the task's Docker image and
 runs its tests. The agents run with their permission prompts off, so run this
 where that is safe.
 
-  run:    (the default) every agent at once, --jobs tasks each at a time;
-          then grade --workers tasks at a time, removing each batch's Docker
-          images; then print the report. Rerun the same command to resume:
-          what is solved and graded is skipped, and a run that failed before
-          changing anything (a lost login, a crash) is tried again.
+  run:    (the default) every agent at once, --jobs tasks each at a time, in
+          the order --seed sets; then grade --workers tasks at a time, keeping
+          every Docker image pulled; then print the report. Rerun the same
+          command to resume: what is solved and graded is skipped, and a run
+          that failed before changing anything (a lost login, a crash) is
+          tried again. A run its account's rate limit or quota ended is tried
+          again after --hold-sec, its log set aside. Each agent runs niced, in
+          a sandbox where the mirrors, the other checkouts, the experiment's
+          directory, and each --hide path are empty, but for its own
+          checkout and log.
+  solve:  as run, but grade nothing; a later run grades what was solved.
   report: per agent, tasks resolved of tasks graded, and what they cost. An
           empty patch is graded unresolved.
+  order:  the tasks, one id a line, in the order a run takes them.
 
 --pair sets a provider's CLI against sagent on that provider's model, each
 signed in as its own CLI is: neon is agy and sagent on google-cli, opus is
-claude and sagent on anthropic-cli, sol is codex and sagent on openai-sub.
+claude and sagent on anthropic-cli, sol is codex and sagent on openai-sub,
+deepseek is dsh and sagent on deepseek, kimi is kimi and sagent on kimi-code,
+ergo is kiro and sagent on kiro-cli. Those three run at their own effort.
+
+Signing in, for the new CLIs: dsh takes DEEPSEEK_API_KEY (install with
+``npx @deepseek-ai/dsh``); kimi takes its account's Kimi Code Console key as
+KIMI_MODEL_API_KEY, and never sees KIMI_CODE_API_KEY, the key sagent's
+kimi-code bills (install with ``curl -fsSL
+https://code.kimi.com/kimi-code/install.sh | bash``); kiro takes account B's
+KIRO_API_KEY, in a home with no stored login, which would outrank the key.
 
 The flags name the experiment's directory, so the same flags always find it;
 sagent-noskills is sagent without its Skill tool, and joins the same report.
@@ -33,9 +50,11 @@ Examples:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -55,14 +74,18 @@ import os
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import threading
+import time
 
-from treekle import PlainTree, from_plain, json_dumps, json_loads
+from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
 
 from sagent.journal.jsonl import read_record
 from sagent.journal.types import TokenUsage
+from sagent.lib.userdirs import cache_dir
+from sagent.providers.moonshot.sub import KimiCode
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -99,7 +122,7 @@ _NO_SKILL_TOOLS: Final = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Mapping
     from types import FrameType
 
     from datasets import load_dataset
@@ -113,7 +136,9 @@ __all__ = [
     "AGENTS",
     "DEFAULT_AGENTS",
     "PAIRS",
+    "PAIR_EFFORTS",
     "Agent",
+    "Lockstep",
     "Mirrors",
     "Task",
     "Usage",
@@ -123,6 +148,7 @@ __all__ = [
     "prompt",
     "report",
     "run",
+    "shuffled",
     "solve",
     "stratified",
     "usage",
@@ -131,13 +157,25 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-type Agent = Literal["sagent", "claude", "codex", "agy", "sagent-noskills"]
+type Agent = Literal[
+    "sagent",
+    "claude",
+    "codex",
+    "agy",
+    "dsh",
+    "kimi",
+    "kiro",
+    "sagent-noskills",
+]
 
 AGENTS: Final[tuple[Agent, ...]] = (
     "sagent",
     "claude",
     "codex",
     "agy",
+    "dsh",
+    "kimi",
+    "kiro",
     "sagent-noskills",
 )
 DEFAULT_AGENTS: Final[tuple[Agent, ...]] = ("sagent", "claude", "codex")
@@ -148,6 +186,17 @@ PAIRS: Final[Mapping[str, Mapping[Agent, str]]] = {
     "neon": {"sagent": "google-cli/gemini-neon-4.0", "agy": "gemini-4-neon"},
     "opus": {"sagent": "anthropic-cli/opus-5.5", "claude": "claude-opus-5-5"},
     "sol": {"sagent": "openai-sub/sol-6.2", "codex": "gpt-6.2-sol"},
+    "deepseek": {"sagent": "deepseek/deepseek-flash-4.1", "dsh": "deepseek-flash"},
+    "kimi": {"sagent": "kimi-code/kimi-pro-3.1", "kimi": "k3.1-pro"},
+    "ergo": {"sagent": "kiro-cli/ergo-1.0", "kiro": "amazon-ergo"},
+}
+
+# The shared --effort cannot serve these: DeepSeek's catalog refuses medium, and
+# Ergo offers none alone, which every agent spells as no effort at all.
+PAIR_EFFORTS: Final[Mapping[str, str]] = {
+    "deepseek": "high",
+    "kimi": "high",
+    "ergo": "none",
 }
 
 type Runner = Callable[[Sequence[str], Path, str, float, Path | None], int]
@@ -165,8 +214,6 @@ class Task:
 
     base_commit: str
     problem_statement: str
-    image: str = ""
-    """The Docker image the harness grades it in; none named in older datasets."""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -180,6 +227,20 @@ class Usage:
     """Every prompt token, cached or not."""
 
     output_tokens: int
+    cache_read_tokens: int | None = None
+    """Prompt tokens served from cache; ``None`` when the log leaves any unsaid."""
+
+    turns: int | None = None
+    """Model calls made; ``None`` when the log does not count them."""
+
+    model: str = ""
+    """The model the server says served the last call; ``""`` when none says."""
+
+    throttles: int | None = None
+    """Rate limits met; ``None`` when the log does not report them."""
+
+    credits: float | None = None
+    """Kiro plan credits charged; ``None`` when the log names no credit."""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -237,12 +298,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     _add_arguments(parser)
     flags = cast(Flags, parser.parse_args(argv))
+    effort = PAIR_EFFORTS.get(flags.pair or "", flags.effort)
     name = experiment(
         dataset=flags.dataset,
         instances=flags.instance,
         sample=flags.sample,
         seed=flags.seed,
-        effort=flags.effort,
+        effort=effort,
         model=flags.model,
         pair=flags.pair,
     )
@@ -254,22 +316,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if flags.command == "report":
         sys.stdout.write(f"{out}\n{report(out, agents=named or _predicted(out))}\n")
         return 0
-    agents = named or list(DEFAULT_AGENTS)
-    models = paired or (
-        dict.fromkeys(agents, flags.model) if flags.model is not None else {}
-    )
-    # SIGTERM kills without unwinding; as an exit it runs the image cleanup.
-    _ = signal.signal(signal.SIGTERM, _exit_on_term)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    for noisy in ("httpx", "huggingface_hub", "datasets"):
-        logging.getLogger(noisy).setLevel(logging.WARNING)
-    logger.info("experiment %s: %s", out, ", ".join(agents))
     tasks = _tasks(
         flags.dataset,
         instances=flags.instance,
         sample=flags.sample,
         seed=flags.seed,
     )
+    if flags.command == "order":
+        sys.stdout.write("".join(f"{t.instance_id}\n" for t in tasks))
+        return 0
+    agents = named or list(DEFAULT_AGENTS)
+    models = paired or (
+        dict.fromkeys(agents, flags.model) if flags.model is not None else {}
+    )
+    # SIGTERM kills without unwinding; as an exit it removes each open checkout.
+    _ = signal.signal(signal.SIGTERM, _exit_on_term)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    for noisy in ("httpx", "huggingface_hub", "datasets"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    logger.info("experiment %s: %s", out, ", ".join(agents))
     _ = run(
         agents,
         tasks,
@@ -277,9 +342,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         mirrors=Mirrors(root=flags.mirrors),
         work=flags.work or _WORK / name,
         models=models,
-        effort=flags.effort,
+        effort=effort,
         timeout_sec=flags.timeout_sec,
         jobs=flags.jobs,
+        hide=flags.hide,
+        hold_sec=flags.hold_sec,
+        lockstep=flags.lockstep,
+        grade=flags.command == "run",
         dataset=flags.dataset,
         workers=flags.workers,
         runner=_run,
@@ -344,6 +413,9 @@ class Flags(Protocol):
     out: Path | None
     mirrors: Path
     work: Path | None
+    hide: list[Path]
+    hold_sec: float
+    lockstep: bool
 
 
 def run(
@@ -357,19 +429,22 @@ def run(
     effort: str,
     timeout_sec: float,
     jobs: int,
+    hide: Sequence[Path],
+    hold_sec: float,
+    lockstep: bool,
+    grade: bool,
     dataset: str,
     workers: int,
     runner: Runner,
 ) -> dict[Agent, int]:
     """Have every agent solve ``tasks`` at once, then grade them a batch at a time.
 
-    Each batch is ``workers`` tasks, graded for every agent; then the Docker
-    images it pulled are removed, so the disk holds one batch of images at a
-    time. An image there before the batch is kept, as is one a container uses.
+    Each batch is ``workers`` tasks, graded for every agent. Every Docker image
+    the harness pulls stays: pulling it again is what Docker Hub rate-limits.
 
     Args:
       agents: Who solves.
-      tasks: What each solves.
+      tasks: What each solves, in the order each starts them.
       out: Where each agent's predictions, logs, and grades go.
       mirrors: The repositories, shared by every agent.
       work: Where each agent checks out each task.
@@ -377,70 +452,72 @@ def run(
       effort: Every agent's reasoning effort.
       timeout_sec: How long an agent may take on one task.
       jobs: Tasks each agent solves at once.
+      hide: Paths no agent may read; the mirrors, ``work`` and ``out`` are too,
+        but for an agent's own checkout and log.
+      hold_sec: How long an agent waits after a run its rate limit ended.
+      lockstep: Whether no agent starts a task before every other agent has
+        started the one before it.
+      grade: Whether the harness grades what is solved; a later run that does
+        grades it then.
       dataset: The tasks' dataset, for the harness.
       workers: Tasks the harness grades at once, and in a batch.
-      runner: What runs the agents, git, docker, and the harness.
+      runner: What runs the agents, git, and the harness.
 
     Returns:
       codes: Each agent's worst harness exit code.
 
     """
+    step = (
+        Lockstep(agents=agents, tasks=[t.instance_id for t in tasks])
+        if lockstep
+        else None
+    )
 
     def one(agent: Agent) -> None:
-        solved = solve(
-            agent,
-            tasks,
-            out=out,
-            mirrors=mirrors,
-            work=work / agent,
-            model=models.get(agent),
-            effort=effort,
-            timeout_sec=timeout_sec,
-            jobs=jobs,
-            run=runner,
-        )
+        try:
+            solved = solve(
+                agent,
+                tasks,
+                out=out,
+                mirrors=mirrors,
+                work=work / agent,
+                model=models.get(agent),
+                effort=effort,
+                timeout_sec=timeout_sec,
+                jobs=jobs,
+                hide=[*hide, mirrors.root, work, out],
+                hold_sec=hold_sec,
+                lockstep=step,
+                run=runner,
+            )
+        except BaseException:
+            if step is not None:
+                step.abandon(agent)
+            raise
         logger.info("%s: %d solved", agent, solved)
 
+    # Kiro extracts a runtime on first use; once here, so no timed task pays for it.
+    if "kiro" in agents or any(
+        models[a].startswith("kiro-cli/") for a in agents if a in models
+    ):
+        out.mkdir(parents=True, exist_ok=True)
+        warm_sec = _kiro_warm(out, run=runner)
+        (out / "kiro-warm.json").write_text(json_dumps({"kiro_warm_sec": warm_sec}))
     with ThreadPoolExecutor(max_workers=len(agents)) as pool:
         _ = list(pool.map(one, agents))
     codes: dict[Agent, int] = dict.fromkeys(agents, 0)
-    for start in range(0, len(tasks), workers):
+    for start in range(0, len(tasks) if grade else 0, workers):
         batch = tasks[start : start + workers]
-        images = sorted({t.image for t in batch if t.image})
-        present = {
-            i
-            for i in images
-            if runner(
-                _docker(["docker", "image", "inspect", i]),
-                out,
-                "",
-                600.0,
-                _DEVNULL,
+        for agent in agents:
+            code = _grade(
+                agent,
+                [t.instance_id for t in batch],
+                out=out,
+                dataset=dataset,
+                workers=workers,
+                run=runner,
             )
-            == 0
-        }
-        try:
-            for agent in agents:
-                code = _grade(
-                    agent,
-                    [t.instance_id for t in batch],
-                    out=out,
-                    dataset=dataset,
-                    workers=workers,
-                    run=runner,
-                )
-                codes[agent] = codes[agent] or code
-        finally:
-            pulled = [i for i in images if i not in present]
-            if pulled:
-                # No --force: an image a container still uses stays.
-                _ = runner(
-                    _docker(["docker", "rmi", *pulled]),
-                    out,
-                    "",
-                    600.0,
-                    _DEVNULL,
-                )
+            codes[agent] = codes[agent] or code
         logger.info("graded %d of %d tasks", start + len(batch), len(tasks))
     return codes
 
@@ -456,13 +533,16 @@ def solve(
     effort: str,
     timeout_sec: float,
     jobs: int,
+    hide: Sequence[Path],
+    hold_sec: float,
+    lockstep: Lockstep | None,
     run: Runner,
 ) -> int:
     """Have ``agent`` solve each task not yet in its predictions; return how many it did.
 
     Args:
       agent: Who solves.
-      tasks: What to solve.
+      tasks: What to solve, in the order it starts them.
       out: Where ``<agent>/predictions.jsonl`` and each task's log go.
       mirrors: The repositories each checkout is cloned from.
       work: Where each task is checked out, and removed once its patch is kept.
@@ -470,6 +550,10 @@ def solve(
       effort: The agent's reasoning effort.
       timeout_sec: How long the agent may take on one task.
       jobs: Tasks solved at once.
+      hide: Paths the agent may not read, but for its own checkout and log.
+      hold_sec: How long the agent waits, every job of it, after a run its rate
+        limit or quota ended; then that task runs again.
+      lockstep: What keeps it in step with other agents, if anything does.
       run: What runs the agent and git.
 
     Returns:
@@ -485,23 +569,38 @@ def solve(
     done = _done(predictions)
     pending = [t for t in tasks if t.instance_id not in done]
     written = threading.Lock()
+    hold = _Hold()
+    if lockstep is not None:
+        lockstep.skip(agent, done)
 
     def one(task: Task) -> bool:
-        checkout = _checkout(
-            task,
-            mirror=mirrors.get(task.repo, run),
-            work=work,
-            run=run,
-        )
+        if lockstep is not None:
+            lockstep.start(agent, task.instance_id)
         log = root / "logs" / task.instance_id
-        log.mkdir(parents=True, exist_ok=True)
-        argv = command(agent, task, log=log, model=model, effort=effort)
-        stdin = prompt(task) if agent.startswith("sagent") else ""
-        try:
-            code = run(argv, checkout, stdin, timeout_sec, log / "stdout.txt")
-            patch = _patch(checkout, log=log, run=run)
-        finally:
-            shutil.rmtree(checkout, ignore_errors=True)
+        while True:
+            hold.wait()
+            code, wall_sec, patch = _attempt(
+                agent,
+                task,
+                log=log,
+                mirrors=mirrors,
+                work=work,
+                model=model,
+                effort=effort,
+                timeout_sec=timeout_sec,
+                hide=hide,
+                run=run,
+            )
+            # A run out of time after a limit spent that time waiting on the limit.
+            if code == 0 or not _limited(log):
+                break
+            hold.extend(hold_sec)
+            logger.warning(
+                "%s: %s ended on a rate limit; held %.0f s before it runs again",
+                agent,
+                task.instance_id,
+                hold_sec,
+            )
         if not patch and _failed(agent, code, log / "stdout.txt"):
             logger.warning(
                 "%s: %s failed with exit %d, no patch kept",
@@ -515,9 +614,10 @@ def solve(
             "model_name_or_path": agent,
             "model_patch": patch,
             "exit_code": code,
+            "wall_sec": wall_sec,
         }
-        with written, predictions.open("a", encoding="utf-8") as file:
-            _ = file.write(json_dumps(record) + "\n")
+        with written, predictions.open("ab") as file:
+            _ = file.write(f"{json_dumps(record)}\n".encode())
         logger.info(
             "%s: %s exit %d, %d-byte patch",
             agent,
@@ -529,6 +629,66 @@ def solve(
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return sum(pool.map(one, pending))
+
+
+@dataclass(slots=True, kw_only=True)
+class Lockstep:
+    """Starts no agent's task before every other agent has started the one before it.
+
+    A task an agent solved in an earlier run counts as started.
+    """
+
+    agents: Sequence[Agent]
+    tasks: Sequence[str]
+    """Every task's instance id, in the order each agent starts them."""
+
+    _started: dict[Agent, set[int]] = field(default_factory=dict, init=False)
+    _stopped: set[Agent] = field(default_factory=set, init=False)
+    _changed: threading.Condition = field(
+        default_factory=threading.Condition,
+        init=False,
+    )
+
+    def start(self, agent: Agent, instance_id: str) -> None:
+        """Wait until every other agent has started each task before this one; claim it.
+
+        Args:
+          agent: Who starts.
+          instance_id: The task it starts.
+
+        Raises:
+          RuntimeError: An agent this one waits on stopped.
+
+        """
+        position = self.tasks.index(instance_id)
+        others: list[Agent] = [a for a in self.agents if a != agent]
+        with self._changed:
+            while any(self._reached(a) < position for a in others):
+                if stopped := self._stopped.intersection(others):
+                    named = ", ".join(sorted(stopped))
+                    raise RuntimeError(f"{named} stopped; {agent} keeps step with it")
+                _ = self._changed.wait()
+            self._started.setdefault(agent, set()).add(position)
+            self._changed.notify_all()
+
+    def skip(self, agent: Agent, solved: Iterable[str]) -> None:
+        """Count the tasks ``agent`` solved before as started."""
+        with self._changed:
+            self._started.setdefault(agent, set()).update(
+                self.tasks.index(i) for i in solved if i in self.tasks
+            )
+            self._changed.notify_all()
+
+    def abandon(self, agent: Agent) -> None:
+        """Say ``agent`` starts no more tasks, so none waits on it."""
+        with self._changed:
+            self._stopped.add(agent)
+            self._changed.notify_all()
+
+    def _reached(self, agent: Agent) -> int:
+        """Return how many tasks ``agent`` has started, counted from the first."""
+        started = self._started.get(agent, set())
+        return next(i for i in range(len(self.tasks) + 1) if i not in started)
 
 
 def command(
@@ -593,6 +753,63 @@ def command(
             effort,
             *chosen,
         ]
+    if agent == "dsh":
+        # dsh's headless profile takes neither --model nor an effort (dsh --profile
+        # headless --help): its profile names both. --json prints run events.
+        return [
+            "dsh",
+            "--profile",
+            "headless",
+            "--json",
+            "--permission-mode",
+            "workspace-write",
+            "--approval-policy",
+            "never",
+            prompt(task),
+        ]
+    if agent == "kimi":
+        # Key mode, on the KIMI_MODEL_API_KEY inherited; never sagent's
+        # KIMI_CODE_API_KEY, which bills sagent's account. A home of its own shares
+        # no login with sagent's, and holds the journal ``usage`` reads.
+        return [
+            "env",
+            "-u",
+            "KIMI_CODE_API_KEY",
+            f"KIMI_CODE_HOME={log / '.kimi-code'}",
+            "KIMI_MODEL_PROVIDER_TYPE=kimi",
+            f"KIMI_MODEL_BASE_URL={KimiCode.url}",
+            *([f"KIMI_MODEL_NAME={model}"] if model is not None else []),
+            f"KIMI_MODEL_THINKING_EFFORT={effort}",
+            "KIMI_DISABLE_TELEMETRY=true",
+            "KIMI_CODE_NO_AUTO_UPDATE=true",
+            "kimi",
+            "--prompt",
+            prompt(task),
+            "--output-format",
+            "stream-json",
+        ]
+    if agent == "kiro":
+        # A stored login outranks KIRO_API_KEY, so it runs in a HOME holding none:
+        # account B's key bills, never account A's login.
+        return [
+            "env",
+            "-u",
+            "KIRO_HOME",
+            f"HOME={log}",
+            # The runtime run() warmed, shared: the fresh HOME would extract anew.
+            f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}",
+            "kiro-cli",
+            "chat",
+            "--v3",
+            "--no-interactive",
+            "--trust-all-tools",
+            *chosen,
+            # Ergo offers no effort level, and Kiro warns on any it is given.
+            *(["--effort", effort] if effort != "none" else []),
+            "--output-format",
+            "stream-json",
+            prompt(task),
+        ]
     return [
         "codex",
         "exec",
@@ -625,37 +842,43 @@ def report(out: Path, *, agents: Sequence[Agent]) -> str:
     Returns:
       text: A Markdown table of per-task means, so agents graded on different
         numbers of tasks compare; cost is ``?`` unless every task has a price,
-        and tokens ``?`` when no task's log says what it spent.
+        and tokens ``?`` when no task's log says what it spent. Then the median
+        wall time, model calls per task, the models served, cached input over
+        all input, rate limits met, and runs out of time; each ``?`` where no
+        log says, the cache rate where any leaves it unsaid.
 
     """
-    rows = [["agent", "resolved", "graded", "rate", "$/task", "in/task", "out/task"]]
+    rows = [
+        [
+            "agent",
+            "resolved",
+            "graded",
+            "rate",
+            "$/task",
+            "in/task",
+            "out/task",
+            "wall p50",
+            "turns/task",
+            "model",
+            "cache hit",
+            "throttles",
+            "timeouts",
+            "credits/task",
+        ],
+    ]
     for a in agents:
         graded = _graded(out, a)
-        if not graded:
-            rows.append([a, "-", "0", "-", "-", "-", "-"])
-            continue
-        resolved = sum(graded.values())
-        known = [u for i in graded if (u := usage(a, out / a / "logs" / i)) is not None]
-        costs = [u.cost_usd for u in known if u.cost_usd is not None]
-        priced = bool(costs) and len(costs) == len(known) == len(graded)
-        n = len(known)
         rows.append(
-            [
-                a,
-                str(resolved),
-                str(len(graded)),
-                f"{100.0 * resolved / len(graded):.0f}%",
-                f"${sum(costs) / len(costs):.3f}" if priced else "?",
-                f"{sum(u.input_tokens for u in known) / n / 1e3:.0f}k" if n else "?",
-                f"{sum(u.output_tokens for u in known) / n / 1e3:.1f}k" if n else "?",
-            ],
+            _row(out, a, graded=graded)
+            if graded
+            else [a, "-", "0", *["-"] * (len(rows[0]) - 3)],
         )
     widths = [max(len(r[c]) for r in rows) for c in range(len(rows[0]))]
 
     def line(row: Sequence[str]) -> str:
         cells = [
             row[0].ljust(widths[0]),
-            *(v.rjust(w) for v, w in zip(row[1:], widths[1:], strict=True)),
+            *(v.rjust(widths[c]) for c, v in enumerate(row[1:], start=1)),
         ]
         return "| " + " | ".join(cells) + " |"
 
@@ -671,26 +894,13 @@ def usage(agent: Agent, log: Path) -> Usage | None:
       log: The task's log directory.
 
     Returns:
-      usage: Its cost and tokens; Codex and agy print no cost.
+      usage: Its cost and tokens; Codex, agy, dsh, kimi and kiro print no cost.
 
     """
     if agent in ("sagent", "sagent-noskills"):
-        path = log / "session.jsonl"
-        if not path.exists():
-            return None
-        infos = [
-            from_plain(dict(record.info), _SagentInfo)
-            for line in path.read_bytes().splitlines()
-            if isinstance(record := read_record(line), TokenUsage)
-        ]
-        return Usage(
-            cost_usd=sum(i["spend_usd"] for i in infos),
-            input_tokens=sum(
-                i["request"] + i["cache_write"] + i["cache_write_1h"] + i["cache_read"]
-                for i in infos
-            ),
-            output_tokens=sum(i["response"] for i in infos),
-        )
+        return _sagent_usage(log / "session.jsonl")
+    if agent == "kimi":
+        return _kimi_usage(log / ".kimi-code")
     path = log / "stdout.txt"
     if not path.exists():
         return None
@@ -726,6 +936,10 @@ def usage(agent: Agent, log: Path) -> Usage | None:
             + spent.get("cache_read_tokens", 0),
             output_tokens=spent.get("output_tokens", 0),
         )
+    if agent == "dsh":
+        return _dsh_usage(lines)
+    if agent == "kiro":
+        return _kiro_usage(lines)
     turns = [
         turn["usage"]
         for s in lines
@@ -755,8 +969,6 @@ def stratified(tasks: Sequence[Task], size: int, *, seed: int) -> list[Task]:
       sample: The tasks drawn, in the order of ``tasks``.
 
     """
-    if size >= len(tasks):
-        return list(tasks)
     by_repo: dict[str, list[Task]] = {}
     for task in tasks:
         by_repo.setdefault(task.repo, []).append(task)
@@ -766,23 +978,175 @@ def stratified(tasks: Sequence[Task], size: int, *, seed: int) -> list[Task]:
     left = size - sum(counts.values())
     for r in sorted(repos, key=lambda r: counts[r] - shares[r])[:left]:
         counts[r] += 1
-
-    def rank(task: Task) -> str:
-        return hashlib.sha256(f"{seed}:{task.instance_id}".encode()).hexdigest()
-
     chosen = {
-        t.instance_id for r in repos for t in sorted(by_repo[r], key=rank)[: counts[r]]
+        t.instance_id
+        for r in repos
+        for t in sorted(by_repo[r], key=partial(_rank, seed=seed))[: counts[r]]
     }
     return [t for t in tasks if t.instance_id in chosen]
 
 
-class _SagentInfo(TypedDict):
+def shuffled(tasks: Iterable[Task], *, seed: int) -> list[Task]:
+    """Return ``tasks`` in the order ``seed`` sets, whatever order they came in."""
+    return sorted(tasks, key=partial(_rank, seed=seed))
+
+
+def _rank(task: Task, *, seed: int) -> str:
+    """Return where ``task`` falls in the order ``seed`` sets."""
+    return hashlib.sha256(f"{seed}:{task.instance_id}".encode()).hexdigest()
+
+
+def _sagent_usage(path: Path) -> Usage | None:
+    """Return what sagent's session at ``path`` spent; ``None`` without one."""
+    if not path.exists():
+        return None
+    infos = [
+        from_plain(dict(record.info), _SagentInfo)
+        for line in path.read_bytes().splitlines()
+        if isinstance(record := read_record(line), TokenUsage)
+    ]
+    # A charge names the agent it is for; only the session's own replies are turns.
+    own = [i for i in infos if "agent" not in i]
+    unknown = any("cache_read" in i.get("unreported", []) for i in own)
+    return Usage(
+        cost_usd=sum(i.get("spend_usd", 0.0) for i in infos),
+        input_tokens=sum(
+            i.get("request", 0)
+            + i.get("cache_write", 0)
+            + i.get("cache_write_1h", 0)
+            + i.get("cache_read", 0)
+            for i in infos
+        ),
+        output_tokens=sum(i.get("response", 0) for i in infos),
+        cache_read_tokens=None if unknown else sum(i.get("cache_read", 0) for i in own),
+        turns=len(own),
+        model=next((m for i in reversed(own) if (m := i.get("model", ""))), ""),
+        credits=sum(credits)
+        if (credits := [i["credits"] for i in infos if "credits" in i])
+        else None,
+    )
+
+
+# Unverified: dsh's headless output, read as DeepSeek's API names its usage
+# (https://api-docs.deepseek.com/api/create-chat-completion); check it against a
+# real dsh once installed.
+def _dsh_usage(lines: Sequence[str]) -> Usage | None:
+    """Return what dsh's printed ``lines`` say it spent; ``None`` without a result."""
+    objects = [o for s in lines if (o := _read(s, dict[str, object])) is not None]
+    results = [o for o in objects if o.get("type") == "result"]
+    if not results:
+        return None
+    spent = _object(results[-1].get("usage"))
+    return Usage(
+        cost_usd=None,
+        input_tokens=_int(spent.get("prompt_tokens")) or 0,
+        output_tokens=_int(spent.get("completion_tokens")) or 0,
+        cache_read_tokens=_int(spent.get("prompt_cache_hit_tokens")),
+        turns=_int(results[-1].get("num_turns")),
+        model=str(results[-1].get("model") or ""),
+        throttles=sum(
+            o.get("type") == "error" and "rate limit" in str(o).casefold()
+            for o in objects
+        ),
+    )
+
+
+# As Harbor's kimi_code_trajectory.py reads Kimi Code's session journal: one
+# ``usage.record`` a model call, input split into uncached, cache read and written.
+def _kimi_usage(home: Path) -> Usage | None:
+    """Return what Kimi Code's journals under ``home`` say it spent; ``None`` without."""
+    wires = sorted(home.glob("sessions/*/session_*/agents/main/wire.jsonl"))
+    if not wires:
+        return None
+    records = [
+        o
+        for wire in wires
+        for s in wire.read_text(encoding="utf-8", errors="replace").splitlines()
+        if (o := _read(s, dict[str, object])) is not None
+    ]
+    spent = [
+        _object(o.get("usage")) for o in records if o.get("type") == "usage.record"
+    ]
+    models = [
+        m
+        for o in records
+        if o.get("type") == "llm.request" and (m := str(o.get("model") or ""))
+    ]
+    reads = sum(_int(u.get("inputCacheRead")) or 0 for u in spent)
+    return Usage(
+        cost_usd=None,
+        input_tokens=reads
+        + sum(
+            (_int(u.get("inputOther")) or 0) + (_int(u.get("inputCacheCreation")) or 0)
+            for u in spent
+        ),
+        output_tokens=sum(_int(u.get("output")) or 0 for u in spent),
+        cache_read_tokens=reads,
+        turns=len(spent),
+        model=models[-1] if models else "",
+    )
+
+
+# Unverified: Kiro's stream-json usage lines; its error record and their fields
+# are as https://kiro.dev/docs/cli/headless/ ("Error records") names them.
+def _kiro_usage(lines: Sequence[str]) -> Usage | None:
+    """Return what Kiro's printed ``lines`` say it spent and met; ``None`` if nothing."""
+    objects = [o for s in lines if (o := _read(s, dict[str, object])) is not None]
+    spent = [_object(o.get("usage")) for o in objects if o.get("type") == "usage"]
+    errors = [_object(o.get("data")) for o in objects if o.get("type") == "runError"]
+    charged = [
+        m["value"]
+        for s in lines
+        if '"metadata"' in s and (meta := _read(s, _KiroMetadata))
+        for m in meta["data"].get("meteringUsage", [])
+        if m["unit"] == "credit"
+    ]
+    if not spent and not errors and not charged:
+        return None
+    reads = [_int(u.get("cacheReadInputTokens")) for u in spent]
+    cached = [r for r in reads if r is not None]
+    models = [m for o in objects if (m := str(o.get("model") or ""))]
+    return Usage(
+        cost_usd=None,
+        input_tokens=sum(_int(u.get("inputTokens")) or 0 for u in spent),
+        output_tokens=sum(_int(u.get("outputTokens")) or 0 for u in spent),
+        cache_read_tokens=sum(cached) if spent and len(cached) == len(reads) else None,
+        turns=len(spent),
+        model=models[-1] if models else "",
+        throttles=sum(
+            e.get("errorType") == "ThrottlingException"
+            or e.get("retryErrorType") == "THROTTLING"
+            for e in errors
+        ),
+        credits=sum(charged) if charged else None,
+    )
+
+
+class _KiroCharge(TypedDict):
+    value: float
+    unit: str
+
+
+class _KiroMetadataData(TypedDict, total=False):
+    meteringUsage: list[_KiroCharge]
+
+
+class _KiroMetadata(TypedDict):
+    type: Literal["metadata"]
+    data: _KiroMetadataData
+
+
+class _SagentInfo(TypedDict, total=False):
     request: int
     response: int
     cache_write: int
     cache_write_1h: int
     cache_read: int
     spend_usd: float
+    credits: float
+    model: str
+    agent: str
+    unreported: list[str]
 
 
 class _ClaudeUsage(TypedDict):
@@ -825,6 +1189,8 @@ class _AgyEvent(TypedDict):
 class _Prediction(TypedDict):
     instance_id: str
     model_patch: str
+    exit_code: NotRequired[int]
+    wall_sec: NotRequired[float]
 
 
 class _Report(TypedDict):
@@ -843,16 +1209,9 @@ def _read[T](line: str, kind: type[T]) -> T | None:
 def _graded(out: Path, agent: Agent) -> dict[str, bool]:
     """Return each task the harness finished for ``agent``, and whether it was resolved."""
     root = out / agent / "logs" / "run_evaluation" / agent / agent
-    predictions = out / agent / "predictions.jsonl"
     # The harness skips an empty patch and writes it no report; it resolved nothing.
     found: dict[str, bool] = {
-        p["instance_id"]: False
-        for line in (
-            predictions.read_text(encoding="utf-8").splitlines()
-            if predictions.exists()
-            else []
-        )
-        if (p := _read(line, _Prediction)) and not p["model_patch"]
+        i: False for i, p in _predictions(out, agent).items() if not p["model_patch"]
     }
     for path in sorted(root.glob("*/report.json")):
         try:
@@ -862,6 +1221,30 @@ def _graded(out: Path, agent: Agent) -> dict[str, bool]:
             continue
         found.update({i: r["resolved"] for i, r in entries.items()})
     return found
+
+
+def _predictions(out: Path, agent: Agent) -> dict[str, _Prediction]:
+    """Return each whole prediction ``agent`` has made, by task."""
+    predictions = out / agent / "predictions.jsonl"
+    if not predictions.exists():
+        return {}
+    return {
+        p["instance_id"]: p
+        for line in predictions.read_bytes().decode().splitlines()
+        if (p := _read(line, _Prediction))
+    }
+
+
+def _object(value: object) -> dict[str, object]:
+    try:
+        return from_plain(value, dict[str, object])
+    except ReadError:
+        return {}
+
+
+def _int(value: object) -> int | None:
+    """Return ``value`` if a log gave a count there; ``None`` if it gave none."""
+    return value if isinstance(value, int) else None
 
 
 def _done(predictions: Path) -> set[str]:
@@ -891,6 +1274,149 @@ def _agy_result(lines: Sequence[str]) -> _AgyResult | None:
         if '"result"' in line and (event := _read(line, _AgyEvent)) is not None:
             return event["result"]
     return None
+
+
+# Return how it ended.
+def _attempt(
+    agent: Agent,
+    task: Task,
+    *,
+    log: Path,
+    mirrors: Mirrors,
+    work: Path,
+    model: str | None,
+    effort: str,
+    timeout_sec: float,
+    hide: Sequence[Path],
+    run: Runner,
+) -> tuple[int, float, str]:
+    """Run ``agent`` on ``task`` once, in a fresh checkout and log."""
+    _set_aside(log)
+    log.mkdir(parents=True)
+    checkout = _checkout(task, mirror=mirrors.get(task.repo, run), work=work, run=run)
+    argv = _confined(
+        command(agent, task, log=log, model=model, effort=effort),
+        hide=hide,
+        own=(checkout, log),
+    )
+    stdin = prompt(task) if agent.startswith("sagent") else ""
+    try:
+        started = time.monotonic()
+        code = run(argv, checkout, stdin, timeout_sec, log / "stdout.txt")
+        wall_sec = time.monotonic() - started
+        patch = _patch(checkout, log=log, run=run)
+    finally:
+        shutil.rmtree(checkout, ignore_errors=True)
+    return code, wall_sec, patch
+
+
+# A run left by an earlier attempt would be resumed: sagent continues the session
+# file it is handed rather than starting the task afresh.
+def _set_aside(log: Path) -> None:
+    """Move an earlier attempt's ``log`` to the first free ``<log>.attempt-<n>``."""
+    if not log.exists():
+        return
+    n = 1
+    while (aside := log.with_name(f"{log.name}.attempt-{n}")).exists():
+        n += 1
+    _ = log.rename(aside)
+
+
+def _confined(
+    argv: Sequence[str],
+    *,
+    hide: Sequence[Path],
+    own: Sequence[Path],
+) -> list[str]:
+    """Return ``argv`` niced, seeing each of ``hide`` empty but for the paths it ``own``s."""
+    hidden = [w for p in hide for w in ("--tmpfs", str(p.resolve()))]
+    kept = [w for p in own for w in ("--bind", str(p.resolve()), str(p.resolve()))]
+    return [
+        "nice",
+        "-n",
+        "19",
+        "bwrap",
+        # A timeout or a stopped run kills only bwrap or its parent. Then its own
+        # process namespace dies with it, and with that every process the agent
+        # started; else they run on, unwatched, and edit the next task's tree.
+        "--die-with-parent",
+        "--unshare-pid",
+        "--dev-bind",
+        "/",
+        "/",
+        "--proc",
+        "/proc",
+        *hidden,
+        *kept,
+        "--chdir",
+        str(own[0].resolve()),
+        "--",
+        *argv,
+    ]
+
+
+# Kimi prints only that its turn failed, and Kiro retries a 429 silently for minutes;
+# each CLI's own log, under the HOME or home it was given, names the 429.
+def _limited(log: Path) -> bool:
+    """Return whether the run logged in ``log`` met its account's rate limit or quota."""
+    return any(
+        marker in p.read_bytes()
+        for p in (
+            log / "stdout.txt",
+            log / ".kimi-code" / "logs" / "kimi-code.log",
+            *log.glob(".kiro/logs/*/kiro.log"),
+        )
+        if p.exists()
+        for marker in (
+            b"RateLimitedError",
+            b"statusCode=429",
+            b'statusCode\\":429',
+            b"ThrottlingException",
+            b"THROTTLING",
+        )
+    )
+
+
+@dataclass(slots=True, kw_only=True)
+class _Hold:
+    """When an agent may next start a run: never before a limit it met has passed."""
+
+    _until: float = field(default=0.0, init=False)
+    _changed: threading.Condition = field(
+        default_factory=threading.Condition,
+        init=False,
+    )
+
+    def wait(self) -> None:
+        """Return once the hold, as long as it is extended meanwhile, has passed."""
+        with self._changed:
+            while (left := self._until - time.monotonic()) > 0:
+                _ = self._changed.wait(timeout=left)
+
+    def extend(self, seconds: float) -> None:
+        """Hold every run from now for ``seconds``."""
+        with self._changed:
+            self._until = max(self._until, time.monotonic() + seconds)
+            self._changed.notify_all()
+
+
+# Return how long it took.
+#
+# An ACP ``initialize`` extracts it and starts no session, so spends no credit;
+# ``--version`` and ``whoami`` do not extract it. A server still up after its stdin ends
+# has extracted all the same, so its timeout is no failure.
+def _kiro_warm(out: Path, *, run: Runner) -> float:
+    """Extract Kiro's bundled runtime where each run reads it."""
+    initialize: dict[str, PlainTree] = {
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {}},
+    }
+    argv = ["env", f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}", "kiro-cli", "acp"]
+    started = time.monotonic()
+    _ = run(argv, out, json_dumps(initialize) + "\n", 30.0, _DEVNULL)
+    return time.monotonic() - started
 
 
 # Only the base and its history are fetched: no branch, tag, reflog entry, or alternate
@@ -1026,7 +1552,12 @@ def _run(
 
 def _add_arguments(parser: argparse.ArgumentParser) -> None:
     """Register the commands and their flags."""
-    parser.add_argument("command", nargs="?", default="run", choices=["run", "report"])
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="run",
+        choices=["run", "solve", "report", "order"],
+    )
     parser.add_argument(
         "--agent",
         action="append",
@@ -1075,12 +1606,13 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         choices=PAIRS,
         help=(
             "A provider's CLI against sagent on that provider's model, each its own"
-            " (neon: agy; opus: claude; sol: codex). Not with --model."
+            " (neon: agy; opus: claude; sol: codex; deepseek: dsh; kimi: kimi;"
+            " ergo: kiro). Not with --model."
         ),
     )
     parser.add_argument(
         "--effort",
-        choices=["low", "medium", "high"],
+        choices=["none", "low", "medium", "high"],
         default="medium",
         help="Every agent's reasoning effort (default: medium).",
     )
@@ -1100,7 +1632,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         "--workers",
         type=int,
         default=2,
-        help="Tasks graded at once, and Docker images kept at once (default: 2).",
+        help="Tasks graded at once (default: 2).",
     )
     parser.add_argument(
         "--out",
@@ -1118,6 +1650,34 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help=f"Where tasks are checked out while solved (default: {_WORK}/<experiment>).",
     )
+    parser.add_argument(
+        "--hide",
+        type=Path,
+        action="append",
+        default=[],
+        metavar="PATH",
+        help=(
+            "A path no agent may read, beside the mirrors, the checkouts, and the"
+            " experiment's directory; repeat for more."
+        ),
+    )
+    parser.add_argument(
+        "--hold-sec",
+        type=float,
+        default=900.0,
+        help=(
+            "How long an agent waits after a task ends on a rate limit or quota"
+            " before it tries that task again (default: 900)."
+        ),
+    )
+    parser.add_argument(
+        "--lockstep",
+        action="store_true",
+        help=(
+            "Start no agent's next task until every other agent has started the one"
+            " before it."
+        ),
+    )
 
 
 def _tasks(
@@ -1127,7 +1687,7 @@ def _tasks(
     sample: int,
     seed: int,
 ) -> list[Task]:
-    """Return ``sample`` of the dataset's tasks: of those named, else of all."""
+    """Return ``sample`` of the dataset's tasks, of those named else of all, in seed order."""
     rows = cast("Iterable[dict[str, object]]", load_dataset(dataset, split="test"))
     tasks = [
         Task(
@@ -1135,14 +1695,55 @@ def _tasks(
             repo=str(row["repo"]),
             base_commit=str(row["base_commit"]),
             problem_statement=str(row["problem_statement"]),
-            image=str(row.get("image") or ""),
         )
         for row in rows
         if not instances or row["instance_id"] in instances
     ]
-    return stratified(tasks, sample, seed=seed)
+    return shuffled(stratified(tasks, sample, seed=seed), seed=seed)
 
 
 def _predicted(out: Path) -> list[Agent]:
     """Return each agent with predictions under ``out``."""
     return [a for a in AGENTS if (out / a / "predictions.jsonl").exists()]
+
+
+def _row(out: Path, agent: Agent, *, graded: Mapping[str, bool]) -> list[str]:
+    """Return ``agent``'s row of the report, over the tasks it has ``graded``."""
+    resolved = sum(graded.values())
+    known = [
+        u for i in graded if (u := usage(agent, out / agent / "logs" / i)) is not None
+    ]
+    costs = [u.cost_usd for u in known if u.cost_usd is not None]
+    priced = bool(costs) and len(costs) == len(known) == len(graded)
+    n = len(known)
+    predicted = _predictions(out, agent)
+    ran = [predicted[i] for i in graded if i in predicted]
+    walls = [p["wall_sec"] for p in ran if "wall_sec" in p]
+    turns = [u.turns for u in known if u.turns is not None]
+    reads = [u.cache_read_tokens for u in known]
+    cached = [r for r in reads if r is not None]
+    prompted = sum(u.input_tokens for u in known)
+    throttles = [u.throttles for u in known if u.throttles is not None]
+    charges = [u.credits for u in known if u.credits is not None]
+    return [
+        agent,
+        str(resolved),
+        str(len(graded)),
+        f"{100.0 * resolved / len(graded):.0f}%",
+        f"${sum(costs) / len(costs):.3f}" if priced else "?",
+        f"{prompted / n / 1e3:.0f}k" if n else "?",
+        f"{sum(u.output_tokens for u in known) / n / 1e3:.1f}k" if n else "?",
+        f"{statistics.median(walls):.0f}s" if walls else "?",
+        f"{sum(turns) / len(turns):.1f}" if turns else "?",
+        ",".join(sorted({u.model for u in known if u.model})) or "?",
+        # One task whose log leaves its cache unsaid leaves the rate unknown.
+        f"{100.0 * sum(cached) / prompted:.0f}%"
+        if prompted and len(cached) == len(reads)
+        else "?",
+        str(sum(throttles)) if throttles else "?",
+        str(sum(p.get("exit_code") == 124 for p in ran)) if ran else "?",
+        # Credits not known for every task would undercount a mean of them.
+        f"{sum(charges) / len(charges):.2f}"
+        if charges and len(charges) == len(graded)
+        else "?",
+    ]
