@@ -3,8 +3,9 @@
 Both backends return the same files: those ripgrep would search (``.gitignore``d
 trees and ``.git`` skipped), symlinks listed rather than followed. :func:`glob`
 lists them sorted; :func:`streamed_paths` yields them as the walk finds them. A
-pattern segment starting with ``.`` opts into hidden entries, the shell rule that
-lets ``*`` skip ``.env`` while ``.*`` finds it.
+pattern segment or ``{a,b}`` choice starting with ``.`` opts into hidden entries,
+the shell rule that lets ``*`` skip ``.env`` while ``.*`` and ``{x,.env}`` find it.
+A directory the user cannot read is skipped, as ripgrep skips it.
 """
 
 from __future__ import annotations
@@ -222,7 +223,7 @@ def _glob_rignore(
         # ``**/.git/**`` listed the repository's own files where fd listed none.
         should_exclude_entry=lambda entry: entry.name == ".git",
     )
-    for path in walk:
+    for path in _readable(walk):
         rel = str(path)[prefix:]
         yield (rel, path) if matcher.fullmatch(rel) and _listed(path) else None
 
@@ -296,11 +297,13 @@ def _kept_directory(root: Path, names: list[str], *, hidden: bool) -> Path | Non
         # ``build/build`` and listed the files underneath it.
         kept = any(
             found == child
-            for found in rignore.walk(
-                directory,
-                ignore_hidden=not hidden,
-                max_depth=1,
-                should_exclude_entry=lambda entry: entry.name == ".git",
+            for found in _readable(
+                rignore.walk(
+                    directory,
+                    ignore_hidden=not hidden,
+                    max_depth=1,
+                    should_exclude_entry=lambda entry: entry.name == ".git",
+                ),
             )
         )
         # A symlink is listed, never followed, so nothing lies below it.
@@ -308,6 +311,20 @@ def _kept_directory(root: Path, names: list[str], *, hidden: bool) -> Path | Non
             return None
         directory = child
     return directory
+
+
+# Ripgrep and fd warn and walk on past a directory they cannot read; rignore
+# raises instead, which threw away every file found around ``~/x/.dbus``.
+def _readable(walk: rignore.Walker) -> Generator[Path, None, None]:
+    """Yield each path ``walk`` lists, skipping the directories it cannot read."""
+    paths = iter(walk)
+    while True:
+        try:
+            yield next(paths)
+        except StopIteration:
+            return
+        except OSError:
+            continue
 
 
 def _listed(path: Path) -> bool:
@@ -330,7 +347,11 @@ def _found(
 ) -> Generator[tuple[str, Path], None, None]:
     """Yield each file ``pattern`` names, with its name relative to where the walk began."""
     parts = [part for part in pattern.split("/") if part != "."]
-    hidden = any(part.startswith(".") and part != ".." for part in parts)
+    # A shell expands ``{x,.env}`` before globbing, so a choice opts in as a
+    # segment does; testing the segment's first character missed ``.env``.
+    hidden = any(
+        part != ".." and re.search(r"(?:^|[{,])\.", part) is not None for part in parts
+    )
     fixed = next(
         (
             i
