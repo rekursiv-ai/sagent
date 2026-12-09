@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import contextlib
 import os
 import sys
 import threading
@@ -36,12 +37,11 @@ if TYPE_CHECKING:
 __all__ = ["chosen", "read", "write"]
 
 
-_TIMEOUT_SECONDS = 10.0
-"""How long a keyring may take to answer, a dialog to unlock it included."""
-
-
 def chosen() -> bool:
     """Return whether ``SAGENT_KEY_STORE`` chooses the keyring over the key file.
+
+    Returns:
+      chosen: Whether it is ``keyring``; unset and ``file`` choose the file.
 
     Raises:
       AuthError: ``SAGENT_KEY_STORE`` names neither store.
@@ -53,43 +53,46 @@ def chosen() -> bool:
     return store == "keyring"
 
 
-def read(section: str) -> str:
+def read(section: str, *, timeout: float = 10.0) -> str:
     """Return the key saved for ``section``.
 
     Args:
       section: The provider's catalog section, which names its entry.
+      timeout: Seconds the keyring may take, a dialog to unlock it included.
 
     Returns:
       key: The key; ``""`` for none, and for a keyring that is not installed,
         not available, or does not answer.
 
     """
-    try:
-        return _bounded(lambda: _native().get_password("sagent", section) or "")
-    except Exception:  # noqa: BLE001 -- Every backend fails its own way; none is a key.
-        return ""
+    answered = _bounded(
+        lambda: _native().get_password("sagent", section) or "",
+        timeout=timeout,
+    )
+    return answered[0] if answered else ""
 
 
-def write(section: str, key: str) -> None:
+def write(section: str, key: str, *, timeout: float = 10.0) -> None:
     """Save ``key`` as ``section``'s, replacing any it had.
 
     Args:
       section: The provider's catalog section, which names its entry.
       key: The key.
+      timeout: Seconds the keyring may take, a dialog to unlock it included.
 
     Raises:
       AuthError: The keyring is not installed, not available, or does not answer.
 
     """
-    try:
-        _bounded(lambda: _native().set_password("sagent", section, key))
-    except Exception:  # noqa: BLE001 -- Every backend fails its own way.
-        # Its message can quote what the keyring holds.
+    if not _bounded(
+        lambda: _native().set_password("sagent", section, key),
+        timeout=timeout,
+    ):
         raise AuthError(
             f"Cannot save the {section} key in the system keyring: install"
-            " sagent[keyring] and unlock the keyring, or unset SAGENT_KEY_STORE"
-            " to save it to a file.",
-        ) from None
+            " sagent[keyring] and unlock the keyring, or unset SAGENT_KEY_STORE"  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+            " to save it to a file.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
 
 
 def _native() -> KeyringBackend:
@@ -107,23 +110,18 @@ def _native() -> KeyringBackend:
     return load_keyring(backend)
 
 
-def _bounded[T](call: Callable[[], T]) -> T:
-    """Return ``call()``, or raise ``TimeoutError`` if it takes too long."""
+def _bounded[T](call: Callable[[], T], *, timeout: float) -> list[T]:
+    """Return ``[call()]``; ``[]`` if it raised or took over ``timeout`` seconds."""
     answers: list[T] = []
-    failures: list[Exception] = []
 
     def run() -> None:
-        try:
+        # Every backend fails its own way, and its message can quote what the
+        # keyring holds: a failure is only no answer.
+        with contextlib.suppress(Exception):
             answers.append(call())
-        except Exception as failure:  # noqa: BLE001 -- Raised in the caller's thread.
-            failures.append(failure)
 
     # A daemon thread: one stuck on a dialog must not hold the process open.
-    thread = threading.Thread(target=run, name="sagent-keyring", daemon=True)
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
-    thread.join(_TIMEOUT_SECONDS)
-    if failures:
-        raise failures[0]
-    if not answers:
-        raise TimeoutError
-    return answers[0]
+    thread.join(timeout)
+    return answers

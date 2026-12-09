@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import override
+from typing import TYPE_CHECKING, override
 
 import threading
 
@@ -11,6 +11,10 @@ import pytest
 
 from sagent.model.exceptions import AuthError
 from sagent.providers import keyring
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class _Keyring:
@@ -35,7 +39,8 @@ def native(monkeypatch: pytest.MonkeyPatch) -> _Keyring:
 
 
 @pytest.mark.parametrize(
-    ("value", "expected"), [("", False), ("file", False), ("keyring", True)]
+    ("value", "expected"),
+    [("", False), ("file", False), ("keyring", True)],
 )
 def test_the_keyring_holds_keys_only_when_chosen(
     monkeypatch: pytest.MonkeyPatch,
@@ -75,7 +80,7 @@ def test_an_unavailable_keyring_reads_as_no_key_and_refuses_a_write(
         keyring.write("openai", "sk-a")
     # A backend's error can carry what the keyring holds; none of it is shown.
     assert "backend details" not in str(refused.value)
-    assert refused.value.__suppress_context__
+    assert refused.value.__context__ is None
 
 
 def test_a_keyring_that_does_not_answer_is_no_key_and_no_write(
@@ -95,14 +100,35 @@ def test_a_keyring_that_does_not_answer_is_no_key_and_no_write(
             answered.wait()
             super().set_password(service, name, key)
 
-    monkeypatch.setattr(keyring, "_TIMEOUT_SECONDS", 0.01)
     monkeypatch.setattr(keyring, "_native", Locked)
+    before = set(threading.enumerate())
     try:
-        assert keyring.read("openai") == ""
+        assert keyring.read("openai", timeout=0.01) == ""
         with pytest.raises(AuthError, match=r"^Cannot save the openai key"):
-            keyring.write("openai", "sk-a")
+            keyring.write("openai", "sk-a", timeout=0.01)
+        # Still waiting, each call's thread must not hold the process open.
+        waiting = set(threading.enumerate()) - before
+        assert len(waiting) == 2
+        assert all(thread.daemon for thread in waiting)
     finally:
         answered.set()
+
+
+def test_the_keyring_waits_ten_seconds_as_the_docs_say(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``docs/providers.md`` promises a headless run waits at most 10 s."""
+    waits: list[float] = []
+
+    def bounded(call: Callable[[], object], *, timeout: float) -> list[object]:
+        del call
+        waits.append(timeout)
+        return [None]
+
+    monkeypatch.setattr(keyring, "_bounded", bounded)
+    keyring.read("openai")
+    keyring.write("openai", "sk-a")
+    assert waits == [10.0, 10.0]
 
 
 @pytest.mark.parametrize(
