@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import logging
@@ -11,6 +12,7 @@ from treekle import json_dumps, to_plain
 
 import pytest
 
+from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench.cli import Usage
 from sagent.scripts.terminalbench import agents, cli, process
 from sagent.scripts.terminalbench.agents import Agent, SagentConfig
@@ -21,7 +23,6 @@ from sagent.scripts.terminalbench.trial import Grade, Host, Solve
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from pathlib import Path
 
     from sagent.scripts.terminalbench.process import Runner
 
@@ -154,6 +155,45 @@ def test_main_gives_every_trial_the_same_agent(
         "dsh": ["cli dsh m high"],
     }
     assert asked == expected[named]
+
+
+@pytest.mark.parametrize(
+    ("agent", "given", "cap_sec"),
+    [
+        ("dsh", [], 6000.0),
+        ("dsh", ["--agent-timeout-sec", "300"], 300.0),
+        # The reference solution gets its task's own time, as Harbor's oracle does.
+        ("oracle", ["--agent-timeout-sec", "300"], float("inf")),
+    ],
+)
+def test_main_caps_each_agent_s_time_by_the_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+    given: list[str],
+    cap_sec: float,
+) -> None:
+    _ = _package(tmp_path, "a")
+    capped: list[float] = []
+
+    def solving(
+        task: Task,
+        agent: Callable[[Path], Agent],
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, agent, trial, host
+        capped.append(cap_sec)
+        return Solve(exit_code=0, timed_out=False, wall_sec=1.0)
+
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    monkeypatch.setattr(cli, "solve", solving)
+    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", agent]
+    assert cli.main([*argv, "--out", str(tmp_path / "out"), *given]) == 0
+    assert capped == [cap_sec]
 
 
 def test_main_reads_a_sagent_setup_file(
@@ -354,9 +394,8 @@ def test_distribute_refuses_to_fill_the_node(tmp_path: Path) -> None:
     assert len(ssh.calls) == 1
 
 
-def test_label_names_the_setup(tmp_path: Path) -> None:
+def test_label_names_the_setup() -> None:
     parser_flags = _flags(
-        tmp_path,
         "report",
         "--agent",
         "sagent",
@@ -366,11 +405,77 @@ def test_label_names_the_setup(tmp_path: Path) -> None:
         "high",
     )
     assert cli.label(parser_flags) == "sagent-deepseek_x-high"
-    assert cli.label(_flags(tmp_path, "--config", "swarm.toml")) == "sagent-swarm"
-    assert cli.label(_flags(tmp_path, "--agent", "oracle")) == "oracle"
+    assert cli.label(_flags("--config", "swarm.toml")) == "sagent-swarm"
+    assert cli.label(_flags("--agent", "oracle")) == "oracle"
 
 
-def _flags(tmp_path: Path, *argv: str) -> cli.Flags:
+def test_main_reads_every_flag_by_its_type_or_its_default() -> None:
+    assert vars(_flags()) == {
+        "command": "run",
+        "suite": "terminal-bench-science",
+        "packages": cache_dir() / "harbor" / "tasks" / "packages",
+        "task": [],
+        "images": Path("/opt/scratch/datasets/terminalbench"),
+        "out": Path("/opt/scratch/artifacts/sagent/terminalbench-sandbox"),
+        "agent": "sagent",
+        "config": None,
+        "model": "",
+        "effort": "",
+        "wheel": Path(
+            "/opt/scratch/runs/wheels/sagent-0.1.dev1+gd2b32a0b7-py3-none-any.whl",
+        ),
+        "trials": 1,
+        "agent_timeout_sec": 6000.0,
+        "jobs": 1,
+        "nice": 0,
+        "node": "",
+        "per_trial": False,
+    }
+    given = [
+        *("grade", "--suite", "tb", "--packages", "/p", "--task", "a", "--task", "b"),
+        *("--images", "/i", "--out", "/o", "--agent", "kiro", "--config", "c.toml"),
+        *("--model", "m", "--effort", "e", "--wheel", "/w.whl", "--trials", "2"),
+        *("--agent-timeout-sec", "300", "--jobs", "3", "--nice", "19"),
+        *("--node", "sf-a", "--per-trial"),
+    ]
+    assert vars(_flags(*given)) == {
+        "command": "grade",
+        "suite": "tb",
+        "packages": Path("/p"),
+        "task": ["a", "b"],
+        "images": Path("/i"),
+        "out": Path("/o"),
+        "agent": "kiro",
+        "config": Path("c.toml"),
+        "model": "m",
+        "effort": "e",
+        "wheel": Path("/w.whl"),
+        "trials": 2,
+        "agent_timeout_sec": 300.0,
+        "jobs": 3,
+        "nice": 19,
+        "node": "sf-a",
+        "per_trial": True,
+    }
+    for command in ("build", "distribute", "run", "solve", "report"):
+        assert _flags(command).command == command
+    for agent in ("oracle", "sagent", "dsh"):
+        assert _flags("--agent", agent).agent == agent
+    for unknown in (["bogus"], ["--agent", "codex"]):
+        with pytest.raises(SystemExit) as refused:
+            _ = cli.main(unknown)
+        assert refused.value.code == 2
+
+
+def test_main_explains_the_timeout_flag(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        _ = cli.main(["--help"])
+    assert "The most agent time a trial gets" in " ".join(
+        capsys.readouterr().out.split(),
+    )
+
+
+def _flags(*argv: str) -> cli.Flags:
     captured: list[cli.Flags] = []
 
     def stop(flags: cli.Flags) -> list[Task]:
@@ -380,7 +485,7 @@ def _flags(tmp_path: Path, *argv: str) -> cli.Flags:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(cli, "_chosen", stop)
         with pytest.raises(SystemExit):
-            _ = cli.main(["--images", str(tmp_path), *argv])
+            _ = cli.main(list(argv))
     return captured[0]
 
 
