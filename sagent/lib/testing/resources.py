@@ -65,6 +65,8 @@ from _pytest.mark.expression import Expression
 
 import pytest
 
+from sagent.lib.userdirs import browser_caches
+
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -199,11 +201,8 @@ def isolate_user_dirs(
     for variable, default in (
         ("RUSTUP_HOME", Path.home() / ".rustup"),
         ("CARGO_HOME", Path.home() / ".cargo"),
-        ("PLAYWRIGHT_BROWSERS_PATH", _playwright_browsers(sys.platform)),
-        (
-            "PUPPETEER_CACHE_DIR",
-            Path.home() / ".cache" / "puppeteer",
-        ),  # house-ignore[xdg-literal] -- Puppeteer's own fixed cache path, not ours.
+        # Each vendor's own rule, which the browser transport reads too.
+        *browser_caches().items(),
     ):
         monkeypatch.setenv(variable, os.environ.get(variable) or str(default))
     for leaf in ("config", "data", "cache", "state"):
@@ -1050,22 +1049,3 @@ def _isolate_hugging_face_token(token: Path, monkeypatch: pytest.MonkeyPatch) ->
             "HF_STORED_TOKENS_PATH",
             str(token.with_name("stored_tokens")),
         )
-
-
-# Not ``userdirs.cache_dir``: some exports ship this module without it, and this is
-# Playwright's own rule, which ignores XDG on macOS.
-def _playwright_browsers(platform: str) -> Path:
-    """Return where Playwright keeps its browsers on ``platform`` by default."""
-    if platform == "win32":
-        base = os.environ.get("LOCALAPPDATA") or str(
-            Path.home() / "AppData" / "Local",
-        )  # house-ignore[xdg-literal] -- Playwright's own rule, not ours.
-    elif platform == "darwin":
-        base = str(
-            Path.home() / "Library" / "Caches",
-        )  # house-ignore[xdg-literal] -- Playwright's own rule, not ours.
-    else:
-        base = os.environ.get("XDG_CACHE_HOME") or str(
-            Path.home() / ".cache",
-        )  # house-ignore[xdg-literal] -- Playwright's own rule, not ours.
-    return Path(base, "ms-playwright")
