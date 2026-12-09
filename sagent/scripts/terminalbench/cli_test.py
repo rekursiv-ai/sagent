@@ -261,6 +261,28 @@ def test_report_prices_sagent_trials_from_their_journals(
     ]
 
 
+def test_report_says_a_token_mean_is_unknown_when_a_trial_left_a_count_unsaid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out = tmp_path / "sagent-x"
+    _ = _trial(out, "a", reward=1.0, wall_sec=60.0)
+    _ = _trial(out, "b", reward=1.0, wall_sec=60.0)
+    said = {
+        "a": Usage(cost_usd=0.5, input_tokens=2000, output_tokens=1000),
+        # A mean of 1050 shows 1.1k only when counted in thousands.
+        "b": Usage(cost_usd=0.5, input_tokens=None, output_tokens=1100),
+    }
+
+    def spent(agent: str, log: Path) -> Usage:
+        del agent
+        return said[log.parents[2].name]
+
+    monkeypatch.setattr(cli, "usage", spent)
+    row = cli.report(out, agent="sagent").splitlines()[2]
+    assert [c.strip() for c in row.split("|")[-3:-1]] == ["?", "1.1k"]
+
+
 def test_report_without_graded_trials(tmp_path: Path) -> None:
     assert cli.report(tmp_path, agent="dsh").splitlines()[2].split() == [
         "|",

@@ -50,7 +50,7 @@ Examples:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -122,7 +122,7 @@ _NO_SKILL_TOOLS: Final = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Iterable, Mapping
     from types import FrameType
 
     from datasets import load_dataset
@@ -1400,23 +1400,20 @@ def _limited(log: Path) -> bool:
 class _Hold:
     """When an agent may next start a run: never before a limit it met has passed."""
 
+    clock: Callable[[], float] = time.monotonic
+    sleep: Callable[[float], None] = time.sleep
     _until: float = field(default=0.0, init=False)
-    _changed: threading.Condition = field(
-        default_factory=threading.Condition,
-        init=False,
-    )
+    _extending: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def wait(self) -> None:
         """Return once the hold, as long as it is extended meanwhile, has passed."""
-        with self._changed:
-            while (left := self._until - time.monotonic()) > 0:
-                _ = self._changed.wait(timeout=left)
+        while (left := self._until - self.clock()) > 0:
+            self.sleep(left)
 
     def extend(self, seconds: float) -> None:
-        """Hold every run from now for ``seconds``."""
-        with self._changed:
-            self._until = max(self._until, time.monotonic() + seconds)
-            self._changed.notify_all()
+        """Hold every run from now for ``seconds``; a shorter hold ends none sooner."""
+        with self._extending:
+            self._until = max(self._until, self.clock() + seconds)
 
 
 # Return how long it took.

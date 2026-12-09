@@ -269,13 +269,20 @@ def _row(name: str, entries: Sequence[_Entry]) -> list[str]:
         f"{100.0 * reward / n:.0f}%",
         f"{sum(e.wall_sec for e in entries) / n / 60:.1f}",
         f"${sum(costs) / n:.3f}" if len(costs) == n else "?",
-        f"{sum(u.input_tokens for u in known) / len(known) / 1e3:.0f}k"
-        if known
-        else "?",
-        f"{sum(u.output_tokens for u in known) / len(known) / 1e3:.1f}k"
-        if known
-        else "?",
+        _tokens(_mean([u.input_tokens for u in known]), 0),
+        _tokens(_mean([u.output_tokens for u in known]), 1),
     ]
+
+
+def _mean(counts: Sequence[int | None]) -> float | None:
+    """Return the counts' mean; ``None`` without counts, or when any is unknown."""
+    known = [c for c in counts if c is not None]
+    return sum(known) / len(known) if known and len(known) == len(counts) else None
+
+
+def _tokens(mean: float | None, digits: int) -> str:
+    """Return a mean token count in thousands, or ``?`` when it is unknown."""
+    return f"{mean / 1e3:.{digits}f}k" if mean is not None else "?"
 
 
 # ``build`` reads Harbor's packages; every other command reads the copies ``build``

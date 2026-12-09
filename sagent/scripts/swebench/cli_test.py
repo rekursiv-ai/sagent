@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO, cast
 from unittest.mock import Mock, patch
@@ -17,7 +18,6 @@ import shutil
 import signal
 import subprocess
 import threading
-import time
 
 from treekle import PlainTree, ReadError, json_dumps, json_loads
 
@@ -507,6 +507,7 @@ _LIMITED = "sagent.model.exceptions.RateLimitedError: 5-hour usage limit\n"
 def test_a_run_ended_by_a_rate_limit_is_held_then_tried_afresh(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    clock: _Clock,
     agent: Agent,
     printed: str,
 ) -> None:
@@ -514,8 +515,9 @@ def test_a_run_ended_by_a_rate_limit_is_held_then_tried_afresh(
     git = _Git(attempts=[(1, printed)], code=0, printed="done\n")
 
     with caplog.at_level(logging.WARNING, logger=cli.__name__):
-        assert _solve(tmp_path, git, agent=agent, hold_sec=0.25) == 1
+        assert _solve(tmp_path, git, agent=agent, hold_sec=900.0) == 1
 
+    assert clock.now == 900.0
     logs = tmp_path / "out" / agent / "logs"
     (line,) = (tmp_path / "out" / agent / "predictions.jsonl").read_text().splitlines()
     assert json_loads(line, dict[str, object])["exit_code"] == 0
@@ -523,11 +525,14 @@ def test_a_run_ended_by_a_rate_limit_is_held_then_tried_afresh(
     # The cut-short attempt's log is kept beside the one that counts.
     assert (logs / "o__r-1.attempt-1" / "stdout.txt").read_text() == printed
     assert caplog.messages == [
-        f"{agent}: o__r-1 ended on a rate limit; held 0 s before it runs again",
+        f"{agent}: o__r-1 ended on a rate limit; held 900 s before it runs again",
     ]
 
 
-def test_a_held_agent_waits_out_its_hold_before_the_next_try(tmp_path: Path) -> None:
+def test_a_held_agent_waits_out_its_hold_before_the_next_try(
+    tmp_path: Path,
+    clock: _Clock,
+) -> None:
     git = _Git(attempts=[(1, _LIMITED)], code=0)
     starts: list[float] = []
 
@@ -539,7 +544,7 @@ def test_a_held_agent_waits_out_its_hold_before_the_next_try(tmp_path: Path) -> 
         output: Path | None,
     ) -> int:
         if argv[0] == "nice":
-            starts.append(time.monotonic())
+            starts.append(clock.now)
         return git(argv, cwd, stdin, timeout_sec, output)
 
     assert (
@@ -560,8 +565,43 @@ def test_a_held_agent_waits_out_its_hold_before_the_next_try(tmp_path: Path) -> 
         )
         == 1
     )
-    first, second = starts
-    assert second - first >= 0.2
+    assert starts == [0.0, 0.2]
+
+
+def test_a_shorter_hold_ends_no_hold_sooner() -> None:
+    clock = _Clock()
+    hold = cli._Hold(clock=clock.monotonic, sleep=clock.sleep)
+
+    hold.extend(5.0)
+    hold.extend(1.0)
+    hold.wait()
+
+    assert clock.now == 5.0
+
+
+@dataclass(slots=True, kw_only=True)
+class _Clock:
+    """A monotonic clock that moves only when a hold sleeps on it."""
+
+    now: float = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    """Hold every agent on a fake clock, so no test waits a hold out."""
+    fake = _Clock()
+    monkeypatch.setattr(
+        cli,
+        "_Hold",
+        partial(cli._Hold, clock=fake.monotonic, sleep=fake.sleep),
+    )
+    return fake
 
 
 def test_a_kimi_run_ended_on_its_quota_is_read_from_kimi_s_own_log(
