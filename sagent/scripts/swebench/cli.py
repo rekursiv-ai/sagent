@@ -50,7 +50,7 @@ Examples:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -63,6 +63,7 @@ from typing import (
     NoReturn,
     NotRequired,
     Protocol,
+    Required,
     TypedDict,
     cast,
 )
@@ -122,7 +123,7 @@ _NO_SKILL_TOOLS: Final = [
 ]
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
     from types import FrameType
 
     from datasets import load_dataset
@@ -140,6 +141,7 @@ __all__ = [
     "Agent",
     "Lockstep",
     "Mirrors",
+    "ModelTokens",
     "Task",
     "Usage",
     "command",
@@ -217,6 +219,14 @@ class Task:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ModelTokens:
+    """What one model's calls took in and gave back; ``None`` where any call left it unsaid."""
+
+    input_tokens: int | None
+    output_tokens: int | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Usage:
     """What one agent spent on one task, as its own logs report it."""
 
@@ -243,6 +253,10 @@ class Usage:
 
     credits: float | None = None
     """Kiro plan credits charged; ``None`` when the log names no credit."""
+
+    by_model: Mapping[str, ModelTokens] = field(default_factory=dict[str, ModelTokens])
+    """Each served model's tokens, ``""`` for calls that named none; empty when the
+    log does not split them by model."""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1007,41 +1021,64 @@ def _rank(task: Task, *, seed: int) -> str:
     return hashlib.sha256(f"{seed}:{task.instance_id}".encode()).hexdigest()
 
 
+# Each agent a session spawns keeps its own journal in a folder beside its spawner's
+# (journal/projects.py, ``child_journal``), and its spawner records only its price, as
+# a charge naming it. So a price is read from the root journal alone, and every call's
+# tokens from the journal of the agent that made it.
 def _sagent_usage(path: Path) -> Usage | None:
-    """Return what sagent's session at ``path`` spent; ``None`` without one."""
+    """Return what sagent's session at ``path``, and every agent it spawned, spent."""
     if not path.exists():
         return None
-    infos = [
+    charged = _infos(path)
+    spawned = [_infos(j) for j in sorted(path.parent.glob("*/**/session.jsonl"))]
+    # A charge names the agent it is for; every other record is a model call.
+    calls = [i for infos in [charged, *spawned] for i in infos if "agent" not in i]
+    models = sorted({i.get("model", "") for i in calls})
+    return Usage(
+        cost_usd=sum(i["spend_usd"] for i in charged),
+        input_tokens=_summed([_prompted(i) for i in calls]),
+        output_tokens=_summed([i.get("response") for i in calls]),
+        cache_read_tokens=_summed([i.get("cache_read") for i in calls]),
+        turns=len(calls),
+        # A charge names no model, so the last that does is the session's own call.
+        model=next((i["model"] for i in reversed(charged) if "model" in i), ""),
+        credits=sum(credits)
+        if (credits := [i["credits"] for i in calls if "credits" in i])
+        else None,
+        by_model={
+            m: ModelTokens(
+                input_tokens=_summed(
+                    [_prompted(i) for i in calls if i.get("model", "") == m],
+                ),
+                output_tokens=_summed(
+                    [i.get("response") for i in calls if i.get("model", "") == m],
+                ),
+            )
+            for m in models
+        },
+    )
+
+
+def _infos(journal: Path) -> list[_SagentInfo]:
+    """Return every usage record ``journal`` holds: its calls and its charges."""
+    return [
         from_plain(dict(record.info), _SagentInfo)
-        for line in path.read_bytes().splitlines()
+        for line in journal.read_bytes().splitlines()
         if isinstance(record := read_record(line), TokenUsage)
     ]
-    # A charge names the agent it is for; only the session's own replies are turns.
-    own = [i for i in infos if "agent" not in i]
-    # The journal leaves out a meter the provider did not report (agent.py,
-    # ``_journaled``), so an absent key is a count unknown, never a zero.
-    return Usage(
-        cost_usd=sum(i.get("spend_usd", 0.0) for i in infos),
-        input_tokens=_summed(
-            [
-                _summed(
-                    [
-                        i.get("request"),
-                        i.get("cache_write"),
-                        i.get("cache_write_1h"),
-                        i.get("cache_read"),
-                    ],
-                )
-                for i in infos
-            ],
-        ),
-        output_tokens=_summed([i.get("response") for i in infos]),
-        cache_read_tokens=_summed([i.get("cache_read") for i in own]),
-        turns=len(own),
-        model=next((m for i in reversed(own) if (m := i.get("model", ""))), ""),
-        credits=sum(credits)
-        if (credits := [i["credits"] for i in infos if "credits" in i])
-        else None,
+
+
+# The journal leaves out a meter the provider did not report (agent/agent.py,
+# ``_journaled``), so an absent key is a count unknown, never a zero.
+def _prompted(call: _SagentInfo) -> int | None:
+    """Return every prompt token of one call, cached or not; ``None`` if any is unsaid."""
+    return _summed(
+        [
+            call.get("request"),
+            call.get("cache_write"),
+            call.get("cache_write_1h"),
+            call.get("cache_read"),
+        ],
     )
 
 
@@ -1163,7 +1200,8 @@ class _SagentInfo(TypedDict, total=False):
     cache_write: int
     cache_write_1h: int
     cache_read: int
-    spend_usd: float
+    # The journal prices every call and every charge; the meters it may leave out.
+    spend_usd: Required[float]
     credits: float
     model: str
     agent: str
