@@ -1,12 +1,16 @@
-"""Run one host command to its end or its time limit, its whole process group with it."""
+"""Run host commands, each in a session of its own that a kill ends whole.
+
+``run`` waits for a command, to its end or its time limit; ``spawn`` starts one
+in the background, for a sandbox that lives until it is killed.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import os
 import signal
@@ -17,7 +21,17 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 
-__all__ = ["Command", "Exit", "Runner", "host_env", "run"]
+__all__ = [
+    "Command",
+    "Exit",
+    "Process",
+    "Runner",
+    "Spawner",
+    "Started",
+    "host_env",
+    "run",
+    "spawn",
+]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -46,6 +60,62 @@ class Exit:
 
 
 type Runner = Callable[[Command], Exit]
+
+
+class Process(Protocol):
+    """A host command running in the background, in a session of its own."""
+
+    def poll(self) -> int | None:
+        """Return its exit code, or ``None`` while it runs."""
+        ...
+
+    def kill(self) -> None:
+        """Kill its whole session and wait for it."""
+        ...
+
+
+type Spawner = Callable[[Command], Process]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Started:
+    """A command ``spawn`` started."""
+
+    popen: subprocess.Popen[bytes]
+
+    def poll(self) -> int | None:
+        """Return its exit code, or ``None`` while it runs."""
+        return self.popen.poll()
+
+    def kill(self) -> None:
+        """Kill its whole session and wait for it."""
+        with suppress(ProcessLookupError):
+            os.killpg(self.popen.pid, signal.SIGKILL)
+        _ = self.popen.wait()
+
+
+def spawn(command: Command) -> Started:
+    """Start ``command`` in a session of its own, without waiting for it.
+
+    Args:
+      command: What runs, and where; its stdin is empty, its time limit unused.
+
+    Returns:
+      process: For polling and killing.
+
+    """
+    with command.output.open("ab") if command.output else nullcontext() as sink:
+        return Started(
+            popen=subprocess.Popen(  # noqa: S603 -- Every argv is built by this package.
+                list(command.argv),
+                cwd=command.cwd,
+                env=dict(command.env) or host_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=sink,
+                stderr=subprocess.STDOUT if sink else None,
+                start_new_session=True,
+            ),
+        )
 
 
 def run(command: Command) -> Exit:

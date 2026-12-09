@@ -1,7 +1,7 @@
 """Who solves a task in the sandbox: the oracle, sagent, or a provider's CLI.
 
-Each agent runs inside the task's sandbox as root, the task on stdin, its
-logs in ``/logs/agent``. ``setup`` (an install) runs first and is not timed.
+Each agent runs inside the task's sandbox as root, the task on stdin (the
+oracle excepted), its logs in ``/logs/agent``. ``setup`` (an install) runs first and is not timed.
 An agent reaches its provider by an API key, read from the environment variable
 it names or else from ``config_dir()/rekursiv-ai/secrets/<vendor>`` (a
 ``NAME=value`` line, or the bare key); the key reaches the sandbox only through
@@ -50,7 +50,10 @@ class Agent:
 
     name: str
     run: str
-    """Shell run in the task's working directory, the task on stdin, timed."""
+    """Shell run in the task's working directory, timed."""
+
+    reads_task: bool = True
+    """Whether ``run`` gets the task on stdin; else stdin is empty."""
 
     setup: str = ""
     """Shell run first, untimed: an install."""
@@ -94,14 +97,18 @@ def oracle(task: Task, *, scratch: Path) -> Agent:
       scratch: Where the tree holding a copy of ``solution/`` is made.
 
     Returns:
-      agent: ``solve.sh``, its output in ``/logs/agent/oracle.txt``, as Harbor's.
+      agent: ``solve.sh``, its output in ``/logs/agent/oracle.txt``, run as
+        Harbor's oracle runs it: with nothing on stdin, which a program that
+        reads keys there, as ffmpeg does, would take as commands.
 
     """
     tree = scratch / "solution-tree"
-    _ = shutil.copytree(task.root / "solution", tree / "solution", dirs_exist_ok=True)
+    _ = shutil.copytree(task.root / "solution", tree / "solution")
     return Agent(
         name="oracle",
         run="chmod +x /solution/solve.sh; /solution/solve.sh > /logs/agent/oracle.txt 2>&1",
+        reads_task=False,
+        env={"DEBIAN_FRONTEND": "noninteractive"},
         layers=(tree,),
     )
 

@@ -18,12 +18,13 @@ from sagent.scripts.terminalbench import agents, cli, process
 from sagent.scripts.terminalbench.agents import Agent, SagentConfig
 from sagent.scripts.terminalbench.process import Command, Exit
 from sagent.scripts.terminalbench.task import Task, load
-from sagent.scripts.terminalbench.trial import Grade, Host, Solve
+from sagent.scripts.terminalbench.trial import Grade, Solve
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sagent.scripts.terminalbench.pod import Host
     from sagent.scripts.terminalbench.process import Runner
 
 
@@ -143,7 +144,7 @@ def test_main_gives_every_trial_the_same_agent(
     monkeypatch.setattr(agents, "sagent", sagent)
     monkeypatch.setattr(agents, "cli", cli_agent)
     monkeypatch.setattr(cli, "solve", solving)
-    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    monkeypatch.setattr(cli, "check_host", lambda: None)
     argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", named]
     argv += ["--out", str(tmp_path / "out"), "--model", "m", "--effort", "high"]
     assert cli.main([*argv, "--wheel", "/w/s.whl", "--trials", "2"]) == 0
@@ -190,7 +191,7 @@ def test_main_caps_each_agent_s_time_by_the_flag(
 
     monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
     monkeypatch.setattr(cli, "solve", solving)
-    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    monkeypatch.setattr(cli, "check_host", lambda: None)
     argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", agent]
     assert cli.main([*argv, "--out", str(tmp_path / "out"), *given]) == 0
     assert capped == [cap_sec]
@@ -238,7 +239,7 @@ def test_main_reads_a_sagent_setup_file(
     ]
     assert cli.main(argv) == 0
     assert seen == []
-    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    monkeypatch.setattr(cli, "check_host", lambda: None)
     monkeypatch.setattr(cli, "solve", solving)
     argv[0] = "solve"
     assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
@@ -569,30 +570,25 @@ def test_main_solves_then_grades_each_trial_then_reports(
         assert cap_sec == float("inf")
         made = agent(trial / "scratch")
         assert made.layers == (trial / "scratch" / "solution-tree",)
-        calls.append(f"solve {task.suite} {task.name} {trial.name} {host.using}")
+        calls.append(f"solve {task.suite} {task.name} {trial.name} {host.nice}")
         done = Solve(exit_code=0, timed_out=False, wall_sec=60.0)
         _ = (trial / "solve.json").write_text(json_dumps(to_plain(done, target=Solve)))
         return done
 
     def grading(task: Task, *, trial: Path, host: Host) -> Grade:
-        calls.append(f"grade {task.name} {trial.name} {host.using}")
+        calls.append(f"grade {task.name} {trial.name} {host.nice}")
         done = Grade(rewards={"reward": 1.0}, exit_code=0, wall_sec=1.0)
         _ = (trial / "grade.json").write_text(json_dumps(to_plain(done, target=Grade)))
         return done
 
     monkeypatch.setattr(cli, "solve", solving)
     monkeypatch.setattr(cli, "grade", grading)
-    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    monkeypatch.setattr(cli, "check_host", lambda: None)
     argv = ["--suite", "tbs", "--images", str(tmp_path), "--out", str(tmp_path / "out")]
     caplog.set_level(logging.INFO)
     named = ["--task", "a", "--task", "c"]
     assert cli.main([*argv, *named, "--agent", "oracle", "--trials", "2"]) == 0
-    assert calls == [
-        "solve tbs a 0 bwrap",
-        "solve tbs a 1 bwrap",
-        "grade a 0 bwrap",
-        "grade a 1 bwrap",
-    ]
+    assert calls == ["solve tbs a 0 0", "solve tbs a 1 0", "grade a 0 0", "grade a 1 0"]
     out = tmp_path / "out" / "tbs" / "oracle"
     printed = capsys.readouterr().out.splitlines()
     assert printed[0] == str(out)
@@ -625,7 +621,7 @@ def test_main_logs_a_failed_solve_and_skips_its_grade(
         raise RuntimeError("squashfuse could not mount")
 
     monkeypatch.setattr(cli, "solve", failing)
-    monkeypatch.setattr(cli, "launcher", lambda: "nsenter")
+    monkeypatch.setattr(cli, "check_host", lambda: None)
     argv = ["--suite", "tbs", "--images", str(tmp_path), "--out", str(tmp_path / "out")]
     assert cli.main([*argv, "--agent", "oracle"]) == 0
     trial = tmp_path / "out" / "tbs" / "oracle" / "a" / "0"
@@ -648,7 +644,7 @@ def test_grade_logs_a_failed_grade(
         raise OSError("no image")
 
     monkeypatch.setattr(cli, "grade", failing)
-    monkeypatch.setattr(cli, "launcher", lambda: "bwrap")
+    monkeypatch.setattr(cli, "check_host", lambda: None)
     argv = ["grade", "--suite", "tbs", "--images", str(tmp_path), "--agent", "oracle"]
     assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
     [record] = caplog.records

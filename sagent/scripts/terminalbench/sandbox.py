@@ -1,69 +1,62 @@
-"""Run a command as root in a rootless sandbox over squashfs images, without Docker.
+"""Run a task's services as root in rootless sandboxes over squashfs images, without Docker.
 
-The image's squashfs is mounted read-only with squashfuse, every file owned by
-the caller, so in a user namespace that maps the caller to uid 0 the command is
-root over the whole image. A kernel overlay on top takes every write, so the
-overlay's upper directory holds exactly the files the command changed.
+A trial's services share a pod: one user namespace, mapping the caller to root
+and its subordinate range to uids 1..N, and one network namespace, holding
+loopback and, with network, pasta's route to the internet. Each service is a
+sandbox in the pod -- its own mount, pid, IPC and UTS namespaces, its overlay
+as root -- whose process lives for the whole trial, as a container's does.
+Commands run in a service by joining its namespaces, as ``docker exec`` does.
+``unshare`` makes the namespaces, ``newuidmap`` maps the users, and ``nsenter``
+joins them: joining, unlike creating, is outside Ubuntu's AppArmor
+user-namespace restriction, so root there keeps its capabilities and can become
+other users, as Rewardkit's verifiers do.
 
-Two launchers build the same sandbox, chosen by what the host has:
+Each service mounts its image's squashfs read-only with squashfuse, inside its
+own namespaces, so every file keeps the owner the image gave it: a directory a
+Dockerfile gave ``nobody`` is ``nobody``'s. A kernel overlay on top takes every
+write, so the overlay's upper directory holds exactly the files the service
+changed. Image uids must fall in the mapped range, as Docker's userns-remap needs.
 
-- ``nsenter``, where ``newuidmap`` and a ``/etc/subuid`` range exist:
-  ``unshare`` makes the namespaces around a placeholder process,
-  ``newuidmap`` maps the caller to root and the subordinate range to uids
-  1..N, and ``nsenter`` joins them to mount the overlay, ``/proc``, ``/dev`` and
-  the binds, then ``chroot``. Joining, unlike creating, is outside Ubuntu's
-  AppArmor user-namespace restriction, so root there keeps its capabilities
-  and can become other users, as Rewardkit's verifiers do.
-- ``bwrap``, elsewhere, experimental: bubblewrap makes the namespaces and the overlay, mapping
-  only root. AppArmor leaves its children no capabilities, so a seccomp filter
-  makes the ownership and uid calls apt and dpkg make (``chown``, ``setuid``,
-  ``setgroups`` ...) succeed without effect, as enroot's does.
-
-The sandbox sees only its image layers, the binds named, ``/dev``, ``/proc`` and,
-with network, a copy of the host's ``/etc/resolv.conf``. Files it makes as another user
-belong on the host to a subordinate uid, so only ``remove`` deletes a trial.
+A service sees its image layers, the binds named, ``/dev``, ``/proc``, an
+``/etc/hosts`` naming every service at ``127.0.0.1``, and, with network, an
+``/etc/resolv.conf`` naming pasta's DNS forwarder. Files it makes as another
+user belong on the host to a subordinate uid, so only ``remove`` deletes a
+trial.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import os
-import platform
 import pwd
 import shlex
 import shutil
-import struct
-import tempfile
 import zlib
 
 from sagent.scripts.terminalbench.process import Command
 
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-
     from sagent.scripts.terminalbench.process import Runner
 
 
 __all__ = [
     "Bind",
-    "Launcher",
     "Spec",
-    "command",
-    "launcher",
-    "mounted",
+    "check_host",
+    "copy_command",
+    "exec_command",
     "owned_dir",
+    "place_command",
+    "pod_command",
     "remove",
-    "seccomp_filter",
+    "service_command",
     "subordinate_ids",
 ]
-
-type Launcher = Literal["bwrap", "nsenter"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -77,60 +70,71 @@ class Bind:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Spec:
-    """One sandboxed command: its filesystem, network, environment and argv."""
+    """One service's sandbox: its filesystem, environment and process."""
+
+    name: str
+    """The service's name, and its sandbox's host name."""
 
     layers: Sequence[Path]
-    """Read-only directories, topmost first: mounted images, then extra trees."""
+    """Read-only directories laid over the images, topmost first."""
+
+    images: Sequence[Path]
+    """Squashfs images below ``layers``, topmost first, mounted in the sandbox."""
 
     upper: Path
-    """Where the overlay writes; it ends holding every file the command changed."""
+    """Where the overlay writes; it ends holding every file the service changed."""
 
     work: Path
     """The overlay's scratch, empty, on ``upper``'s filesystem."""
 
     argv: Sequence[str]
+    """The service's process: its image's entrypoint and command."""
+
     workdir: str = "/"
     env: Mapping[str, str] = field(default_factory=dict[str, str])
-    """The command's whole environment; secrets ride here, never in argv."""
+    """The process's whole environment; secrets ride here, never in argv."""
 
     binds: Sequence[Bind] = ()
-    network: bool = False
-    entrypoint: Sequence[str] = ()
-    """The image's entrypoint, started first in the background, as Docker's is."""
-
-    timeout_sec: float = float("inf")
-    output: Path | None = None
-    stdin: str = ""
     cpus: int = 0
-    """CPUs the sandbox may run on, as the task's image declares; 0 for all.
+    """CPUs the service may run on, as its task declares; 0 for all.
 
     Docker's limit shows a program few CPUs; without one, a program that sizes
     its thread pool to the host's (OpenBLAS) can exceed a verifier's process
     limit.
     """
 
+    @property
+    def root(self) -> Path:
+        """Return where the service's root is mounted, in its mount namespace."""
+        return self.upper.parent / "root"
 
-def launcher(etc: Path = Path("/etc")) -> Launcher:
-    """Return the launcher this host has: ``nsenter`` where it maps users, else bwrap.
+
+def check_host(etc: Path = Path("/etc")) -> None:
+    """Raise unless this host can make pods: mapped users, and pasta for network.
 
     Args:
       etc: Where the host's ``subuid`` and ``subgid`` ranges are.
 
-    Returns:
-      launcher: ``nsenter`` or ``bwrap``.
-
     Raises:
-      RuntimeError: The host has neither.
+      RuntimeError: A tool or the caller's subordinate ranges are missing.
 
     """
-    tools = ("unshare", "nsenter", "newuidmap", "newgidmap")
-    if all(shutil.which(t) is not None for t in tools) and _ranges(etc) is not None:
-        return "nsenter"
-    if shutil.which("bwrap") is not None:
-        return "bwrap"
-    raise RuntimeError(
-        "This host has neither newuidmap with a subuid range, nor bwrap.",
+    tools = (
+        "unshare",
+        "nsenter",
+        "newuidmap",
+        "newgidmap",
+        "pasta",
+        "ip",
+        "squashfuse",
     )
+    missing = [t for t in tools if shutil.which(t) is None]
+    if _ranges(etc) is None:
+        missing.append("a subuid and subgid range")
+    if missing:
+        raise RuntimeError(
+            f"This host cannot run sandboxes; it lacks {', '.join(missing)}.",
+        )
 
 
 def subordinate_ids(path: Path) -> tuple[int, int] | None:
@@ -153,13 +157,298 @@ def subordinate_ids(path: Path) -> tuple[int, int] | None:
     return None
 
 
-def remove(path: Path, *, using: Launcher, run: Runner) -> None:
+def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Command:
+    """Return the host command that makes a pod and holds it until killed.
+
+    Making the pod is the only step that depends on how the host makes user
+    namespaces; services, commands and copies join it with ``nsenter``.
+    Once the pod is ready, ``scratch/pid`` holds the pid that ``service_command``
+    joins; ``scratch`` also gets the ``hosts`` and, with network, the
+    ``resolv.conf`` every service copies.
+
+    Args:
+      network: Give the pod the internet, through pasta.
+      names: The services, each named in ``/etc/hosts``.
+      scratch: A private directory for the pod's files.
+
+    Returns:
+      command: For a ``Spawner``.
+
+    """
+    hosts = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+    _ = (scratch / "hosts").write_bytes(
+        f"{hosts}127.0.0.1\t{' '.join(names)}\n".encode(),
+    )
+    # Pasta answers DNS sent here, forwarding it to the host's resolver.
+    dns = "169.254.1.1"
+    if network:
+        _ = (scratch / "resolv.conf").write_bytes(f"nameserver {dns}\n".encode())
+    pasta = [
+        *(_host("pasta"), "--config-net", "--quiet", "--foreground", "--no-map-gw"),
+        # No port is forwarded either way: a service's ports stay in its pod.
+        *("-t", "none", "-u", "none", "-T", "none", "-U", "none"),
+        *("--dns-forward", dns),
+    ]
+    join = f"{_host('nsenter')} --target $pid --user --net"
+    lines = [
+        *_held(_host("unshare"), "--user", "--net"),
+        *_mapped(),
+        f"{join} {_host('ip')} link set lo up || exit 125",
+        *(
+            [
+                f"{shlex.join(pasta)} $pid &",
+                f'route="{join} {_host("ip")} route show default"',
+                'for _ in $(seq 200); do [ -n "$($route)" ] && break; sleep 0.05; done',
+                '[ -n "$($route)" ] || exit 125',
+            ]
+            if network
+            else []
+        ),
+        *_published("$pid", scratch / "pid"),
+        "wait $holder",
+    ]
+    script = scratch / "pod.sh"
+    _ = script.write_bytes(("\n".join(lines) + "\n").encode())
+    return Command(argv=[_host("sh"), str(script)], cwd=scratch)
+
+
+def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> Command:
+    """Return the host command that runs ``spec``'s process in a sandbox in ``pod``.
+
+    ``scratch/pid`` gets the pid ``exec_command`` joins, ``scratch/ready``
+    appears once the service's filesystem is built, and ``scratch/exit`` holds
+    its process's exit code once it ends; the sandbox stays until killed.
+
+    Args:
+      spec: The service.
+      pod: The pod's scratch directory, as ``pod_command`` filled it.
+      scratch: A private directory for the service's files.
+      nice: The niceness the whole sandbox runs at.
+
+    Returns:
+      command: For a ``Spawner``; its environment is ``spec.env``, which the
+        service's process inherits.
+
+    """
+    for directory in (spec.upper, spec.work):
+        owned_dir(directory)
+    binds = [*spec.binds]
+    for name in ("hosts", "resolv.conf"):
+        if (pod / name).exists():
+            # A copy: the service may rewrite it, as a container may.
+            _ = shutil.copyfile(pod / name, scratch / name)
+            binds.append(
+                Bind(source=scratch / name, target=f"/etc/{name}", writable=True),
+            )
+    setup = scratch / "setup.sh"
+    _ = setup.write_bytes(
+        _setup_script(spec, binds=binds, ready=scratch / "ready").encode(),
+    )
+    # The service's own namespaces; the pod gives it the user and network ones.
+    own = ("--mount", "--pid", "--ipc", "--uts")
+    lines = [
+        f"podpid=$(cat {shlex.quote(str(pod / 'pid'))})",
+        *_held(
+            _host("nsenter"),
+            *("--target", "$podpid", "--user", "--net"),
+            _host("unshare"),
+            *own,
+            *("--propagation", "unchanged"),
+        ),
+        *_published("$pid", scratch / "pid"),
+        f"{_host('nsenter')} --target $pid --user {' '.join(own)} --net /bin/sh {setup}",
+        *_published("$?", scratch / "exit"),
+        "wait $holder",
+    ]
+    script = scratch / "service.sh"
+    _ = script.write_bytes(("\n".join(lines) + "\n").encode())
+    return Command(
+        argv=[*_niced(nice), *_pinned(spec), _host("sh"), str(script)],
+        cwd=scratch,
+        env=spec.env,
+        output=scratch / "output.txt",
+    )
+
+
+def exec_command(
+    spec: Spec,
+    argv: Sequence[str],
+    *,
+    pid: int,
+    env: Mapping[str, str],
+    workdir: str = "",
+    stdin: str = "",
+    output: Path | None = None,
+    timeout_sec: float = float("inf"),
+    nice: int = 0,
+) -> Command:
+    """Return the host command that runs ``argv`` as root in a running service.
+
+    Args:
+      spec: The service.
+      argv: What runs, in the service's filesystem.
+      pid: The service's pid, from its ``scratch/pid``.
+      env: The command's whole environment.
+      workdir: Where it starts; the service's own when empty.
+      stdin: Its standard input.
+      output: Where its output goes.
+      timeout_sec: When it is killed.
+      nice: Its niceness.
+
+    Returns:
+      command: For a ``Runner``.
+
+    """
+    enter = [
+        *(_host("nsenter"), "--target", str(pid), "--user", "--mount", "--pid"),
+        *("--ipc", "--uts", "--net"),
+    ]
+    inside = [
+        "/bin/sh",
+        "-c",
+        'umask 022; cd "$0" && exec "$@"',
+        workdir or spec.workdir,
+    ]
+    return Command(
+        argv=[
+            *_niced(nice),
+            *_pinned(spec),
+            *enter,
+            _host("chroot"),
+            str(spec.root),
+            *inside,
+            *argv,
+        ],
+        cwd=spec.upper.parent,
+        env=env,
+        stdin=stdin,
+        output=output,
+        timeout_sec=timeout_sec,
+    )
+
+
+def copy_command(
+    spec: Spec,
+    *,
+    pid: int,
+    source: str,
+    tree: Path,
+    exclude: Sequence[str] = (),
+    output: Path | None = None,
+) -> Command:
+    """Return the host command that copies ``source`` out of a running service.
+
+    The copy lands at ``source``'s own path under ``tree``, owned by root, as
+    Harbor collects an artifact; a directory is copied without what ``exclude``
+    names, as ``tar --exclude`` reads its patterns. A missing source copies
+    nothing.
+
+    Args:
+      spec: The service.
+      pid: The service's pid.
+      source: An absolute path in the service's filesystem.
+      tree: A host directory.
+      exclude: Patterns left out of a directory.
+      output: Where tar's complaints go.
+
+    Returns:
+      command: For a ``Runner``; it runs as root in the pod, outside the
+        service's root, so the agent cannot see or change ``tree``.
+
+    """
+    found = str(Path(f"{spec.root}{source}"))
+    landed = str(Path(f"{tree}{source}"))
+    tar = _host("tar")
+    skip = " ".join(f"--exclude={shlex.quote(p)}" for p in exclude)
+    q = shlex.quote
+    script = (
+        f"if [ -d {q(found)} ] && [ ! -L {q(found)} ]; then mkdir -p {q(landed)}"
+        f" && {tar} -C {q(found)} {skip} -cf - . | {tar} -C {q(landed)} --no-same-owner -xf -;"
+        f" elif [ -e {q(found)} ] || [ -L {q(found)} ]; then"
+        f" mkdir -p {q(str(Path(landed).parent))} && {tar} -C {q(str(Path(found).parent))}"
+        f" -cf - {q(Path(found).name)} | {tar} -C {q(str(Path(landed).parent))}"
+        " --no-same-owner -xf -; fi"
+    )
+    return Command(
+        argv=[
+            _host("nsenter"),
+            "--target",
+            str(pid),
+            "--user",
+            "--mount",
+            "/bin/sh",
+            "-c",
+            script,
+        ],
+        cwd=tree,
+        output=output,
+    )
+
+
+def place_command(
+    spec: Spec,
+    *,
+    pid: int,
+    source: Path,
+    target: str,
+    output: Path | None = None,
+) -> Command:
+    """Return the host command that puts ``source`` at ``target`` in a running service.
+
+    As Harbor uploads an artifact to its verifier: a directory's target is
+    emptied, made mode 777, and filled with its contents; a file's parent is
+    made, mode 777, and the file put in it. What lands is root's, without
+    setuid, setgid, sticky, or group and other write bits, as Harbor's ``data``
+    tar filter leaves it; the image's other directories keep their modes.
+
+    Args:
+      spec: The service.
+      pid: The service's pid.
+      source: A host file or directory, named as ``target`` is.
+      target: An absolute path in the service's filesystem.
+      output: Where the commands' complaints go.
+
+    Returns:
+      command: For a ``Runner``; it runs as root in the pod, outside the
+        service's root.
+
+    """
+    q = shlex.quote
+    tar = _host("tar")
+    landed = str(Path(f"{spec.root}{target}"))
+    tame = "-exec chmod u-s,g-s,o-t,g-w,o-w {} +"
+    if source.is_dir():
+        script = (
+            f't={q(landed)}; if [ -L "$t" ] || {{ [ -e "$t" ] && [ ! -d "$t" ]; }};'
+            ' then rm -rf "$t"; fi; mkdir -p "$t"'
+            ' && find "$t" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +'
+            f' && chmod 777 "$t" && {tar} -C {q(str(source))} -cf - .'
+            f' | {tar} -C "$t" --no-same-owner --no-overwrite-dir -xf -'
+            f' && find "$t" -mindepth 1 ! -type l {tame}'
+        )
+    else:
+        script = (
+            f'p={q(str(Path(landed).parent))}; mkdir -p "$p" && chmod 777 "$p"'
+            f" && {tar} -C {q(str(source.parent))} -cf - {q(source.name)}"
+            f' | {tar} -C "$p" --no-same-owner -xf -'
+            f' && find "$p/"{q(source.name)} -maxdepth 0 ! -type l {tame}'
+        )
+    return Command(
+        argv=[
+            *(_host("nsenter"), "--target", str(pid), "--user", "--mount"),
+            *("/bin/sh", "-c", script),
+        ],
+        cwd=source.parent,
+        output=output,
+    )
+
+
+def remove(path: Path, *, run: Runner) -> None:
     """Delete the tree ``path``, files made by the sandbox's other users too.
 
     Args:
       path: A trial's directory, or one in it; nothing when it is missing.
-      using: The launcher that made what is in it.
-      run: What runs the deletion in a user namespace, for ``nsenter``.
+      run: What runs the deletion in a user namespace.
 
     Raises:
       RuntimeError: The deletion failed.
@@ -167,96 +456,18 @@ def remove(path: Path, *, using: Launcher, run: Runner) -> None:
     """
     if not path.exists():
         return
-    if using == "bwrap":
-        shutil.rmtree(path)
-        return
     script = path.with_name(f".{path.name}.remove.sh")
-    _ = script.write_bytes(
-        _enter_script(network=False, then=["rm", "-rf", str(path)]).encode(),
-    )
+    lines = [
+        *_held(_host("unshare"), "--user"),
+        *_mapped(),
+        f"{_host('nsenter')} --target $pid --user rm -rf {shlex.quote(str(path))}",
+    ]
+    _ = script.write_bytes(("\n".join(lines) + "\n").encode())
     try:
         if run(Command(argv=["/bin/sh", str(script)], cwd=path.parent)).code != 0:
             raise RuntimeError(f"could not remove {path}")
     finally:
         script.unlink()
-
-
-@contextmanager
-def mounted(squashfs: Path, *, run: Runner) -> Generator[Path]:
-    """Mount ``squashfs`` read-only, every file the caller's; unmount on exit.
-
-    The mount point is under /tmp, one of the places Ubuntu's AppArmor profile
-    for fusermount3 allows.
-
-    Args:
-      squashfs: The packed image.
-      run: What runs squashfuse and fusermount3.
-
-    Yields:
-      point: Where the image is mounted.
-
-    Raises:
-      RuntimeError: squashfuse failed.
-
-    """
-    point = Path(tempfile.mkdtemp(prefix="tb-sandbox-"))
-    owner = f"ro,uid={os.getuid()},gid={os.getgid()}"
-    try:
-        argv = ["squashfuse", "-o", owner, str(squashfs), str(point)]
-        if run(Command(argv=argv, cwd=point.parent)).code != 0:
-            raise RuntimeError(f"squashfuse could not mount {squashfs}")
-        try:
-            yield point
-        finally:
-            _ = run(Command(argv=["fusermount3", "-u", str(point)], cwd=point.parent))
-    finally:
-        point.rmdir()
-
-
-def command(spec: Spec, *, using: Launcher, scratch: Path, nice: int = 0) -> Command:
-    """Return the host command that runs ``spec``'s argv in its sandbox.
-
-    Args:
-      spec: What runs, and over what.
-      using: The launcher; ``launcher()`` names this host's.
-      scratch: A private directory for the seccomp filter or the setup script.
-      nice: The niceness the whole sandbox runs at.
-
-    Returns:
-      command: For a ``Runner``; its environment is ``spec.env``, and the
-        sandbox inherits it.
-
-    """
-    for directory in (spec.upper, spec.work):
-        owned_dir(directory)
-    if spec.network:
-        # A copy: the sandbox may rewrite its resolver, as a container may.
-        resolver = scratch / "resolv.conf"
-        _ = shutil.copyfile("/etc/resolv.conf", resolver)
-        own = Bind(source=resolver, target="/etc/resolv.conf", writable=True)
-        spec = replace(spec, binds=(*spec.binds, own))
-    inner = _with_entrypoint(spec)
-    if using == "bwrap":
-        argv = _bwrap(spec, inner=inner, scratch=scratch)
-    else:
-        setup = scratch / "setup.sh"
-        _ = setup.write_bytes(_setup_script(spec, inner=inner).encode())
-        enter = scratch / "enter.sh"
-        then = ["/bin/sh", str(setup)]
-        _ = enter.write_bytes(_enter_script(network=spec.network, then=then).encode())
-        argv = [_host("sh"), str(enter)]
-    return Command(
-        argv=[
-            *((_host("nice"), "-n", str(nice)) if nice else ()),
-            *_pinned(spec.cpus, key=str(spec.upper)),
-            *argv,
-        ],
-        cwd=scratch,
-        env=spec.env,
-        stdin=spec.stdin,
-        output=spec.output,
-        timeout_sec=spec.timeout_sec,
-    )
 
 
 def owned_dir(path: Path) -> Path:
@@ -284,53 +495,21 @@ def owned_dir(path: Path) -> Path:
     return path
 
 
-def seccomp_filter(machine: str) -> bytes:
-    """Return a classic-BPF seccomp program: ownership and uid calls succeed, inert.
-
-    Args:
-      machine: ``platform.machine()``: ``x86_64`` or ``aarch64``.
-
-    Returns:
-      program: ``struct sock_filter`` records, for ``bwrap --seccomp``; a call
-        from another architecture passes through.
-
-    Raises:
-      KeyError: Another machine.
-
-    """
-    # `chown`, fchown, lchown, fchownat, setuid, setgid, setreuid, setregid,
-    # setgroups, setresuid, setresgid, setfsuid, setfsgid; aarch64 lacks the first
-    # and third.
-    arch, numbers = {
-        "x86_64": (
-            0xC000_003E,
-            (92, 93, 94, 260, 105, 106, 113, 114, 116, 117, 119, 122, 123),
-        ),
-        "aarch64": (0xC000_00B7, (55, 54, 146, 144, 145, 143, 159, 147, 149, 151, 152)),
-    }[machine]
-    load, equal, give = 0x20, 0x15, 0x06
-    n = len(numbers)
-    records = [
-        (load, 0, 0, 4),
-        (equal, 0, n + 1, arch),
-        (load, 0, 0, 0),
-        *((equal, n - i, 0, number) for i, number in enumerate(numbers)),
-        (give, 0, 0, 0x7FFF_0000),  # SECCOMP_RET_ALLOW
-        (give, 0, 0, 0x0005_0000),  # SECCOMP_RET_ERRNO with errno 0: success.
-    ]
-    return b"".join(struct.pack("<HBBI", *record) for record in records)
-
-
-# The CPUs are a run of the ones this process may use, starting where ``key`` hashes, so
-# sandboxes running at once spread over the host.
-def _pinned(cpus: int, *, key: str) -> list[str]:
-    """Return a ``taskset`` prefix holding a sandbox to ``cpus`` CPUs; none for 0."""
+# The CPUs are a run of the ones this process may use, starting where the service's
+# overlay hashes, so services running at once spread over the host; a command run in a
+# service gets the same run.
+def _pinned(spec: Spec) -> list[str]:
+    """Return a ``taskset`` prefix holding a service to its CPUs; none for 0."""
     allowed = sorted(os.sched_getaffinity(0))
-    if not cpus or cpus >= len(allowed):
+    if not spec.cpus or spec.cpus >= len(allowed):
         return []
-    start = zlib.crc32(key.encode()) % (len(allowed) - cpus + 1)
-    chosen = ",".join(str(c) for c in allowed[start : start + cpus])
+    start = zlib.crc32(str(spec.upper).encode()) % (len(allowed) - spec.cpus + 1)
+    chosen = ",".join(str(c) for c in allowed[start : start + spec.cpus])
     return [_host("taskset"), "-c", chosen]
+
+
+def _niced(nice: int) -> list[str]:
+    return [_host("nice"), "-n", str(nice)] if nice else []
 
 
 # The command's environment is the sandbox's, whose PATH is the image's.
@@ -339,104 +518,46 @@ def _host(program: str) -> str:
     return shutil.which(program) or program
 
 
-def _with_entrypoint(spec: Spec) -> list[str]:
-    """Return the argv that starts the entrypoint, if any, then runs ``spec.argv``."""
-    if not spec.entrypoint:
-        return list(spec.argv)
-    # Docker runs the entrypoint with Harbor's ``sh -c "sleep infinity"`` as its CMD.
-    started = shlex.join([*spec.entrypoint, "sh", "-c", "sleep infinity"])
+# The holder keeps the namespaces open around a placeholder: with `--fork`, its child
+# is pid 1 of any new pid namespace, so when the script ends, or is killed, the holder
+# takes the child and with it every process inside.
+def _held(*holder: str) -> list[str]:
+    """Return shell that starts ``holder`` around a placeholder and finds its ``$pid``."""
     return [
-        "/bin/sh",
-        "-c",
-        f'{started} >/tmp/entrypoint.log 2>&1 & exec "$@"',
-        "sh",
-        *spec.argv,
+        "set -u",
+        f"{' '.join(holder)} --fork --kill-child {_host('sleep')} infinity &",
+        "holder=$!",
+        "pid=",
+        # The namespace's pid 1 takes only SIGKILL from outside; its death ends
+        # every process inside.
+        "trap 'kill -KILL $pid $holder 2>/dev/null' EXIT",
+        "for _ in $(seq 200); do",
+        '  pid=$(cat /proc/$holder/task/$holder/children 2>/dev/null) && [ -n "$pid" ] && break',
+        "  sleep 0.05",
+        "done",
     ]
 
 
-def _bwrap(spec: Spec, *, inner: Sequence[str], scratch: Path) -> list[str]:
-    program = scratch / "seccomp.bpf"
-    _ = program.write_bytes(seccomp_filter(platform.machine()))
-    # `apt` checks that dropping to its _apt user took; under the filter it cannot,
-    # so a layer over the image tells apt to stay root.
-    apt = scratch / "bwrap-layer" / "etc" / "apt" / "apt.conf.d" / "00tb-sandbox"
-    apt.parent.mkdir(parents=True, exist_ok=True)
-    _ = apt.write_bytes(b'APT::Sandbox::User "root";\n')
-    layers = [*spec.layers, scratch / "bwrap-layer"]
-    argv = [
-        _host("bwrap"),
-        *("--unshare-user", "--uid", "0", "--gid", "0"),
-        *("--unshare-pid", "--unshare-ipc", "--unshare-uts", "--hostname", "sandbox"),
-        *(() if spec.network else ("--unshare-net",)),
-        "--die-with-parent",
-        "--new-session",
-    ]
-    for layer in layers:
-        argv += ["--overlay-src", str(layer)]
-    argv += ["--overlay", str(spec.upper), str(spec.work), "/"]
-    argv += ["--dev", "/dev", "--proc", "/proc"]
-    for bind in spec.binds:
-        argv += [
-            "--bind" if bind.writable else "--ro-bind",
-            str(bind.source),
-            bind.target,
-        ]
-    argv += ["--chdir", spec.workdir, "--seccomp", "9", "--", *inner]
-    # Bwrap reads the filter from descriptor 9, which the shell opens on the file;
-    # the umask is Docker's, which verifiers' permission checks expect.
-    return [_host("bash"), "-c", 'umask 022; exec "$@" 9<"$0"', str(program), *argv]
-
-
-# ``unshare`` holds the namespaces open around a placeholder; its child is pid 1 of the
-# new pid namespace, so when the script ends, or is killed, ``unshare`` takes the child
-# and with it every process inside.
-def _enter_script(*, network: bool, then: Sequence[str]) -> str:
-    """Return host shell that runs ``then`` as root in new namespaces mapping many users."""
+def _mapped() -> list[str]:
+    """Return shell mapping ``$pid``'s user namespace: the caller to root, then its range."""
     ranges = _ranges(Path("/etc"))
     if ranges is None:
         raise RuntimeError(
             "This user has no range in /etc/subuid and /etc/subgid.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
         )
     (uid_start, uid_count), (gid_start, gid_count) = ranges
-    shared = [
-        "--user",
-        "--mount",
-        "--pid",
-        "--ipc",
-        "--uts",
-        *(() if network else ("--net",)),
+    return [
+        f"newuidmap $pid 0 {os.getuid()} 1 1 {uid_start} {uid_count} || exit 125",
+        f"newgidmap $pid 0 {os.getgid()} 1 1 {gid_start} {gid_count} || exit 125",
     ]
-    holder = [
-        "unshare",
-        *shared,
-        "--propagation",
-        "unchanged",
-        "--fork",
-        "--kill-child",
-        "sleep",
-        "infinity",
+
+
+def _published(value: str, path: Path) -> list[str]:
+    """Return shell writing ``value`` to ``path`` whole: a reader never sees part."""
+    q = shlex.quote
+    return [
+        f"echo {value} > {q(f'{path}.partial')} && mv {q(f'{path}.partial')} {q(str(path))}",
     ]
-    return (
-        "\n".join(
-            [
-                "set -u",
-                f"{shlex.join(holder)} &",
-                "holder=$!",
-                "pid=",
-                # Unshare --fork ignores SIGTERM, and the namespace's pid 1 takes
-                # only SIGKILL from outside; its death ends every process inside.
-                "trap 'kill -KILL $pid $holder 2>/dev/null' EXIT",
-                "for _ in $(seq 200); do",
-                '  pid=$(cat /proc/$holder/task/$holder/children 2>/dev/null) && [ -n "$pid" ] && break',
-                "  sleep 0.05",
-                "done",
-                f"newuidmap $pid 0 {os.getuid()} 1 1 {uid_start} {uid_count} || exit 125",
-                f"newgidmap $pid 0 {os.getgid()} 1 1 {gid_start} {gid_count} || exit 125",
-                f"nsenter --target $pid {shlex.join([*shared, *then])}",
-            ],
-        )
-        + "\n"
-    )
 
 
 def _ranges(etc: Path) -> tuple[tuple[int, int], tuple[int, int]] | None:
@@ -446,18 +567,25 @@ def _ranges(etc: Path) -> tuple[tuple[int, int], tuple[int, int]] | None:
     return None if uids is None or gids is None else (uids, gids)
 
 
-def _setup_script(spec: Spec, *, inner: Sequence[str]) -> str:
-    """Return the script that builds the sandbox once inside its namespaces."""
-    root = spec.upper.parent / "root"
+def _setup_script(spec: Spec, *, binds: Sequence[Bind], ready: Path) -> str:
+    """Return the script that builds the sandbox in its namespaces, then runs it."""
+    root = spec.root
     dev = root / "dev"
     q = shlex.quote
-    lower = ":".join(str(layer) for layer in spec.layers)
+    mounts = [
+        (image, spec.upper.parent / f"image{i}") for i, image in enumerate(spec.images)
+    ]
+    lower = ":".join(str(layer) for layer in [*spec.layers, *(p for _, p in mounts)])
     options = f"lowerdir={lower},upperdir={spec.upper},workdir={spec.work},userxattr"
     lines = [
         "set -eu",
         "umask 022",
         'image_path="$PATH"',
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        *(
+            f"mkdir -p {q(str(point))} && {_host('squashfuse')} {q(str(image))} {q(str(point))}"
+            for image, point in mounts
+        ),
         f"mkdir -p {q(str(root))}",
         f"mount -t overlay overlay -o {q(options)} {q(str(root))}",
         f"mount -t proc proc {q(str(root / 'proc'))}",
@@ -469,10 +597,9 @@ def _setup_script(spec: Spec, *, inner: Sequence[str]) -> str:
         f"mkdir -p {q(str(dev / 'shm'))} {q(str(dev / 'pts'))}",
         f"mount -t tmpfs -o nosuid,nodev tmpfs {q(str(dev / 'shm'))}",
         f"ln -s /proc/self/fd {q(str(dev / 'fd'))}",
-        "ip link set lo up 2>/dev/null || true",
-        "hostname sandbox 2>/dev/null || true",
+        f"hostname {q(spec.name)}",
     ]
-    for bind in spec.binds:
+    for bind in binds:
         target = q(f"{root}{bind.target}")
         make = (
             f"mkdir -p {target}"
@@ -491,5 +618,6 @@ def _setup_script(spec: Spec, *, inner: Sequence[str]) -> str:
             spec.workdir,
         ],
     )
-    lines.append(f'PATH="$image_path" exec {enter} {shlex.join(inner)}')
+    lines.append(f"touch {q(str(ready))}")
+    lines.append(f'PATH="$image_path" exec {enter} {shlex.join(spec.argv)}')
     return "\n".join(lines) + "\n"

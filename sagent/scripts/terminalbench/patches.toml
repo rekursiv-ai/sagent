@@ -1,0 +1,21 @@
+# Build patches: edits to a task's build context, made on a copy before its
+# images are built, so every agent and arm runs the same patched image. Each
+# is a deviation from the upstream task; its name joins the image's file name
+# and each trial's solve.json. A patch whose text is not found exactly once
+# fails the build.
+#
+# [[<task>]]
+# name = "<what it fixes>"
+# file = "<path in the package>"
+# old = "<text found once>"
+# new = "<its replacement>"
+
+# gluefactory@1f56839 requires `lightglue @ git+https://github.com/cvg/LightGlue.git`
+# (unpinned) beside requirements.txt's eb42fee pin, and uv refuses two URLs for
+# one package since LightGlue's HEAD moved past eb42fee (5a650c4, 2026-10-26).
+# An override pins both to eb42fee, HEAD when the task was written.
+[[animal-reid]]
+name = "lightglue-eb42fee"
+file = "environment/Dockerfile"
+old = "&& uv pip install --python /opt/venv/bin/python --no-cache -r /app/requirements.txt"
+new = "&& printf '%s\\n' 'lightglue @ git+https://github.com/cvg/LightGlue.git@eb42fee2d71449efb0aa5c10549752b5d75384d8' > /tmp/lightglue-override.txt && uv pip install --python /opt/venv/bin/python --no-cache --override /tmp/lightglue-override.txt -r /app/requirements.txt"

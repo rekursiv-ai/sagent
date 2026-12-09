@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import os
 import time
 
-from sagent.scripts.terminalbench.process import Command, Exit, host_env, run
+from sagent.scripts.terminalbench.process import Command, Exit, host_env, run, spawn
 
 
 if TYPE_CHECKING:
@@ -41,6 +42,28 @@ def test_run_kills_the_whole_group_at_its_limit(tmp_path: Path) -> None:
     )
     assert ended == Exit(code=-9, timed_out=True)
     assert time.monotonic() - started < 1
+
+
+def test_spawn_runs_in_the_background_until_its_session_is_killed(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "out.txt"
+    up = tmp_path / "up"
+    os.mkfifo(up)
+    started = spawn(
+        Command(
+            argv=["sh", "-c", 'echo out; echo up > "$0"; sleep 30 & wait', str(up)],
+            cwd=tmp_path,
+            output=output,
+        ),
+    )
+    # Opening the pipe waits for the command to write to it.
+    assert up.read_text() == "up\n"
+    assert started.poll() is None
+    assert output.read_text() == "out\n"
+    started.kill()
+    assert started.poll() == -9
+    started.kill()  # Killing it again finds nothing.
 
 
 def test_host_env_puts_extracted_tools_first(tmp_path: Path) -> None:
