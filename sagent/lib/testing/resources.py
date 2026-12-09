@@ -214,6 +214,9 @@ def isolate_user_dirs(
     monkeypatch.setenv("HOME", str(root / "home"))
     monkeypatch.setenv("USERPROFILE", str(root / "home"))
     _isolate_hugging_face_token(root / "cache" / "huggingface" / "token", monkeypatch)
+    # The system keyring is per-user state no tmp root moves: a developer who
+    # chose it would have every saved-key test write their real keyring.
+    monkeypatch.delenv("SAGENT_KEY_STORE", raising=False)
     request.config.stash[_LAST_ROOT] = root
     return root
 

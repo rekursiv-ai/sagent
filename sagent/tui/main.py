@@ -18,7 +18,6 @@ Examples:
   python -m sagent --model work@oaisub/gpt+highthink+fast
   python -m sagent --effort max --tool.Bash.display.output.lines 3,1
   python -m sagent login --provider oaisub --account work
-  python -m sagent keyring set openai                 # save an API key privately
   python -m sagent mcp                               # the MCP commands
   python -m sagent mcp list                          # each MCP server's state
   python -m sagent mcp add -t http linear https://mcp.linear.app/mcp
@@ -106,7 +105,6 @@ from sagent.tools.mcp_settings import add_config_arguments
 from sagent.tools.remote import Link, RemoteSession, local_link, saved, tls_link
 from sagent.tools.types import ToolContext
 from sagent.tools.watch import watched_reply
-from sagent.tui import keyring
 from sagent.tui.prompt import (
     OPEN_TREE,
     Input,
@@ -651,8 +649,6 @@ def _run(argv: list[str]) -> int:
     """Run what ``argv`` names: an action, a session here, or one at its host."""
     if argv[:1] == ["daemon"]:
         return daemon.main(argv[1:])
-    if argv[:1] == ["keyring"]:
-        return keyring.main(argv[1:])
     if argv and not argv[0].startswith("-"):
         return asyncio.run(_action(argv))
     parsed, given = parse_flags(argv)

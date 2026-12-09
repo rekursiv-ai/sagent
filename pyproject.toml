@@ -43,8 +43,6 @@ dependencies = [
     "uvicorn>=0.54.0",
     # config
     "pyyaml>=6.0.3",
-    # provider credentials
-    "keyring>=25.7.0",
     # text / docs
     "pypdfium2>=5.14.0",
     # markdown
@@ -106,7 +104,7 @@ typecheck = [
     "pyrefly>=1.4.0",
     "ty>=1.2.0",
     "rekursiv-ai-typings>=0.1.11",
-    "sagent[terminalbench]",
+    "sagent[keyring,terminalbench]",
 ]
 "pre-commit" = [
     "pre-commit>=4.7.0",
@@ -174,6 +172,8 @@ selfhosted = [
     "transformers>=5.22.1",
 ]
 terminalbench = ["harbor>=0.27"]
+# SAGENT_KEY_STORE=keyring saves API keys in the system keyring.
+keyring = ["keyring>=25.7.0"]
 
 [project.urls]
 Homepage = "https://www.rekursiv.ai"

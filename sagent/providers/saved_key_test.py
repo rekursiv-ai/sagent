@@ -13,7 +13,7 @@ import pytest
 
 from sagent.lib.userdirs import config_dir
 from sagent.model.exceptions import AuthError
-from sagent.providers import saved_key
+from sagent.providers import keyring, saved_key
 from sagent.providers.saved_key import HasSavedKey
 
 
@@ -137,6 +137,79 @@ async def test_a_provider_with_a_sign_in_of_its_own_saves_and_reads_no_key() -> 
     await plan.login()
     assert plan.signed_in == 1
     assert _Keyed().saved_key() == "sk-a"
+
+
+class _Keyring:
+    """A native keyring's two calls, over a dict; it counts what is asked."""
+
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+        self.asked = 0
+
+    def get_password(self, service: str, name: str) -> str | None:
+        self.asked += 1
+        return self.entries.get((service, name))
+
+    def set_password(self, service: str, name: str, key: str) -> None:
+        self.entries[service, name] = key
+
+
+@pytest.fixture
+def chosen_keyring(monkeypatch: pytest.MonkeyPatch) -> _Keyring:
+    """Choose the keyring, with a dict standing in for the native one."""
+    native = _Keyring()
+    monkeypatch.setenv("SAGENT_KEY_STORE", "keyring")
+    monkeypatch.setattr(keyring, "_native", lambda: native)
+    return native
+
+
+@pytest.mark.asyncio
+async def test_a_key_saved_to_the_chosen_keyring_writes_no_file(
+    chosen_keyring: _Keyring,
+) -> None:
+    await _Keyed().save_key("  sk-a\n")
+    assert chosen_keyring.entries == {("sagent", "vendor"): "sk-a"}
+    assert not (config_dir() / "rekursiv-ai" / "secrets").exists()
+    assert _Keyed().saved_key() == "sk-a"
+
+
+@pytest.mark.asyncio
+async def test_a_provider_asks_the_keyring_once(chosen_keyring: _Keyring) -> None:
+    """Each request reads the key: a keyring asked each time would stall each."""
+    chosen_keyring.entries["sagent", "vendor"] = "sk-a"
+    provider = _Keyed()
+    assert [provider.saved_key(), provider.saved_key()] == ["sk-a", "sk-a"]
+    assert chosen_keyring.asked == 1
+    # What this provider saves next is what it signs with.
+    await provider.save_key("sk-b")
+    assert provider.saved_key() == "sk-b"
+    assert chosen_keyring.asked == 1
+
+
+@pytest.mark.asyncio
+async def test_the_keyring_chosen_ignores_a_key_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _Keyed().save_key("sk-file")
+    monkeypatch.setenv("SAGENT_KEY_STORE", "keyring")
+    monkeypatch.setattr(keyring, "_native", _Keyring)
+    assert _Keyed().saved_key() == ""
+
+
+@pytest.mark.asyncio
+async def test_a_keyring_that_cannot_save_writes_no_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key never lands in plaintext when the user chose the keyring."""
+
+    def unavailable() -> _Keyring:
+        raise RuntimeError("locked")
+
+    monkeypatch.setenv("SAGENT_KEY_STORE", "keyring")
+    monkeypatch.setattr(keyring, "_native", unavailable)
+    with pytest.raises(AuthError, match=r"^Cannot save the vendor key"):
+        await _Keyed().save_key("sk-a")
+    assert not (config_dir() / "rekursiv-ai" / "secrets").exists()
 
 
 def test_a_missing_key_says_what_is_unset_and_how_to_save_one() -> None:

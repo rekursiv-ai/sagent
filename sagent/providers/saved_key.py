@@ -3,6 +3,8 @@
 A provider billed to an API key takes it from its constructor, else its
 environment variable, else the file ``save_key`` wrote: ``<section>.json`` in
 the user's secrets, holding the key as plain text, readable by its owner alone.
+``SAGENT_KEY_STORE=keyring`` saves and reads it in the system keyring instead
+(``sagent.providers.keyring``).
 A provider keeps one key: a second of the same vendor is given by the
 environment of the job that spends it.
 
@@ -24,6 +26,7 @@ from treekle import json_dumps, json_loads
 from sagent.lib.files.owner_only import write_private
 from sagent.lib.userdirs import config_dir
 from sagent.model.exceptions import AuthError
+from sagent.providers import keyring
 from sagent.providers.login import read_login_input
 
 
@@ -44,6 +47,9 @@ class HasSavedKey:
     key_variable: ClassVar[str] = ""
     """The environment variable holding the key; empty for an endpoint with none."""
 
+    _keyring_key: str | None = None
+    """The key the chosen keyring gave this provider; ``None`` until asked."""
+
     # By the class, never an instance's choice: a subclass that defines its own
     # ``login`` signs every request with it, so a key saved here would be a
     # secret on disk that nothing sends, or would replace that login's file.
@@ -62,6 +68,11 @@ class HasSavedKey:
         """
         if not self.key_variable or not self.signs_in_by_key():
             return ""
+        if keyring.chosen():
+            # Asked once: each request reads the key, and a keyring can be slow.
+            if self._keyring_key is None:
+                self._keyring_key = keyring.read(self.section)
+            return self._keyring_key
         saved = config_dir() / "rekursiv-ai" / "secrets" / f"{self.section}.json"
         try:
             return json_loads(saved.read_text(), dict[str, str]).get("api_key", "")
@@ -83,6 +94,10 @@ class HasSavedKey:
         given = key.strip()
         if not given:
             raise AuthError(f"No API key was given for {self.section}.")
+        if keyring.chosen():
+            await asyncio.to_thread(keyring.write, self.section, given)
+            self._keyring_key = given
+            return
         await asyncio.to_thread(
             write_private,
             config_dir() / "rekursiv-ai" / "secrets" / f"{self.section}.json",

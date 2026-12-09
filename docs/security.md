@@ -55,7 +55,7 @@ With a journal file, `Bash` writes a cut command's whole output beside it. Journ
 
 Public providers read an API key from its environment variable first, then from a key saved with `sagent login --provider NAME` (or `save_key` in Python). In CI, and wherever a secret manager is at hand, keep keys there and pass them by the environment.
 
-A saved key is a plaintext file, `<config>/rekursiv-ai/secrets/<provider>.json`, with owner-only permissions (`0600`; a directory Sagent makes for it is `0700`). It is not encrypted: any process running as that user, and anyone who can read that user's files or backups of them, can read the key. Delete the file to forget the key.
+A saved key is a plaintext file, `<config>/rekursiv-ai/secrets/<provider>.json`, with owner-only permissions (`0600`; a directory Sagent makes for it is `0700`). It is not encrypted: any process running as that user, and anyone who can read that user's files or backups of them, can read the key. Delete the file to forget the key. To keep saved keys in the system keyring instead, set `SAGENT_KEY_STORE=keyring`: see [Providers](providers.md).
 
 Common environment variables:
 
