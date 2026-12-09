@@ -45,6 +45,7 @@ from sagent.journal.types import (
     ReadResult,
     Succeeded,
     SystemMessage,
+    Thinking,
     ToolCall,
     ToolMessage,
     UncategorizedToolResult,
@@ -59,6 +60,7 @@ from sagent.model.capability import (
 )
 from sagent.model.cost import PriceCatalog, PriceCondition, TokenPrice
 from sagent.model.scripted import ScriptedProvider, reply
+from sagent.model.token_accounting import stamped
 from sagent.model.types import Response
 from sagent.runtime import types
 from sagent.runtime.tape import ContextSplice, full_tape_mask, unpaired_call_ids
@@ -1064,6 +1066,44 @@ def test_the_compactor_s_own_trigger_is_the_limit(tmp_path: Path) -> None:
 
     assert compacting_pruner.should_run()
     assert not plain_pruner.should_run()
+
+
+def test_thinking_a_prune_stripped_does_not_fill_the_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full is the compactor's word, of the request as sent; stripped thinking is not."""
+    agent, pruner, _ = _agent(tmp_path, price=None, compactor=SummaryCompactor)
+    compactor = agent.session.compactor
+    assert isinstance(compactor, SummaryCompactor)
+    runtime = agent.runtime
+    _ = runtime.tape.append_history(UserMessage(content="go"))
+    for n in range(3):
+        records = stamped(
+            runtime.request(max_response_tokens=0),
+            records=(
+                Thinking(content="t" * 4_000, encrypted=f"sig{n}"),
+                ToolCall(call_id=f"c{n}", name="Read"),
+            ),
+        )
+        _ = runtime.tape.append_history(
+            Response(records=records, stop_reason="tool_use"),
+        )
+        _ = runtime.tape.append_history(
+            ToolMessage(
+                call_id=f"c{n}",
+                state="done",
+                stdout=("r" * 400,),
+                result=UncategorizedToolResult(),
+            ),
+        )
+    runtime.drop([2])
+    full = sum(sizes(agent.model, runtime.tape.context().messages))
+    monkeypatch.setattr(compactor, "trigger_tokens", lambda: full - 1)
+    assert not compactor.should_run()
+
+    assert limit_tokens(agent) > full
+    assert not pruner.should_run()
 
 
 @pytest.mark.parametrize(("window", "limit"), [(0, math.inf), (1, 1.0)])

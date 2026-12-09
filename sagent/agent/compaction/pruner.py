@@ -636,10 +636,10 @@ def expired(
 
 
 def limit_tokens(agent: Agent) -> float:
-    """Return the context size, in tokens, at which ``agent``'s session compacts.
+    """Return the context size, as :func:`sizes` counts it, at which ``agent`` compacts.
 
     Args:
-      agent: Whose session; its compactor's trigger, else its model's window.
+      agent: Whose session; its compactor's room left, else its model's window.
 
     Returns:
       limit: ``L``, as :func:`cut` takes it; infinite with no window.
@@ -647,7 +647,11 @@ def limit_tokens(agent: Agent) -> float:
     """
     compactor = agent.session.compactor
     if isinstance(compactor, SummaryCompactor):
-        return compactor.trigger_tokens()
+        # Characters of the context count thinking a prune stripped from the request;
+        # the compactor counts the request as sent. Its room left, added to the
+        # context's size here, makes the context full when the compactor says so.
+        context = agent.runtime.tape.context().messages
+        return sum(sizes(agent.model, context)) + compactor.headroom()
     limits = agent.model.capability.limits
     window = min(
         limits.max_request_tokens,
