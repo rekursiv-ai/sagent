@@ -12,6 +12,8 @@ from treekle import json_dumps, to_plain
 
 import pytest
 
+from sagent.journal.jsonl import record_line
+from sagent.journal.types import TokenUsage
 from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench.cli import Usage
 from sagent.scripts.terminalbench import agents, cli, process
@@ -266,12 +268,30 @@ def test_report_shows_means_per_trial_with_units(
 
     monkeypatch.setattr(cli, "usage", spent)
     assert cli.report(out, agent="oracle", per_trial=True).splitlines() == [
-        "| trial | reward | graded | rate | min/trial | $/trial | in/trial | out/trial |",
-        "|-------|--------|--------|------|-----------|---------|----------|-----------|",
-        "| o     |      1 |      3 |  33% |       1.7 |       ? |        ? |         ? |",
-        "| a/0   |      1 |      1 | 100% |       1.0 |       ? |        ? |         ? |",
-        "| b/0   |      0 |      1 |   0% |       3.0 |       ? |        ? |         ? |",
-        "| c/0   |      0 |      1 |   0% |       1.0 |       ? |        ? |         ? |",
+        (
+            "| trial | reward | graded | rate | min/trial | $/trial | in/trial |"
+            " out/trial | in/out by model |"
+        ),
+        (
+            "|-------|--------|--------|------|-----------|---------|----------|"
+            "-----------|-----------------|"
+        ),
+        (
+            "| o     |      1 |      3 |  33% |       1.7 |       ? |        ? |"
+            "         ? |               ? |"
+        ),
+        (
+            "| a/0   |      1 |      1 | 100% |       1.0 |       ? |        ? |"
+            "         ? |               ? |"
+        ),
+        (
+            "| b/0   |      0 |      1 |   0% |       3.0 |       ? |        ? |"
+            "         ? |               ? |"
+        ),
+        (
+            "| c/0   |      0 |      1 |   0% |       1.0 |       ? |        ? |"
+            "         ? |               ? |"
+        ),
     ]
     assert len(cli.report(out, agent="oracle").splitlines()) == 3
 
@@ -292,9 +312,9 @@ def test_report_prices_sagent_trials_from_their_journals(
 
     monkeypatch.setattr(cli, "usage", spent)
     row = cli.report(out, agent="sagent").splitlines()[2]
-    assert (
-        row
-        == "| sagent-x |      2 |      2 | 100% |       1.0 |  $0.500 |       2k |      0.3k |"
+    assert row == (
+        "| sagent-x |      2 |      2 | 100% |       1.0 |  $0.500 |       2k |"
+        "      0.3k |               ? |"
     )
     assert seen == [
         out / "a" / "0" / "logs" / "agent",
@@ -321,7 +341,56 @@ def test_report_says_a_token_mean_is_unknown_when_a_trial_left_a_count_unsaid(
 
     monkeypatch.setattr(cli, "usage", spent)
     row = cli.report(out, agent="sagent").splitlines()[2]
-    assert [c.strip() for c in row.split("|")[-3:-1]] == ["?", "1.1k"]
+    assert [c.strip() for c in row.split("|")[-4:-2]] == ["?", "1.1k"]
+
+
+def test_report_gives_each_model_s_tokens_over_the_driver_and_its_children(
+    tmp_path: Path,
+) -> None:
+    """A multi-agent trial: the driver on one model, two children on another."""
+    out = tmp_path / "sagent-swarm"
+    trials = [_trial(out, name, reward=1.0, wall_sec=60.0) for name in "ab"]
+    for trial, child_request in zip(trials, (1000, 3000), strict=True):
+        driver = trial / "logs" / "agent" / "session.jsonl"
+        driver.parent.mkdir(parents=True)
+        _journal(
+            driver,
+            _called("sol", request=2000, response=200),
+            TokenUsage(info={"spend_usd": 0.4, "agent": "w1"}),
+        )
+        for n in range(2):
+            child = driver.parent / f"child-{n}" / "session.jsonl"
+            child.parent.mkdir()
+            _journal(child, _called("flash", request=child_request, response=100))
+
+    lines = cli.report(out, agent="sagent", per_trial=True).splitlines()
+
+    cells = [[c.strip() for c in line.split("|")[1:-1]] for line in lines]
+    assert cells[0][-3:] == ["in/trial", "out/trial", "in/out by model"]
+    # Per trial: sol 2k/0.2k; flash 2 children of 1k or 3k in, 0.1k out each.
+    assert [row[-3:] for row in cells[2:]] == [
+        ["6k", "0.4k", "flash 4k/0.2k, sol 2k/0.2k"],
+        ["4k", "0.4k", "flash 2k/0.2k, sol 2k/0.2k"],
+        ["8k", "0.4k", "flash 6k/0.2k, sol 2k/0.2k"],
+    ]
+
+
+def _called(model: str, *, request: int, response: int) -> TokenUsage:
+    return TokenUsage(
+        info={
+            "request": request,
+            "response": response,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "spend_usd": 0.1,
+            "model": model,
+        },
+    )
+
+
+def _journal(path: Path, *records: TokenUsage) -> None:
+    _ = path.write_bytes(b"".join(record_line(r) for r in records))
 
 
 def test_report_without_graded_trials(tmp_path: Path) -> None:
@@ -336,6 +405,8 @@ def test_report_without_graded_trials(tmp_path: Path) -> None:
         "-",
         "|",
         "-",
+        "|",
+        "?",
         "|",
         "?",
         "|",

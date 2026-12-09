@@ -1378,6 +1378,8 @@ def test_what_each_agent_spent_is_read_from_its_own_log(tmp_path: Path) -> None:
         output_tokens=30,
         cache_read_tokens=2,
         turns=2,
+        # Calls that name no model are kept, under "".
+        by_model={"": cli.ModelTokens(input_tokens=300, output_tokens=30)},
     )
     assert usage("claude", tmp_path / "claude" / "logs" / "i") == Usage(
         cost_usd=0.75,
@@ -2535,6 +2537,7 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
         turns=2,
         model="m-a",
         throttles=None,
+        by_model={"m-a": cli.ModelTokens(input_tokens=50, output_tokens=2)},
     )
     # A meter a provider left unreported makes the cache read unknown.
     _session(
@@ -2555,6 +2558,93 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
         1,
         None,
     )
+
+
+def _called(model: str, *, request: int, response: int, spend: float) -> TokenUsage:
+    """One model call as the journal records it: every meter, its model, its spend."""
+    return TokenUsage(
+        info={
+            "request": request,
+            "response": response,
+            "cache_write": 0,
+            "cache_write_1h": 0,
+            "cache_read": 0,
+            "spend_usd": spend,
+            "model": model,
+        },
+    )
+
+
+def _child(journal: Path, *records: SessionRecord) -> Path:
+    """Write a journal where sagent puts a spawned agent's: beside its spawner's."""
+    child = journal.parent / f"child-{len(list(journal.parent.iterdir()))}"
+    child.mkdir()
+    _ = (child / "session.jsonl").write_bytes(b"".join(record_line(r) for r in records))
+    return child / "session.jsonl"
+
+
+def test_sagent_tokens_count_every_journal_the_session_spawned_by_model(
+    tmp_path: Path,
+) -> None:
+    """A child's calls are in its own journal; its spawner holds only their price."""
+    _session(
+        tmp_path,
+        "i",
+        _called("a", request=100, response=10, spend=1.0),
+        # Two children's spend, charged to the driver: a price, never a token.
+        TokenUsage(info={"spend_usd": 2.0, "agent": "w1"}),
+        TokenUsage(info={"spend_usd": 3.0, "agent": "w2"}),
+    )
+    driver = tmp_path / "sagent" / "logs" / "i" / "session.jsonl"
+    first = _child(driver, _called("b", request=200, response=20, spend=2.0))
+    # A grandchild sits beside its own spawner's journal, one folder deeper.
+    _ = _child(first, _called("a", request=1, response=1, spend=0.5))
+    _ = _child(driver, _called("b", request=300, response=30, spend=2.5))
+
+    found = usage("sagent", tmp_path / "sagent" / "logs" / "i")
+
+    assert found == Usage(
+        cost_usd=6.0,
+        input_tokens=601,
+        output_tokens=61,
+        cache_read_tokens=0,
+        turns=4,
+        model="a",
+        by_model={
+            "a": cli.ModelTokens(input_tokens=101, output_tokens=11),
+            "b": cli.ModelTokens(input_tokens=500, output_tokens=50),
+        },
+    )
+
+
+def test_a_child_call_with_a_meter_unsaid_leaves_its_model_and_the_total_unknown(
+    tmp_path: Path,
+) -> None:
+    _session(tmp_path, "i", _called("a", request=100, response=10, spend=1.0))
+    driver = tmp_path / "sagent" / "logs" / "i" / "session.jsonl"
+    _ = _child(
+        driver,
+        TokenUsage(
+            info={
+                "request": 5,
+                "response": 1,
+                "cache_write": 0,
+                "cache_read": 0,
+                "unreported": ["cache_write_1h"],
+                "spend_usd": 0.1,
+                "model": "b",
+            },
+        ),
+    )
+
+    found = usage("sagent", tmp_path / "sagent" / "logs" / "i")
+
+    assert found is not None
+    assert (found.input_tokens, found.output_tokens) == (None, 11)
+    assert found.by_model == {
+        "a": cli.ModelTokens(input_tokens=100, output_tokens=10),
+        "b": cli.ModelTokens(input_tokens=None, output_tokens=1),
+    }
 
 
 def test_a_meter_the_provider_left_unreported_leaves_its_total_unknown(
@@ -2585,6 +2675,7 @@ def test_a_meter_the_provider_left_unreported_leaves_its_total_unknown(
         cache_read_tokens=0,
         turns=1,
         model="gpt-6.2-sol",
+        by_model={"gpt-6.2-sol": cli.ModelTokens(input_tokens=None, output_tokens=260)},
     )
 
 

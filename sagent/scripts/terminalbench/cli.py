@@ -56,7 +56,7 @@ import logging
 import sys
 
 from sagent.lib.userdirs import cache_dir
-from sagent.scripts.swebench.cli import Usage, usage
+from sagent.scripts.swebench.cli import ModelTokens, Usage, usage
 from sagent.scripts.terminalbench import agents
 from sagent.scripts.terminalbench.image import build, image_files
 from sagent.scripts.terminalbench.pod import Host
@@ -237,6 +237,7 @@ def report(out: Path, *, agent: str, per_trial: bool = False) -> str:
         "$/trial",
         "in/trial",
         "out/trial",
+        "in/out by model",
     ]
     rows = [head, _row(out.name, entries)]
     rows += [_row(e.name, [e]) for e in entries] if per_trial else []
@@ -263,10 +264,21 @@ def _row(name: str, entries: Sequence[_Entry]) -> list[str]:
     """Return a row of per-trial means over ``entries``."""
     n = len(entries)
     if not n:
-        return [name, "-", "0", "-", "-", "?", "?", "?"]
+        return [name, "-", "0", "-", "-", "?", "?", "?", "?"]
     known = [e.spent for e in entries if e.spent is not None]
     costs = [u.cost_usd for u in known if u.cost_usd is not None]
     reward = sum(e.reward for e in entries)
+    # Each model's mean is over the trials whose usage is known, as the totals' are.
+    by_model = [
+        f"{m or '?'} {_tokens(ins, 0)}/{_tokens(outs, 1)}"
+        for m in sorted({m for u in known for m in u.by_model})
+        for ins, outs in [
+            (
+                _mean([_model(u, m).input_tokens for u in known]),
+                _mean([_model(u, m).output_tokens for u in known]),
+            ),
+        ]
+    ]
     return [
         name,
         f"{reward:g}",
@@ -276,7 +288,13 @@ def _row(name: str, entries: Sequence[_Entry]) -> list[str]:
         f"${sum(costs) / n:.3f}" if len(costs) == n else "?",
         _tokens(_mean([u.input_tokens for u in known]), 0),
         _tokens(_mean([u.output_tokens for u in known]), 1),
+        ", ".join(by_model) or "?",
     ]
+
+
+def _model(spent: Usage, model: str) -> ModelTokens:
+    """Return ``model``'s tokens in ``spent``: none at all when it made no call there."""
+    return spent.by_model.get(model, ModelTokens(input_tokens=0, output_tokens=0))
 
 
 def _mean(counts: Sequence[int | None]) -> float | None:
