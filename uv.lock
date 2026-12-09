@@ -4393,7 +4393,7 @@ dev = [
     { name = "rekursiv-ai-typings" },
     { name = "ruamel-yaml" },
     { name = "ruff" },
-    { name = "sagent", extra = ["keyring", "selfhosted", "terminalbench"] },
+    { name = "sagent", extra = ["selfhosted", "terminalbench"] },
     { name = "tqdm" },
     { name = "ty" },
 ]
@@ -4416,7 +4416,7 @@ pre-commit = [
     { name = "rekursiv-ai-typings" },
     { name = "ruamel-yaml" },
     { name = "ruff" },
-    { name = "sagent", extra = ["keyring", "selfhosted", "terminalbench"] },
+    { name = "sagent", extra = ["selfhosted", "terminalbench"] },
     { name = "ty" },
 ]
 test = [
@@ -4432,7 +4432,7 @@ typecheck = [
     { name = "basedpyright" },
     { name = "pyrefly" },
     { name = "rekursiv-ai-typings" },
-    { name = "sagent", extra = ["keyring", "terminalbench"] },
+    { name = "sagent", extra = ["terminalbench"] },
     { name = "ty" },
 ]
 
@@ -4520,7 +4520,7 @@ dev = [
     { name = "ruamel-yaml", specifier = ">=0.18.6" },
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "sagent", extras = ["selfhosted"] },
-    { name = "sagent", extras = ["keyring", "terminalbench"] },
+    { name = "sagent", extras = ["terminalbench"] },
     { name = "tqdm", specifier = ">=4.70.1" },
     { name = "ty", specifier = ">=1.2.0" },
 ]
@@ -4544,7 +4544,7 @@ pre-commit = [
     { name = "ruamel-yaml", specifier = ">=0.18.6" },
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "sagent", extras = ["selfhosted"] },
-    { name = "sagent", extras = ["keyring", "terminalbench"] },
+    { name = "sagent", extras = ["terminalbench"] },
     { name = "ty", specifier = ">=1.2.0" },
 ]
 test = [
@@ -4560,7 +4560,7 @@ typecheck = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
-    { name = "sagent", extras = ["keyring", "terminalbench"] },
+    { name = "sagent", extras = ["terminalbench"] },
     { name = "ty", specifier = ">=1.2.0" },
 ]
 

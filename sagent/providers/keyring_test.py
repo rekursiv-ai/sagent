@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, override
 
+import sys
 import threading
 
 import pytest
@@ -147,7 +148,13 @@ def test_only_the_platform_native_keyring_is_used(
     """Python's keyring would otherwise pick any backend, plaintext ones included."""
     loaded: list[str] = []
     monkeypatch.setattr(keyring, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr("keyring.core.load_keyring", loaded.append)
+    # Stands in for the optional extra, installed or not.
+    monkeypatch.setitem(sys.modules, "keyring", SimpleNamespace())
+    monkeypatch.setitem(
+        sys.modules,
+        "keyring.core",
+        SimpleNamespace(load_keyring=loaded.append),
+    )
     keyring._native()
     assert loaded == [backend]
 

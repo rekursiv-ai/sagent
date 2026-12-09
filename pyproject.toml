@@ -104,7 +104,7 @@ typecheck = [
     "pyrefly>=1.4.0",
     "ty>=1.2.0",
     "rekursiv-ai-typings>=0.1.11",
-    "sagent[keyring,terminalbench]",
+    "sagent[terminalbench]",
 ]
 "pre-commit" = [
     "pre-commit>=4.7.0",
