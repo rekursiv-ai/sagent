@@ -4297,7 +4297,6 @@ dependencies = [
     { name = "cachetools" },
     { name = "cryptography" },
     { name = "httpx2" },
-    { name = "keyring" },
     { name = "markdown-it-py" },
     { name = "mcp" },
     { name = "pillow" },
@@ -4361,6 +4360,9 @@ selfhosted = [
     { name = "torchvision" },
     { name = "transformers" },
 ]
+keyring = [
+    { name = "keyring" },
+]
 terminalbench = [
     { name = "harbor" },
 ]
@@ -4391,7 +4393,7 @@ dev = [
     { name = "rekursiv-ai-typings" },
     { name = "ruamel-yaml" },
     { name = "ruff" },
-    { name = "sagent", extra = ["selfhosted", "terminalbench"] },
+    { name = "sagent", extra = ["keyring", "selfhosted", "terminalbench"] },
     { name = "tqdm" },
     { name = "ty" },
 ]
@@ -4414,7 +4416,7 @@ pre-commit = [
     { name = "rekursiv-ai-typings" },
     { name = "ruamel-yaml" },
     { name = "ruff" },
-    { name = "sagent", extra = ["selfhosted", "terminalbench"] },
+    { name = "sagent", extra = ["keyring", "selfhosted", "terminalbench"] },
     { name = "ty" },
 ]
 test = [
@@ -4430,7 +4432,7 @@ typecheck = [
     { name = "basedpyright" },
     { name = "pyrefly" },
     { name = "rekursiv-ai-typings" },
-    { name = "sagent", extra = ["terminalbench"] },
+    { name = "sagent", extra = ["keyring", "terminalbench"] },
     { name = "ty" },
 ]
 
@@ -4445,7 +4447,7 @@ requires-dist = [
     { name = "harbor", marker = "extra == 'terminalbench'", specifier = ">=0.27" },
     { name = "httpx2", specifier = ">=2.16.0" },
     { name = "kernels", marker = "extra == 'selfhosted'", specifier = ">=0.18.0" },
-    { name = "keyring", specifier = ">=25.7.0" },
+    { name = "keyring", marker = "extra == 'keyring'", specifier = ">=25.7.0" },
     { name = "markdown-it-py", specifier = ">=4.2" },
     { name = "mcp", specifier = ">=2.3.0" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform == 'linux' and extra == 'selfhosted'", specifier = ">=9.19.0.56" },
@@ -4489,7 +4491,7 @@ requires-dist = [
     { name = "wesearch", git = "https://github.com/rekursiv-ai/wesearch?branch=main" },
     { name = "wrapt", specifier = ">=2.5.2" },
 ]
-provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "selfhosted", "terminalbench"]
+provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "keyring", "selfhosted", "terminalbench"]
 
 [package.metadata.requires-dev]
 debug = [
@@ -4518,7 +4520,7 @@ dev = [
     { name = "ruamel-yaml", specifier = ">=0.18.6" },
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "sagent", extras = ["selfhosted"] },
-    { name = "sagent", extras = ["terminalbench"] },
+    { name = "sagent", extras = ["keyring", "terminalbench"] },
     { name = "tqdm", specifier = ">=4.70.1" },
     { name = "ty", specifier = ">=1.2.0" },
 ]
@@ -4542,7 +4544,7 @@ pre-commit = [
     { name = "ruamel-yaml", specifier = ">=0.18.6" },
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "sagent", extras = ["selfhosted"] },
-    { name = "sagent", extras = ["terminalbench"] },
+    { name = "sagent", extras = ["keyring", "terminalbench"] },
     { name = "ty", specifier = ">=1.2.0" },
 ]
 test = [
@@ -4558,7 +4560,7 @@ typecheck = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "pyrefly", specifier = ">=1.4.0" },
     { name = "rekursiv-ai-typings", git = "https://github.com/rekursiv-ai/typings?branch=main" },
-    { name = "sagent", extras = ["terminalbench"] },
+    { name = "sagent", extras = ["keyring", "terminalbench"] },
     { name = "ty", specifier = ">=1.2.0" },
 ]
 
