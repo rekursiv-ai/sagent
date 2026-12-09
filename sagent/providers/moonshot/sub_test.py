@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from functools import partial
 from typing import TYPE_CHECKING, override
+from unittest.mock import AsyncMock
 
 import stat
 
@@ -105,6 +106,17 @@ async def test_login_saves_the_key_the_account_signs_in_with(
 
 
 @pytest.mark.asyncio
+async def test_the_key_is_asked_for_as_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A key shown as typed lands in the scrollback and any recording of it."""
+    asked = AsyncMock(return_value="sk-a")
+    monkeypatch.setattr(sub, "read_login_input", asked)
+    await KimiCode(account="a").login()
+    asked.assert_awaited_once_with("Kimi Code API key: ", secret=True)
+
+
+@pytest.mark.asyncio
 async def test_the_environment_key_wins_over_a_saved_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -117,7 +129,7 @@ async def test_the_environment_key_wins_over_a_saved_one(
 async def test_an_empty_paste_saves_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("KIMI_CODE_API_KEY")
     monkeypatch.setattr(sub, "read_login_input", partial(_reply, "  \n"))
-    with pytest.raises(AuthError, match=r"No Kimi Code API key was pasted\."):
+    with pytest.raises(AuthError, match=r"^No Kimi Code API key was pasted\.$"):
         await KimiCode().login()
     assert not (config_dir() / "rekursiv-ai" / "secrets" / "kimi-code.json").exists()
     with pytest.raises(AuthError, match=r"^KIMI_CODE_API_KEY is not set\.$"):
@@ -128,13 +140,14 @@ async def test_an_empty_paste_saves_nothing(monkeypatch: pytest.MonkeyPatch) -> 
 async def test_each_saved_account_is_offered_beside_the_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-a"))
-    await KimiCode(account="a").login()
     monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-b"))
     await KimiCode(account="b").login()
+    monkeypatch.setattr(sub, "read_login_input", partial(_reply, "sk-a"))
+    await KimiCode(account="a").login()
     assert isinstance(KimiCode(), HasLogins)
     assert isinstance(KimiCode(), HasLogin)
-    assert KimiCode().logins.accounts() == ("a", "b")
+    # In the order added, not sorted.
+    assert KimiCode().logins.accounts() == ("b", "a")
 
 
 @pytest.mark.asyncio
@@ -250,8 +263,8 @@ class _Served(SharedResources):
         await self._client.aclose()
 
 
-async def _reply(typed: str, prompt: str) -> str:
-    del prompt
+async def _reply(typed: str, prompt: str, *, secret: bool) -> str:
+    del prompt, secret
     return typed
 
 

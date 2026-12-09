@@ -25,9 +25,10 @@ Typical usage example:
 
 from __future__ import annotations
 
+from concurrent.futures import Future, InvalidStateError
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, TextIO
 from urllib.parse import parse_qs, urlparse
 
 import asyncio
@@ -37,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 
@@ -637,10 +639,45 @@ def pasted_code(pasted: str, *, state: str) -> str:
     return codes[0]
 
 
-async def read_login_input(prompt: str) -> str:
-    """Read a sign-in line, releasing the terminal when cancelled."""
-    session: PromptSession[str] = PromptSession()
-    return await session.prompt_async(prompt)
+async def read_login_input(prompt: str, *, secret: bool = False) -> str:
+    """Read a sign-in line, releasing the terminal when cancelled.
+
+    At a terminal the line is edited at ``prompt``. Off one, as under cron, in
+    CI or piped by an agent, it is read from standard input and never echoed:
+    only ``prompt`` is written, to standard error.
+
+    Args:
+      prompt: What is asked, as ``Code: ``.
+      secret: Hide what is typed at a terminal, as for an API key.
+
+    Returns:
+      line: The line, without its line end.
+
+    Raises:
+      EOFError: Standard input ended before a line; off a terminal, it says
+        what was expected there.
+      OSError: Standard input could not be read.
+      ValueError: Standard input held no text, or was closed.
+
+    """
+    if sys.stdin.isatty():
+        session: PromptSession[str] = PromptSession(is_password=secret)
+        return await session.prompt_async(prompt)
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    read = Future[str]()
+    # A daemon: a reader still blocked when the caller gives up must not hold the
+    # process open at exit, as ``asyncio.to_thread``'s pool would.
+    threading.Thread(target=_read_line, args=(sys.stdin, read), daemon=True).start()
+    line = await asyncio.wrap_future(read)
+    if not line:
+        # Ends the prompt's line, so the error is not read as its answer.
+        sys.stderr.write("\n")
+        raise EOFError(
+            f"Standard input closed before a line answered {prompt.strip()!r}; "
+            "pipe that line to sagent's standard input.",
+        )
+    return line.removesuffix("\n")
 
 
 async def read_pasted_code(
@@ -683,6 +720,16 @@ async def read_pasted_code(
         " to, though it fails to load:\n",
     )
     return pasted_code(await read_login_input("Address: "), state=state)
+
+
+def _read_line(stdin: TextIO, read: Future[str]) -> None:
+    """Settle ``read`` with ``stdin``'s next line; one given up on stays cancelled."""
+    with suppress(InvalidStateError):
+        try:
+            read.set_result(stdin.readline())
+        # Undecodable bytes raise ``UnicodeDecodeError``, a ``ValueError``.
+        except (OSError, ValueError) as e:
+            read.set_exception(e)
 
 
 def _open(path: Path) -> int:
