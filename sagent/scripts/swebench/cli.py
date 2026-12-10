@@ -17,7 +17,9 @@ where that is safe.
           again after --hold-sec, its log set aside. Each agent runs niced, in
           a sandbox where the mirrors, the other checkouts, the experiment's
           directory, and each --hide path are empty, but for its own
-          checkout and log.
+          checkout and log; /tmp is its own, the runner's python and the
+          interpreter it is made from are read-only, so no agent installs
+          into them, and its user installs go where its task ends them.
   solve:  as run, but grade nothing; a later run grades what was solved.
   report: per agent, tasks resolved of tasks graded, and what they cost. An
           empty patch is graded unresolved.
@@ -78,6 +80,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -1367,10 +1370,15 @@ def _attempt(
     _set_aside(log)
     log.mkdir(parents=True)
     checkout = _checkout(task, mirror=mirrors.get(task.repo, run), work=work, run=run)
+    installs = checkout.with_name(f"{checkout.name}.installs")
+    shutil.rmtree(installs, ignore_errors=True)
+    # What an earlier attempt left unremovable stays; this run is all it holds else.
+    installs.mkdir(exist_ok=True)
     argv = _confined(
         command(agent, task, log=log, model=model, effort=effort),
         hide=hide,
         own=(checkout, log),
+        installs=installs,
     )
     stdin = prompt(task) if agent.startswith("sagent") else ""
     try:
@@ -1380,6 +1388,7 @@ def _attempt(
         patch = _patch(checkout, log=log, run=run)
     finally:
         shutil.rmtree(checkout, ignore_errors=True)
+        shutil.rmtree(installs, ignore_errors=True)
     return code, wall_sec, patch
 
 
@@ -1395,15 +1404,27 @@ def _set_aside(log: Path) -> None:
     _ = log.rename(aside)
 
 
+# The runner's own python is first on the agent's PATH (uv run puts it there), so an
+# agent's ``pip install`` landed in the runner's environment, and every later task
+# imported it. Now it and its base interpreter are read-only, a user install goes to
+# ``installs``, and the temp dir is the task's own: no install outlives its task.
 def _confined(
     argv: Sequence[str],
     *,
     hide: Sequence[Path],
     own: Sequence[Path],
+    installs: Path,
 ) -> list[str]:
     """Return ``argv`` niced, seeing each of ``hide`` empty but for the paths it ``own``s."""
+    # The interpreter the venv is made from takes a ``--system`` install as gladly.
+    pythons = dict.fromkeys(Path(p).resolve() for p in (sys.prefix, sys.base_prefix))
+    frozen = [w for p in pythons for w in ("--ro-bind", str(p), str(p))]
     hidden = [w for p in hide for w in ("--tmpfs", str(p.resolve()))]
-    kept = [w for p in own for w in ("--bind", str(p.resolve()), str(p.resolve()))]
+    kept = [
+        w
+        for p in (*own, installs)
+        for w in ("--bind", str(p.resolve()), str(p.resolve()))
+    ]
     return [
         "nice",
         "-n",
@@ -1419,8 +1440,17 @@ def _confined(
         "/",
         "--proc",
         "/proc",
+        "--tmpfs",
+        tempfile.gettempdir(),
         *hidden,
+        *frozen,
         *kept,
+        "--setenv",
+        "PYTHONUSERBASE",
+        str(installs.resolve()),
+        "--setenv",
+        "PIP_CACHE_DIR",
+        str(installs.resolve() / "pip-cache"),
         "--chdir",
         str(own[0].resolve()),
         "--",
