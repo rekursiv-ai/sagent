@@ -123,7 +123,8 @@ def sagent(config: SagentConfig, *, venv: Path) -> Agent:
 
     Returns:
       agent: ``sagent`` with its journal at ``/logs/agent/session.jsonl`` and
-        its events in ``stdout.txt``, as the Harbor ``sagent-native`` arm ran it.
+        its events in ``stdout.txt``, as the Harbor ``sagent-native`` arm ran it:
+        ``SSL_CERT_FILE`` names the venv's certifi bundle when it has one.
 
     """
     tools = config.tools or tuple(
@@ -140,10 +141,16 @@ def sagent(config: SagentConfig, *, venv: Path) -> Agent:
     ]
     python = Path(_pyvenv(venv)["home"]).parent
     vendors = [config.model.partition("/")[0], *config.keys]
+    # `sagent` trusts only the system's CA bundle, which slim images (oven/bun) lack;
+    # the Harbor arm pointed it at certifi's, as here.
+    bundle = next(venv.glob("lib/python*/site-packages/certifi/cacert.pem"), None)
     return Agent(
         name="sagent",
         run=f"exec {shlex.join(argv)}",
-        env={name: key for v in vendors for name, key in api_key(v).items()},
+        env={
+            **{name: key for v in vendors for name, key in api_key(v).items()},
+            **({"SSL_CERT_FILE": str(bundle)} if bundle is not None else {}),
+        },
         binds=(
             Bind(source=venv, target=str(venv)),
             Bind(source=python, target=str(python)),

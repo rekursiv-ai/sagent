@@ -146,6 +146,24 @@ def test_sagent_takes_named_tools_and_no_effort(
     assert list(agent.env) == ["DEEPSEEK_API_KEY"]
 
 
+def test_sagent_trusts_the_venvs_certifi_bundle(
+    tmp_path: Path,
+    deepseek_key: str,
+) -> None:
+    venv = tmp_path / "venv"
+    bundle = venv / "lib" / "python3.14" / "site-packages" / "certifi" / "cacert.pem"
+    bundle.parent.mkdir(parents=True)
+    _ = bundle.write_text("certs\n")
+    _ = (venv / "pyvenv.cfg").write_text("home = /py/bin\n")
+    # An image without a CA bundle (oven/bun) still reaches the provider over TLS,
+    # as the Harbor adapter's run_script made sure.
+    agent = sagent(SagentConfig(model="deepseek/x", tools=("Bash",)), venv=venv)
+    assert dict(agent.env) == {
+        "DEEPSEEK_API_KEY": deepseek_key,
+        "SSL_CERT_FILE": str(bundle),
+    }
+
+
 def test_sagent_gets_the_keys_of_the_vendors_it_lists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
