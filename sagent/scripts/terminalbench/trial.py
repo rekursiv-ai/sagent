@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from sagent.scripts.terminalbench.task import Task
 
 
-__all__ = ["Grade", "Solve", "grade", "graded", "solve", "solved"]
+__all__ = ["Grade", "Solve", "grade", "graded", "pods", "solve", "solved"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -115,7 +115,7 @@ def solve(
     with running(
         services,
         host=host,
-        scratch=_scratch(trial) / "pod",
+        scratch=pods(trial)[0],
         network=task.agent_network,
     ) as pod:
         if task.healthcheck is not None:
@@ -201,7 +201,7 @@ def grade(task: Task, *, trial: Path, host: Host) -> Grade:
     with running(
         [(service, spec)],
         host=host,
-        scratch=trial / "grade" / "pod",
+        scratch=pods(trial)[1],
         network=task.verifier_network,
     ) as pod:
         for artifact in _declared(task):
@@ -252,68 +252,9 @@ def graded(trial: Path) -> Grade | None:
     return json_loads(path.read_bytes().decode(), Grade) if path.exists() else None
 
 
-def _solving(
-    task: Task,
-    service: Service,
-    *,
-    made: Agent,
-    trial: Path,
-    host: Host,
-) -> Spec:
-    """Return a service's sandbox for the solve; ``main`` gets the agent's and its logs."""
-    if service.name != "main":
-        return _spec(task, service, work=trial / "services" / service.name, host=host)
-    logs = (
-        Bind(source=trial / "logs" / "agent", target="/logs/agent", writable=True),
-        Bind(
-            source=trial / "logs" / "artifacts",
-            target="/logs/artifacts",
-            writable=True,
-        ),
-    )
-    return _spec(
-        task,
-        service,
-        work=trial / "overlay",
-        host=host,
-        layers=made.layers,
-        binds=(*logs, *made.binds),
-    )
-
-
-def _spec(
-    task: Task,
-    service: Service,
-    *,
-    work: Path,
-    host: Host,
-    image: str = "",
-    layers: tuple[Path, ...] = (),
-    binds: tuple[Bind, ...] = (),
-) -> Spec:
-    """Return ``service``'s sandbox over its image, or the one ``image`` names."""
-    squashfs, kept = image_files(task, image or service.name, root=host.images)
-    found = config(kept)
-    return Spec(
-        name=service.name,
-        layers=layers,
-        images=(squashfs,),
-        upper=work / "upper",
-        work=work / "work",
-        # Docker runs the entrypoint with the command, the service's or the image's.
-        argv=(*found.entrypoint, *(service.command or found.cmd)),
-        workdir=service.workdir or found.workdir,
-        env={**found.env, **service.env},
-        binds=binds,
-        cpus=service.cpus,
-    )
-
-
-# Bash runs a script that lacks a ``#!`` line as bash; sh would run it as sh.
-def _shell(script: str) -> tuple[str, ...]:
-    """Return argv running ``script`` in bash, as Harbor's ``exec`` does, else in sh."""
-    choose = 'command -v bash >/dev/null && exec bash -c "$1"; exec sh -c "$1"'
-    return ("/bin/sh", "-c", choose, "sh", script)
+def pods(trial: Path) -> tuple[Path, Path]:
+    """Return the directories of the trial's two pods: the solve's, then the grade's."""
+    return trial / "scratch" / "pod", trial / "grade" / "pod"
 
 
 def _scratch(trial: Path) -> Path:
@@ -382,3 +323,67 @@ def _rewards(verifier: Path) -> tuple[dict[str, float], str]:
     if not all(math.isfinite(v) for v in found.values()):
         return {}, "non-finite reward"
     return found, ""
+
+
+def _solving(
+    task: Task,
+    service: Service,
+    *,
+    made: Agent,
+    trial: Path,
+    host: Host,
+) -> Spec:
+    """Return a service's sandbox for the solve; ``main`` gets the agent's and its logs."""
+    if service.name != "main":
+        return _spec(task, service, work=trial / "services" / service.name, host=host)
+    logs = (
+        Bind(source=trial / "logs" / "agent", target="/logs/agent", writable=True),
+        Bind(
+            source=trial / "logs" / "artifacts",
+            target="/logs/artifacts",
+            writable=True,
+        ),
+    )
+    return _spec(
+        task,
+        service,
+        work=trial / "overlay",
+        host=host,
+        layers=made.layers,
+        binds=(*logs, *made.binds),
+    )
+
+
+def _spec(
+    task: Task,
+    service: Service,
+    *,
+    work: Path,
+    host: Host,
+    image: str = "",
+    layers: tuple[Path, ...] = (),
+    binds: tuple[Bind, ...] = (),
+) -> Spec:
+    """Return ``service``'s sandbox over its image, or the one ``image`` names."""
+    squashfs, kept = image_files(task, image or service.name, root=host.images)
+    found = config(kept)
+    return Spec(
+        name=service.name,
+        layers=layers,
+        images=(squashfs,),
+        upper=work / "upper",
+        work=work / "work",
+        # Docker runs the entrypoint with the command, the service's or the image's.
+        argv=(*found.entrypoint, *(service.command or found.cmd)),
+        workdir=service.workdir or found.workdir,
+        env={**found.env, **service.env},
+        binds=binds,
+        cpus=service.cpus,
+    )
+
+
+# Bash runs a script that lacks a ``#!`` line as bash; sh would run it as sh.
+def _shell(script: str) -> tuple[str, ...]:
+    """Return argv running ``script`` in bash, as Harbor's ``exec`` does, else in sh."""
+    choose = 'command -v bash >/dev/null && exec bash -c "$1"; exec sh -c "$1"'
+    return ("/bin/sh", "-c", choose, "sh", script)

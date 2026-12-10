@@ -4,17 +4,29 @@ A service starts once every service it names in ``depends_on`` has reached its
 condition: started, healthy, or exited 0. Once all have started, each service
 with a healthcheck must pass it. Commands then run in any service by joining
 it, and leaving the pod kills every service, and the pod, whatever ran.
+
+The pod and each service run in a session of their own, so they outlive a
+runner that dies without leaving the pod. Two things reap them. While the
+runner lives, ``Live`` knows every pod it started, so a signal handler can tear
+them all down the way leaving does. Should the runner be killed outright, the
+pod's ``sessions.json`` names it and its sessions; the next runner's ``reap``
+kills what it left.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
+import os
+import signal
+import threading
 import time
+
+from treekle import json_dumps, json_loads
 
 from sagent.scripts.terminalbench.process import Exit, Process, Runner, Spawner, spawn
 from sagent.scripts.terminalbench.sandbox import (
@@ -33,7 +45,39 @@ if TYPE_CHECKING:
     from sagent.scripts.terminalbench.task import Condition, Healthcheck, Service
 
 
-__all__ = ["Host", "Pod", "running"]
+__all__ = ["Host", "Live", "Pod", "reap", "running", "started_at"]
+
+
+@dataclass(slots=True, kw_only=True)
+class Live:
+    """The pods a runner has up, so a signal can take them all down."""
+
+    pods: dict[Path, Pod] = field(default_factory=dict[Path, "Pod"])
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def add(self, pod: Pod) -> None:
+        """Count ``pod`` as up until ``discard`` or ``down_all``."""
+        with self.lock:
+            self.pods[pod.scratch] = pod
+
+    def discard(self, pod: Pod) -> None:
+        """Count ``pod`` as down."""
+        with self.lock:
+            _ = self.pods.pop(pod.scratch, None)
+
+    def down_all(self) -> list[Path]:
+        """Tear down every pod still up, as leaving it does.
+
+        Returns:
+          scratches: The directories of the pods taken down.
+
+        """
+        with self.lock:
+            pods = list(self.pods.values())
+            self.pods.clear()
+        for pod in pods:
+            pod.down()
+        return [pod.scratch for pod in pods]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -48,6 +92,8 @@ class Host:
     clock: Callable[[], float] = time.monotonic
     start_sec: float = 120.0
     """How long a service's sandbox, or the pod, may take to be built."""
+
+    live: Live = field(default_factory=Live)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -64,7 +110,31 @@ class Pod:
     """A trial's running services."""
 
     host: Host
+    scratch: Path
+    """The pod's directory; its ``sessions.json`` names what runs while it is up."""
+
+    holder: Process
+    """The pod's own namespaces."""
+
     started: dict[str, _Started] = field(default_factory=dict[str, "_Started"])
+
+    def down(self) -> None:
+        """Kill every service, then the pod, and forget its sessions; again does nothing."""
+        for one in reversed(self.started.values()):
+            one.process.kill()
+        self.holder.kill()
+        (self.scratch / "sessions.json").unlink(missing_ok=True)
+
+    def recorded(self) -> None:
+        """Write which runner owns the pod and its sessions, for a later ``reap``."""
+        owner = [os.getpid(), started_at(os.getpid()) or 0]
+        sessions = [self.holder.pid, *(s.process.pid for s in self.started.values())]
+        record = self.scratch / "sessions.json"
+        partial = record.with_name(f"{record.name}.partial")
+        _ = partial.write_bytes(
+            json_dumps(_Record(owner=owner, sessions=sessions)).encode(),
+        )
+        _ = partial.replace(record)
 
     def exec(
         self,
@@ -235,8 +305,10 @@ def running(
     scratch.mkdir(parents=True, exist_ok=True)
     names = [s.name for s, _ in services]
     holder = host.spawn(pod_command(network=network, names=names, scratch=scratch))
-    pod = Pod(host=host)
+    pod = Pod(host=host, scratch=scratch, holder=holder)
+    host.live.add(pod)
     try:
+        pod.recorded()
         _waited(
             scratch / "pid",
             holder,
@@ -248,6 +320,7 @@ def running(
             for after, condition in service.after.items():
                 _reached(pod, after, condition, services=services)
             pod.started[service.name] = _start(spec, pod=scratch, host=host)
+            pod.recorded()
         for service, _ in services:
             if service.healthcheck is not None:
                 pod.healthy(
@@ -257,9 +330,61 @@ def running(
                 )
         yield pod
     finally:
-        for one in reversed(pod.started.values()):
-            one.process.kill()
-        holder.kill()
+        host.live.discard(pod)
+        pod.down()
+
+
+def reap(scratch: Path) -> bool:
+    """Kill the sessions of a pod whose runner died without leaving it.
+
+    Args:
+      scratch: A pod's directory.
+
+    Returns:
+      reaped: Whether the pod's record named a dead runner; its sessions that
+        still run, and whose command lines name ``scratch``, were killed and
+        the record removed. A pod whose runner lives is left alone.
+
+    """
+    record = scratch / "sessions.json"
+    if not record.exists():
+        return False
+    found = json_loads(record.read_bytes().decode(), _Record)
+    pid, start = found["owner"]
+    if started_at(pid) == start:
+        return False
+    for session in found["sessions"]:
+        # A pid reused since then belongs to a process that does not name the pod.
+        with suppress(OSError):
+            if os.fsencode(scratch) in Path(f"/proc/{session}/cmdline").read_bytes():
+                os.killpg(session, signal.SIGKILL)
+    record.unlink()
+    return True
+
+
+def started_at(pid: int) -> int | None:
+    """Return when ``pid`` started; a pid and its start name one process, reused or not.
+
+    Args:
+      pid: Any process.
+
+    Returns:
+      ticks: Its start, in clock ticks since boot; ``None`` when it is gone.
+
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    # Field 22, counted after the command name, which may hold spaces and parentheses.
+    return int(stat.rpartition(b")")[2].split()[19])
+
+
+class _Record(TypedDict):
+    owner: list[int]
+    """The runner's pid and its ``started_at``."""
+
+    sessions: list[int]
 
 
 def _start(spec: Spec, *, pod: Path, host: Host) -> _Started:

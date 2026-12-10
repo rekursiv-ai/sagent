@@ -6,7 +6,9 @@ user-namespace sandboxes over them (``sandbox`` says how; the host needs
 newuidmap, a subuid range and pasta). The agent is root in the task's image
 with the task's network; the verifier runs as Harbor's separate-verifier mode
 runs it. Rerunning a command resumes it: a solved or graded trial is not run
-again.
+again. SIGTERM or SIGINT takes every sandbox down before the runner exits; the
+sandboxes of a runner killed outright are reaped by the next run over the same
+experiment.
 
 Usage, to benchmark a sagent setup:
   1. Write the setup as TOML; ``swarm.toml`` beside this file is a sample.
@@ -46,6 +48,7 @@ Examples:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -53,21 +56,23 @@ from typing import TYPE_CHECKING, Protocol, cast
 
 import argparse
 import logging
+import os
+import signal
 import sys
 
 from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench.cli import ModelTokens, Usage, usage
 from sagent.scripts.terminalbench import agents
 from sagent.scripts.terminalbench.image import build, image_files
-from sagent.scripts.terminalbench.pod import Host
+from sagent.scripts.terminalbench.pod import Host, Live, reap
 from sagent.scripts.terminalbench.process import Command, run
 from sagent.scripts.terminalbench.sandbox import check_host
 from sagent.scripts.terminalbench.task import tasks
-from sagent.scripts.terminalbench.trial import grade, graded, solve, solved
+from sagent.scripts.terminalbench.trial import grade, graded, pods, solve, solved
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Generator, Sequence
 
     from sagent.scripts.terminalbench.agents import Agent
     from sagent.scripts.terminalbench.process import Runner
@@ -133,15 +138,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     trials = [out / t.name / str(i) for t in chosen for i in range(flags.trials)]
     if flags.command != "report":
         check_host()
-    if flags.command in {"run", "solve"}:
-        # The reference solution gets its task's own time, as Harbor's oracle does.
-        cap_sec = float("inf") if flags.agent == "oracle" else flags.agent_timeout_sec
-        solving = partial(_solve, agent=_agent(flags), host=host, cap_sec=cap_sec)
-        with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
-            _ = list(pool.map(solving, picked, trials))
-    if flags.command in {"run", "grade"}:
-        with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
-            _ = list(pool.map(partial(_grade, host=host), picked, trials))
+        for scratch in (p for t in sorted(out.glob("*/*")) for p in pods(t)):
+            if reap(scratch):
+                logger.info(
+                    "reaped %s, left by a runner that was killed",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+                    scratch,
+                )
+    with _stopping(host.live):
+        if flags.command in {"run", "solve"}:
+            # The reference solution gets its task's own time, as Harbor's oracle does.
+            cap_sec = (
+                float("inf") if flags.agent == "oracle" else flags.agent_timeout_sec
+            )
+            solving = partial(_solve, agent=_agent(flags), host=host, cap_sec=cap_sec)
+            with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
+                _ = list(pool.map(solving, picked, trials))
+        if flags.command in {"run", "grade"}:
+            with ThreadPoolExecutor(max_workers=flags.jobs) as pool:
+                _ = list(pool.map(partial(_grade, host=host), picked, trials))
     sys.stdout.write(
         f"{out}\n{report(out, agent=flags.agent, per_trial=flags.per_trial)}\n",
     )
@@ -361,6 +375,35 @@ def _build(task: Task, *, root: Path) -> bool:
         return False
     # pragma: no mutate end
     return True
+
+
+# A signal ends the runner at once, after the teardown: no trial may record a result
+# from a sandbox the teardown killed, as unwinding the worker threads would.
+@contextmanager
+def _stopping(live: Live) -> Generator[None]:
+    """Take every live pod down on SIGTERM or SIGINT, then exit; and on leaving."""
+
+    def stop(signum: int, frame: object) -> None:
+        del frame
+        _down(live)
+        os._exit(128 + signum)
+
+    before = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        yield
+    finally:
+        for s, handler in before.items():
+            _ = signal.signal(s, handler)
+        _down(live)
+
+
+def _down(live: Live) -> None:
+    """Take every live pod down, logging each."""
+    for scratch in live.down_all():
+        logger.info(
+            "took down %s",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+            scratch,
+        )
 
 
 def _oracle(task: Task, scratch: Path) -> Agent:

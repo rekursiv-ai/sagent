@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+import os
+import shutil
+
+from treekle import json_dumps, json_loads
 
 import pytest
 
-from sagent.scripts.terminalbench import sandbox
-from sagent.scripts.terminalbench.pod import Host, running
-from sagent.scripts.terminalbench.process import Command, Exit
+from sagent.scripts.terminalbench import (
+    pod as pod_module,
+    sandbox,
+)
+from sagent.scripts.terminalbench.pod import Host, Live, reap, running
+from sagent.scripts.terminalbench.process import Command, Exit, Started, spawn
 from sagent.scripts.terminalbench.sandbox import Spec
 from sagent.scripts.terminalbench.task import Healthcheck, Image, Service
 
@@ -19,6 +27,7 @@ class _Process:
     name: str
     events: list[str]
     code: int | None = None
+    pid: int = 0
 
     def poll(self) -> int | None:
         return self.code
@@ -58,7 +67,8 @@ class _Host:
         if name in self.exits:
             _ = (script.parent / "exit").write_text(f"{self.exits[name]}\n")
         code = -9 if name in self.killed else None
-        return _Process(name=name, events=self.events, code=code)
+        pid = 100 + sum(e.startswith("start ") for e in self.events)
+        return _Process(name=name, events=self.events, code=code, pid=pid)
 
     def run(self, command: Command) -> Exit:
         argv = list(command.argv)
@@ -372,6 +382,119 @@ def test_running_names_a_one_shot_service_killed_before_it_ended(
         ),
     ):
         pass
+
+
+def test_running_records_its_sessions_until_it_ends(tmp_path: Path) -> None:
+    fake = _Host()
+    services = _services(
+        tmp_path,
+        Service(name="db", image=Image()),
+        Service(name="main", image=Image()),
+    )
+    record = tmp_path / "pod" / "sessions.json"
+    with running(
+        services,
+        host=fake.host(tmp_path),
+        scratch=tmp_path / "pod",
+        network=False,
+    ):
+        assert json_loads(record.read_bytes().decode(), dict[str, list[int]]) == {
+            "owner": [os.getpid(), pod_module.started_at(os.getpid()) or 0],
+            "sessions": [101, 102, 103],
+        }
+    assert not record.exists()
+
+
+def test_live_downs_every_pod_through_its_own_teardown(tmp_path: Path) -> None:
+    fake = _Host()
+    live = Live()
+    host = replace(fake.host(tmp_path), live=live)
+    with running(
+        _services(tmp_path, Service(name="main", image=Image())),
+        host=host,
+        scratch=tmp_path / "pod",
+        network=False,
+    ):
+        assert live.down_all() == [tmp_path / "pod"]
+        assert fake.events[-2:] == ["kill main", "kill pod"]
+        assert not (tmp_path / "pod" / "sessions.json").exists()
+        fake.events.clear()
+    # Leaving the pod tears it down again, harmlessly, and it is no longer live.
+    assert fake.events == ["kill main", "kill pod"]
+    assert live.down_all() == []
+
+
+def _left(tmp_path: Path, scratch: Path) -> Started:
+    """Start a stand-in sandbox whose command line names ``scratch``, as a pod's does."""
+    return spawn(Command(argv=["sh", "-c", "sleep 30", str(scratch)], cwd=tmp_path))
+
+
+def _owner_gone(tmp_path: Path) -> int:
+    """Return the pid of a process that has ended."""
+    ended = spawn(Command(argv=["true"], cwd=tmp_path))
+    _ = ended.popen.wait()
+    return ended.pid
+
+
+def _record(scratch: Path, *, owner: list[int], sessions: list[int]) -> None:
+    scratch.mkdir(exist_ok=True)
+    _ = (scratch / "sessions.json").write_bytes(
+        json_dumps({"owner": owner, "sessions": sessions}).encode(),
+    )
+
+
+def test_reap_kills_what_an_ended_runner_left(tmp_path: Path) -> None:
+    scratch = tmp_path / "pod"
+    left = _left(tmp_path, scratch)
+    _record(scratch, owner=[_owner_gone(tmp_path), 1], sessions=[left.pid])
+    assert reap(scratch)
+    assert left.popen.wait(timeout=1) == -9
+    assert not (scratch / "sessions.json").exists()
+
+
+def test_reap_spares_a_live_runner_s_pod(tmp_path: Path) -> None:
+    scratch = tmp_path / "pod"
+    left = _left(tmp_path, scratch)
+    me = [os.getpid(), pod_module.started_at(os.getpid()) or 0]
+    _record(scratch, owner=me, sessions=[left.pid])
+    try:
+        assert not reap(scratch)
+        assert left.poll() is None
+        assert (scratch / "sessions.json").exists()
+    finally:
+        left.kill()
+
+
+def test_reap_spares_a_pid_now_held_by_another_process(tmp_path: Path) -> None:
+    scratch = tmp_path / "pod"
+    stranger = _left(tmp_path, tmp_path / "elsewhere")
+    # The owner's pid is alive but was reused: its start time differs.
+    reused = [os.getpid(), (pod_module.started_at(os.getpid()) or 0) + 1]
+    _record(scratch, owner=reused, sessions=[stranger.pid, _owner_gone(tmp_path)])
+    try:
+        assert reap(scratch)
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+
+
+def test_reap_finds_nothing_without_a_record(tmp_path: Path) -> None:
+    assert not reap(tmp_path / "pod")
+    assert pod_module.started_at(_owner_gone(tmp_path)) is None
+
+
+def test_started_at_reads_the_start_past_a_command_name_with_spaces_and_parens(
+    tmp_path: Path,
+) -> None:
+    odd = tmp_path / "a) b c"
+    odd.symlink_to(shutil.which("sleep") or "/bin/sleep")
+    process = spawn(Command(argv=[str(odd), "30"], cwd=tmp_path))
+    try:
+        ticks = os.sysconf("SC_CLK_TCK")
+        now = float(Path("/proc/uptime").read_text().split()[0]) * ticks
+        assert abs((pod_module.started_at(process.pid) or 0) - now) < 5 * ticks
+    finally:
+        process.kill()
 
 
 def test_running_refuses_services_that_wait_on_each_other(tmp_path: Path) -> None:
