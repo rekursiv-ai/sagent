@@ -134,7 +134,8 @@ async def test_stream_reads_tools_usage_and_the_model_served() -> None:
         cache_read=4,
     )
     assert response.model == "amazon-ergo"
-    assert response.unreported == ("cache_write_1h",)
+    # Ergo's prompt cache has one write tier (TTL 30 min), no one-hour one.
+    assert response.unreported == ()
     assert TextChunk(text="Working") in events
     assert (
         CallChunk(
@@ -183,13 +184,7 @@ async def test_stream_marks_all_usage_unknown_when_none_is_reported() -> None:
         events = [event async for event in model.stream(Request())]
     response = events[-1]
     assert isinstance(response, Response)
-    assert response.unreported == (
-        "request",
-        "response",
-        "cache_write",
-        "cache_write_1h",
-        "cache_read",
-    )
+    assert response.unreported == ("request", "response", "cache_write", "cache_read")
 
 
 @pytest.mark.asyncio

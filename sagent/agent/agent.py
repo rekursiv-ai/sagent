@@ -102,6 +102,7 @@ __all__ = [
     "Agent",
     "NoShrinker",
     "RuntimeSession",
+    "calls_by_model",
     "default_system_prompt",
     "spent",
     "spent_by_model",
@@ -1162,15 +1163,39 @@ def spent_by_model(records: Iterable[SessionRecord]) -> dict[str, float]:
     return _tallied(records)[1]
 
 
-def _tallied(records: Iterable[SessionRecord]) -> tuple[float, dict[str, float]]:
-    """Return what a journal says was spent, as :func:`spent` reads it, and per model."""
-    usd = 0.0
-    by_model: dict[str, float] = {}
+def calls_by_model(records: Iterable[SessionRecord]) -> list[tuple[str, TokenUsage]]:
+    """Return each ``TokenUsage`` of a journal with the model its session stated for it.
+
+    The model is the last a ``SessionContext`` before it named, as :func:`spent_by_model`
+    counts it: the one the session chose, whatever name, if any, the server gave it.
+
+    Args:
+      records: The journal's records, oldest first, from its start.
+
+    Returns:
+      calls: Each usage record, its charges for other agents included, beside the model
+        as its ``SessionContext`` names it (``sol-6.1+fullcontext``); ``""`` before any
+        model was stated.
+
+    """
+    return [(m, r) for m, r in _in_force(records) if isinstance(r, TokenUsage)]
+
+
+def _in_force(records: Iterable[SessionRecord]) -> Iterator[tuple[str, SessionRecord]]:
+    """Yield each record beside the model the last ``SessionContext`` stated."""
     model = ""
     for record in records:
         if isinstance(record, SessionContext) and record.model is not None:
             model = record.model
-        elif isinstance(record, ContextClear):
+        yield model, record
+
+
+def _tallied(records: Iterable[SessionRecord]) -> tuple[float, dict[str, float]]:
+    """Return what a journal says was spent, as :func:`spent` reads it, and per model."""
+    usd = 0.0
+    by_model: dict[str, float] = {}
+    for model, record in _in_force(records):
+        if isinstance(record, ContextClear):
             usd = from_plain(record.extra.get("spend_usd"), float, default=0.0)
             if (missing := usd - sum(by_model.values())) > 0:
                 by_model[model] = by_model.get(model, 0.0) + missing

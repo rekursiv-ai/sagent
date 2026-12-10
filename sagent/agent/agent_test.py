@@ -23,6 +23,7 @@ from sagent.agent.agent import (
     Agent,
     NoShrinker,
     RuntimeSession,
+    calls_by_model,
     default_system_prompt,
     spent,
     spent_by_model,
@@ -2894,6 +2895,25 @@ def test_what_a_journal_says_was_spent_on_each_model(
 ) -> None:
     assert spent_by_model(records) == usd
     assert sum(usd.values()) == spent(records)
+
+
+def test_each_call_is_on_the_model_its_session_stated_when_it_was_made() -> None:
+    """The model the session chose, whatever name, if any, the server gave it."""
+    before = TokenUsage(info={"spend_usd": 0.5})
+    # As Anthropic journals a call: no model of the server's.
+    sol = TokenUsage(info={"request": 4, "spend_usd": 0.25})
+    luna = TokenUsage(info={"request": 3, "spend_usd": 1.0, "model": "gpt-6-luna"})
+
+    assert calls_by_model(
+        (
+            before,
+            SessionContext(model="sol-6.1+fullcontext"),
+            sol,
+            SessionContext(cwd=Path("/work")),
+            SessionContext(model="luna-6.0"),
+            luna,
+        ),
+    ) == [("", before), ("sol-6.1+fullcontext", sol), ("luna-6.0", luna)]
 
 
 @pytest.mark.asyncio

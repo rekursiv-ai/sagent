@@ -414,6 +414,8 @@ def _credits(usage: Mapping[str, object]) -> float | None:
     return float(value)
 
 
+# Responses has no one-hour cache write: that meter is a zero by construction, never
+# an unknown, so it is never unreported.
 def _unreported(usage: Mapping[str, object]) -> tuple[str, ...]:
     """Return the token meters absent from a Responses usage object."""
     details = _object(
@@ -426,7 +428,6 @@ def _unreported(usage: Mapping[str, object]) -> tuple[str, ...]:
             "cache_write",
             bool(details.keys() & {"cache_write_tokens", "cache_creation"}),
         ),
-        ("cache_write_1h", False),
         ("cache_read", bool(details.keys() & {"cached_tokens", "cache_read"})),
     )
     return tuple(name for name, present in reported if not present)

@@ -16,7 +16,7 @@ from treekle import json_dumps, to_plain
 import pytest
 
 from sagent.journal.jsonl import record_line
-from sagent.journal.types import TokenUsage
+from sagent.journal.types import SessionContext, TokenUsage
 from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench.cli import Usage
 from sagent.scripts.terminalbench import agents, cli, process
@@ -30,6 +30,7 @@ from sagent.scripts.terminalbench.trial import Grade, Solve
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sagent.journal.types import SessionRecord
     from sagent.scripts.terminalbench.pod import Host
     from sagent.scripts.terminalbench.process import Runner
 
@@ -359,13 +360,13 @@ def test_report_gives_each_model_s_tokens_over_the_driver_and_its_children(
         driver.parent.mkdir(parents=True)
         _journal(
             driver,
-            _called("sol", request=2000, response=200),
+            *_called("sol", request=2000, response=200),
             TokenUsage(info={"spend_usd": 0.4, "agent": "w1"}),
         )
         for n in range(2):
             child = driver.parent / f"child-{n}" / "session.jsonl"
             child.parent.mkdir()
-            _journal(child, _called("flash", request=child_request, response=100))
+            _journal(child, *_called("flash", request=child_request, response=100))
 
     lines = cli.report(out, agent="sagent", per_trial=True).splitlines()
 
@@ -379,8 +380,14 @@ def test_report_gives_each_model_s_tokens_over_the_driver_and_its_children(
     ]
 
 
-def _called(model: str, *, request: int, response: int) -> TokenUsage:
-    return TokenUsage(
+def _called(
+    model: str,
+    *,
+    request: int,
+    response: int,
+) -> tuple[SessionContext, TokenUsage]:
+    """One call as an Anthropic journal has it: the model stated, none of the server's."""
+    return SessionContext(model=model), TokenUsage(
         info={
             "request": request,
             "response": response,
@@ -388,12 +395,11 @@ def _called(model: str, *, request: int, response: int) -> TokenUsage:
             "cache_write_1h": 0,
             "cache_read": 0,
             "spend_usd": 0.1,
-            "model": model,
         },
     )
 
 
-def _journal(path: Path, *records: TokenUsage) -> None:
+def _journal(path: Path, *records: SessionRecord) -> None:
     _ = path.write_bytes(b"".join(record_line(r) for r in records))
 
 

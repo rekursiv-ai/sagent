@@ -24,7 +24,7 @@ from treekle import PlainTree, ReadError, json_dumps, json_loads
 import pytest
 
 from sagent.journal.jsonl import record_line
-from sagent.journal.types import TokenUsage, UserMessage
+from sagent.journal.types import SessionContext, TokenUsage, UserMessage
 from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench import cli
 from sagent.scripts.swebench.cli import (
@@ -2502,10 +2502,14 @@ def test_the_report_gives_credits_a_task_only_when_every_task_says(
     assert [kiro.split("|")[-2].strip(), sagent.split("|")[-2].strip()] == ["1.50", "?"]
 
 
-def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) -> None:
+def test_sagent_says_the_model_its_session_stated_and_what_its_cache_read(
+    tmp_path: Path,
+) -> None:
+    """Anthropic journals no model of the server's, OpenAI its own name for it."""
     _session(
         tmp_path,
         "i",
+        SessionContext(model="fable-5.2+fullcontext"),
         TokenUsage(
             info={
                 "request": 10,
@@ -2514,9 +2518,11 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
                 "cache_write_1h": 0,
                 "cache_read": 30,
                 "spend_usd": 0.1,
-                "model": "m-a",
+                "stop_reason": "tool_use",
+                "stop_details": "",
             },
         ),
+        SessionContext(model="luna-6.0+fullcontext"),
         TokenUsage(
             info={
                 "request": 5,
@@ -2525,7 +2531,7 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
                 "cache_write_1h": 0,
                 "cache_read": 5,
                 "spend_usd": 0.1,
-                "model": "m-a",
+                "model": "gpt-6-luna",
             },
         ),
     )
@@ -2535,9 +2541,12 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
         output_tokens=2,
         cache_read_tokens=35,
         turns=2,
-        model="m-a",
+        model="luna-6.0+fullcontext",
         throttles=None,
-        by_model={"m-a": cli.ModelTokens(input_tokens=50, output_tokens=2)},
+        by_model={
+            "fable-5.2+fullcontext": cli.ModelTokens(input_tokens=40, output_tokens=1),
+            "luna-6.0+fullcontext": cli.ModelTokens(input_tokens=10, output_tokens=1),
+        },
     )
     # A meter a provider left unreported makes the cache read unknown.
     _session(
@@ -2560,9 +2569,15 @@ def test_sagent_says_the_model_served_and_what_its_cache_read(tmp_path: Path) ->
     )
 
 
-def _called(model: str, *, request: int, response: int, spend: float) -> TokenUsage:
-    """One model call as the journal records it: every meter, its model, its spend."""
-    return TokenUsage(
+def _called(
+    model: str,
+    *,
+    request: int,
+    response: int,
+    spend: float,
+) -> tuple[SessionContext, TokenUsage]:
+    """One model call as the journal records it: the model stated, then every meter."""
+    return SessionContext(model=model), TokenUsage(
         info={
             "request": request,
             "response": response,
@@ -2570,7 +2585,6 @@ def _called(model: str, *, request: int, response: int, spend: float) -> TokenUs
             "cache_write_1h": 0,
             "cache_read": 0,
             "spend_usd": spend,
-            "model": model,
         },
     )
 
@@ -2590,16 +2604,16 @@ def test_sagent_tokens_count_every_journal_the_session_spawned_by_model(
     _session(
         tmp_path,
         "i",
-        _called("a", request=100, response=10, spend=1.0),
+        *_called("a", request=100, response=10, spend=1.0),
         # Two children's spend, charged to the driver: a price, never a token.
         TokenUsage(info={"spend_usd": 2.0, "agent": "w1"}),
         TokenUsage(info={"spend_usd": 3.0, "agent": "w2"}),
     )
     driver = tmp_path / "sagent" / "logs" / "i" / "session.jsonl"
-    first = _child(driver, _called("b", request=200, response=20, spend=2.0))
+    first = _child(driver, *_called("b", request=200, response=20, spend=2.0))
     # A grandchild sits beside its own spawner's journal, one folder deeper.
-    _ = _child(first, _called("a", request=1, response=1, spend=0.5))
-    _ = _child(driver, _called("b", request=300, response=30, spend=2.5))
+    _ = _child(first, *_called("a", request=1, response=1, spend=0.5))
+    _ = _child(driver, *_called("b", request=300, response=30, spend=2.5))
 
     found = usage("sagent", tmp_path / "sagent" / "logs" / "i")
 
@@ -2620,19 +2634,19 @@ def test_sagent_tokens_count_every_journal_the_session_spawned_by_model(
 def test_a_child_call_with_a_meter_unsaid_leaves_its_model_and_the_total_unknown(
     tmp_path: Path,
 ) -> None:
-    _session(tmp_path, "i", _called("a", request=100, response=10, spend=1.0))
+    _session(tmp_path, "i", *_called("a", request=100, response=10, spend=1.0))
     driver = tmp_path / "sagent" / "logs" / "i" / "session.jsonl"
     _ = _child(
         driver,
+        SessionContext(model="b"),
         TokenUsage(
             info={
-                "request": 5,
                 "response": 1,
                 "cache_write": 0,
                 "cache_read": 0,
-                "unreported": ["cache_write_1h"],
+                "cache_write_1h": 0,
+                "unreported": ["request"],
                 "spend_usd": 0.1,
-                "model": "b",
             },
         ),
     )
@@ -2650,21 +2664,21 @@ def test_a_child_call_with_a_meter_unsaid_leaves_its_model_and_the_total_unknown
 def test_a_meter_the_provider_left_unreported_leaves_its_total_unknown(
     tmp_path: Path,
 ) -> None:
-    """As an OpenAI or DeepSeek turn journals it: the 1 h cache write it cannot say."""
+    """A meter the journal leaves out is a count unknown, never a zero."""
     _session(
         tmp_path,
         "i",
+        SessionContext(model="sol-6.2"),
         TokenUsage(
             info={
-                "request": 3442,
                 "response": 260,
                 "cache_write": 10_543,
+                "cache_write_1h": 0,
                 "cache_read": 0,
-                "unreported": ["cache_write_1h"],
+                "unreported": ["request"],
                 "spend_usd": 0.0358415,
                 "stop_reason": "tool_use",
                 "stop_details": "",
-                "model": "gpt-6.2-sol",
             },
         ),
     )
@@ -2674,8 +2688,8 @@ def test_a_meter_the_provider_left_unreported_leaves_its_total_unknown(
         output_tokens=260,
         cache_read_tokens=0,
         turns=1,
-        model="gpt-6.2-sol",
-        by_model={"gpt-6.2-sol": cli.ModelTokens(input_tokens=None, output_tokens=260)},
+        model="sol-6.2",
+        by_model={"sol-6.2": cli.ModelTokens(input_tokens=None, output_tokens=260)},
     )
 
 

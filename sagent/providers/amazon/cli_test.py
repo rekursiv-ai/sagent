@@ -210,13 +210,7 @@ async def test_a_turn_streams_its_text_and_takes_its_usage_and_served_model(
     assert response.records == (AssistantMessage(content="good day"),)
     assert response.stop_reason == "end_turn"
     assert response.tokens == TokenCount()
-    assert response.unreported == (
-        "request",
-        "response",
-        "cache_write",
-        "cache_write_1h",
-        "cache_read",
-    )
+    assert response.unreported == ("request", "response", "cache_write", "cache_read")
     assert response.credits == 0.5
     assert response.model == "ergo-1.0-b"
     assert response.spend.total == pytest.approx(0.5 * 0.04)
@@ -253,13 +247,7 @@ async def test_a_credit_summary_is_a_charge_not_a_token_count(
     response = turn.response(capability=KiroCLI.models()["ergo-1.0"])
     assert response.tokens == TokenCount()
     assert response.credits == 0.25
-    assert response.unreported == (
-        "request",
-        "response",
-        "cache_write",
-        "cache_write_1h",
-        "cache_read",
-    )
+    assert response.unreported == ("request", "response", "cache_write", "cache_read")
     assert response.model == ""
 
 
@@ -273,13 +261,7 @@ async def test_a_turn_with_no_completion_reports_no_usage(
     _feed(stdout, _answered(3))
     _, turn = await _turn(session)
     response = turn.response(capability=KiroCLI.models()["ergo-1.0"])
-    assert response.unreported == (
-        "request",
-        "response",
-        "cache_write",
-        "cache_write_1h",
-        "cache_read",
-    )
+    assert response.unreported == ("request", "response", "cache_write", "cache_read")
     assert response.credits is None
 
 
