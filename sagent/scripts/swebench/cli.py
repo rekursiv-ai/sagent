@@ -1026,12 +1026,15 @@ def _rank(task: Task, *, seed: int) -> str:
 # (journal/projects.py, ``child_journal``), and its spawner records only its price, as
 # a charge naming it. So a price is read from the root journal alone, and every call's
 # tokens from the journal of the agent that made it.
+# ``None`` without a journal, or when no journal records a call or a charge.
 def _sagent_usage(path: Path) -> Usage | None:
     """Return what sagent's session at ``path``, and every agent it spawned, spent."""
     if not path.exists():
         return None
     charged = _infos(path)
     spawned = [_infos(j) for j in sorted(path.parent.glob("*/**/session.jsonl"))]
+    if not any([charged, *spawned]):
+        return None
     # A charge names the agent it is for; every other record is a model call.
     calls = [
         (m, i) for infos in [charged, *spawned] for m, i in infos if "agent" not in i
@@ -1116,19 +1119,18 @@ def _dsh_usage(lines: Sequence[str]) -> Usage | None:
 # As Harbor's kimi_code_trajectory.py reads Kimi Code's session journal: one
 # ``usage.record`` a model call, input split into uncached, cache read and written.
 def _kimi_usage(home: Path) -> Usage | None:
-    """Return what Kimi Code's journals under ``home`` say it spent; ``None`` without."""
-    wires = sorted(home.glob("sessions/*/session_*/agents/main/wire.jsonl"))
-    if not wires:
-        return None
+    """Return what Kimi Code's journals under ``home`` say it spent; ``None`` without a call."""
     records = [
         o
-        for wire in wires
-        for s in wire.read_text(encoding="utf-8", errors="replace").splitlines()
+        for wire in sorted(home.glob("sessions/*/session_*/agents/main/wire.jsonl"))
+        for s in wire.read_bytes().decode(errors="replace").splitlines()
         if (o := _read(s, dict[str, object])) is not None
     ]
     spent = [
         _object(o.get("usage")) for o in records if o.get("type") == "usage.record"
     ]
+    if not spent:
+        return None
     models = [
         m
         for o in records

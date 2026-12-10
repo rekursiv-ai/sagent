@@ -2654,6 +2654,105 @@ def test_sagent_tokens_count_every_journal_the_session_spawned_by_model(
     )
 
 
+# Kimi sagent on Dec 8, rate limited before its first call: its journal holds its
+# prompt and context and no usage record. A log that records no call says nothing of
+# spend, as dsh's, Kiro's and Codex's do; it never reads as nothing spent.
+def test_a_log_that_records_no_call_says_no_spend(tmp_path: Path) -> None:
+    _session(
+        tmp_path,
+        "i",
+        SessionContext(model="kimi-code/kimi-pro-3.1"),
+        UserMessage(content="Repair `/app/evalbench/evaluate.py`"),
+    )
+    _ = _child(tmp_path / "sagent" / "logs" / "i" / "session.jsonl")
+    home = tmp_path / "kimi" / "logs" / "i" / ".kimi-code"
+    wire = home / "sessions" / "wd_app_f53b52ad6d21" / "session_541b3c33"
+    wire = wire / "agents" / "main" / "wire.jsonl"
+    wire.parent.mkdir(parents=True)
+    _ = wire.write_text(
+        "".join(
+            json_dumps(line) + "\n"
+            for line in (
+                {"type": "metadata", "protocol_version": "1.5"},
+                {"type": "turn.prompt", "agentId": "main", "input": [{"type": "text"}]},
+                {
+                    "type": "context.append_loop_event",
+                    "agentId": "main",
+                    "event": {"type": "step.begin", "turnId": "0", "step": 1},
+                },
+            )
+        ),
+    )
+
+    assert usage("sagent", tmp_path / "sagent" / "logs" / "i") is None
+    assert usage("kimi", tmp_path / "kimi" / "logs" / "i") is None
+
+
+# The session's model is its own last call's: a charge for a child's spend names none,
+# and a session that only charged children named none.
+def test_sagent_names_the_model_of_its_own_last_call(tmp_path: Path) -> None:
+    _session(
+        tmp_path,
+        "i",
+        *_called("a", request=1, response=1, spend=0.1),
+        SessionContext(model="b"),
+        TokenUsage(info={"spend_usd": 0.2, "agent": "w1"}),
+    )
+    _session(tmp_path, "j", TokenUsage(info={"spend_usd": 0.2, "agent": "w1"}))
+    _ = _child(
+        tmp_path / "sagent" / "logs" / "j" / "session.jsonl",
+        *_called("b", request=1, response=1, spend=0.2),
+    )
+
+    own = usage("sagent", tmp_path / "sagent" / "logs" / "i")
+    spawned = usage("sagent", tmp_path / "sagent" / "logs" / "j")
+
+    assert own is not None
+    assert own.model == "a"
+    assert spawned is not None
+    assert (spawned.model, spawned.turns) == ("", 1)
+
+
+# A torn multibyte write reads past; the model is the last request's that named one.
+def test_kimi_reads_past_bad_bytes_and_names_the_last_model_requested(
+    tmp_path: Path,
+) -> None:
+    def wire(instance: str, *lines: PlainTree) -> None:
+        path = tmp_path / "kimi" / "logs" / instance / ".kimi-code" / "sessions" / "w"
+        path = path / "session_1" / "agents" / "main" / "wire.jsonl"
+        path.parent.mkdir(parents=True)
+        _ = path.write_bytes(
+            b"\xff\xfe torn\n"
+            + b"".join(json_dumps(s).encode() + b"\n" for s in lines),
+        )
+
+    meters = {
+        "inputOther": 1,
+        "output": 1,
+        "inputCacheRead": 0,
+        "inputCacheCreation": 0,
+    }
+    call = {"type": "usage.record", "usage": meters}
+    wire(
+        "i",
+        {"type": "llm.request", "model": "k3.1-pro"},
+        call,
+        {"type": "llm.request", "model": "k3.1-flash"},
+        {"type": "llm.request", "model": "k3.1-max"},
+        {"type": "llm.request", "model": None},
+        call,
+    )
+    wire("j", call)
+
+    named = usage("kimi", tmp_path / "kimi" / "logs" / "i")
+    unnamed = usage("kimi", tmp_path / "kimi" / "logs" / "j")
+
+    assert named is not None
+    assert (named.model, named.turns, named.input_tokens) == ("k3.1-max", 2, 2)
+    assert unnamed is not None
+    assert unnamed.model == ""
+
+
 def test_a_child_call_with_a_meter_unsaid_leaves_its_model_and_the_total_unknown(
     tmp_path: Path,
 ) -> None:
