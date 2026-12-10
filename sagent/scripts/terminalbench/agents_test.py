@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
+import platform
 import shlex
 
 import pytest
@@ -32,14 +33,17 @@ _CWD: Final[Path] = _THIS.parent
 @dataclass(slots=True, kw_only=True)
 class _Uv:
     fail: str = ""
+    tools: str = "Bash Read WebFetch PaperSearch Edit"
     calls: list[list[str]] = field(default_factory=list[list[str]])
+    commands: list[Command] = field(default_factory=list[Command])
 
     def __call__(self, command: Command) -> Exit:
         self.calls.append(list(command.argv))
+        self.commands.append(command)
         if self.fail and self.fail in command.argv[1]:
             return Exit(code=1)
         if command.argv[1] == "-c" and command.output is not None:
-            _ = command.output.write_text("Bash Read WebFetch PaperSearch Edit\n")
+            _ = command.output.write_text(f"{self.tools}\n")
         return Exit(code=0)
 
 
@@ -302,7 +306,7 @@ def test_sagent_config_reads_every_key(tmp_path: Path) -> None:
 def test_sagent_venv_installs_once_and_lists_offline_tools(tmp_path: Path) -> None:
     uv = _Uv()
     venv = sagent_venv(tmp_path / "sagent-1.whl", root=tmp_path / "root", run=uv)
-    assert venv == tmp_path / "root" / "sagent-1" / "venv"
+    assert venv.parent.parent == tmp_path / "root" / "sagent-1"
     assert [c[:2] for c in uv.calls] == [
         ["uv", "venv"],
         ["uv", "pip"],
@@ -315,10 +319,53 @@ def test_sagent_venv_installs_once_and_lists_offline_tools(tmp_path: Path) -> No
     assert len(uv.calls) == 3
 
 
+def test_sagent_venv_runs_on_the_oldest_glibc_an_image_has(tmp_path: Path) -> None:
+    # An Ubuntu 20.04 image (glibc 2.31, wdm-design) cannot load a wheel built for
+    # the host's newer glibc, so the wheels and Python must be for manylinux_2_28.
+    uv = _Uv()
+    wheel = tmp_path / "sagent-1.whl"
+    venv = sagent_venv(wheel, root=tmp_path / "root", run=uv)
+    # A venv made before for the host's glibc is not taken for this one.
+    assert venv == tmp_path / "root" / "sagent-1" / "manylinux_2_28" / "venv"
+    python = f"{venv}/bin/python"
+    platform_ = f"{platform.machine()}-manylinux_2_28"
+    assert uv.calls == [
+        ["uv", "venv", "--quiet", "--managed-python", "--python", "3.14", str(venv)],
+        [
+            *("uv", "pip", "install", "--quiet", "--python-platform", platform_),
+            *("--python", python, str(wheel)),
+        ],
+        [python, "-c", "from sagent.tools.builtin import TOOLS; print(*TOOLS)"],
+    ]
+    home = venv.parent
+    assert [(c.cwd, c.output) for c in uv.commands] == [
+        (home, home / "install.log"),
+        (home, home / "install.log"),
+        (home, home / "tools.all"),
+    ]
+
+
+def test_sagent_venv_lists_every_tool_but_the_web_and_paper_ones(
+    tmp_path: Path,
+) -> None:
+    web = (
+        "WebSearch WebFetch WebBrowser PaperSearch PaperDetails PaperAuthor PaperFetch"
+    )
+    venv = sagent_venv(
+        tmp_path / "s.whl",
+        root=tmp_path,
+        run=_Uv(tools=f"Bash {web} Read"),
+    )
+    assert (venv.parent / "tools.txt").read_text() == "Bash Read"
+
+
 def test_sagent_venv_raises_when_a_step_fails(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="uv failed"):
         _ = sagent_venv(tmp_path / "s.whl", root=tmp_path, run=_Uv(fail="pip"))
-    assert not (tmp_path / "s" / "tools.txt").exists()
+    assert not list(tmp_path.glob("s/**/tools.txt"))
+    # The next run makes it over what the failed one left.
+    venv = sagent_venv(tmp_path / "s.whl", root=tmp_path, run=_Uv())
+    assert (venv.parent / "tools.txt").exists()
 
 
 if __name__ == "__main__":
