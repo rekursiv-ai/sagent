@@ -17,6 +17,8 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import threading
 
 from treekle import PlainTree, ReadError, json_dumps, json_loads
@@ -347,6 +349,7 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
     url = "https://github.com/o/r.git"
     diff = f"--output={log / 'patch.diff'}"
     preflight = tmp_path / "work" / "o__r-1.preflight"
+    installs = tmp_path / "work" / "o__r-1.installs"
     assert git.calls == [
         (
             ["git", "clone", "--quiet", "--mirror", url, str(mirror)],
@@ -395,14 +398,35 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
                 "/",
                 "--proc",
                 "/proc",
+                # A /tmp of its own: no task finds what another left there.
+                "--tmpfs",
+                tempfile.gettempdir(),
                 "--tmpfs",
                 str(tmp_path / "hidden"),
+                # The runner's python stays on the agent's PATH, but no install
+                # lands in it, or in the interpreter it is made from, for the next
+                # task to import.
+                "--ro-bind",
+                str(Path(sys.prefix).resolve()),
+                str(Path(sys.prefix).resolve()),
+                "--ro-bind",
+                str(Path(sys.base_prefix).resolve()),
+                str(Path(sys.base_prefix).resolve()),
                 "--bind",
                 str(checkout),
                 str(checkout),
                 "--bind",
                 str(log),
                 str(log),
+                "--bind",
+                str(installs),
+                str(installs),
+                "--setenv",
+                "PYTHONUSERBASE",
+                str(installs),
+                "--setenv",
+                "PIP_CACHE_DIR",
+                str(installs / "pip-cache"),
                 "--chdir",
                 str(checkout),
                 "--",
@@ -429,6 +453,54 @@ def test_a_task_is_solved_in_a_fresh_checkout_and_its_patch_kept(
     }
     assert not checkout.exists()
     assert sorted(p.name for p in (tmp_path / "work").iterdir()) == []
+
+
+def test_a_runner_on_its_base_python_binds_it_read_only_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run outside a venv, the runner's python is its own base."""
+    monkeypatch.setattr(sys, "base_prefix", sys.prefix)
+
+    argv = cli._confined(
+        ["true"],
+        hide=[],
+        own=(tmp_path,),
+        installs=tmp_path / "installs",
+    )
+
+    assert argv.count("--ro-bind") == 1
+
+
+def test_an_install_the_task_cannot_remove_neither_fails_it_nor_the_next_try(
+    tmp_path: Path,
+) -> None:
+    """As a Go module cache leaves it: a directory its owner may not write."""
+    git = _Git(code=0)
+    locked: list[Path] = []
+
+    def installing(
+        argv: Sequence[str],
+        cwd: Path,
+        stdin: str,
+        timeout_sec: float,
+        output: Path | None,
+    ) -> int:
+        if argv[0] == "nice":
+            where = Path(argv[argv.index("PYTHONUSERBASE") + 1]) / "mod"
+            (where / "pkg").mkdir(parents=True, exist_ok=True)
+            where.chmod(0o500)
+            locked.append(where)
+        return git(argv, cwd, stdin, timeout_sec, output)
+
+    try:
+        assert _solve(tmp_path, installing) == 1
+        (tmp_path / "out" / "sagent" / "predictions.jsonl").unlink()
+        assert _solve(tmp_path, installing) == 1
+    finally:
+        for where in locked:
+            where.chmod(0o700)
+    assert locked == [tmp_path / "work" / "o__r-1.installs" / "mod"] * 2
 
 
 @pytest.mark.parametrize(
