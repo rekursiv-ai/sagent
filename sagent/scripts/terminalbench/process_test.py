@@ -60,6 +60,8 @@ def test_spawn_runs_in_the_background_until_its_session_is_killed(
     # Opening the pipe waits for the command to write to it.
     assert up.read_text() == "up\n"
     assert started.poll() is None
+    # Its own session: the pid names the group a kill reaches.
+    assert os.getpgid(started.pid) == started.pid == started.popen.pid
     assert output.read_text() == "out\n"
     started.kill()
     assert started.poll() == -9

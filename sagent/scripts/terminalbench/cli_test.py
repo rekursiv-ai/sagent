@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import logging
+import os
+import signal
+import threading
 
 from treekle import json_dumps, to_plain
 
@@ -18,6 +21,7 @@ from sagent.lib.userdirs import cache_dir
 from sagent.scripts.swebench.cli import Usage
 from sagent.scripts.terminalbench import agents, cli, process
 from sagent.scripts.terminalbench.agents import Agent, SagentConfig
+from sagent.scripts.terminalbench.pod import Pod
 from sagent.scripts.terminalbench.process import Command, Exit
 from sagent.scripts.terminalbench.task import Task, load
 from sagent.scripts.terminalbench.trial import Grade, Solve
@@ -720,6 +724,120 @@ def test_grade_logs_a_failed_grade(
     assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
     [record] = caplog.records
     assert (record.args, record.exc_info is not None) == ((trial,), True)
+
+
+def test_main_reaps_the_pods_a_killed_runner_left_in_its_experiment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _ = _package(tmp_path, "a")
+    trial = _trial(tmp_path / "out" / "tbs" / "oracle", "a", reward=1.0, wall_sec=1.0)
+    left = trial / "grade" / "pod"
+    left.mkdir(parents=True)
+    sandbox = process.spawn(
+        Command(argv=["sh", "-c", "sleep 30", str(left)], cwd=tmp_path),
+    )
+    ended = process.spawn(Command(argv=["true"], cwd=tmp_path))
+    _ = ended.popen.wait()
+    _ = (left / "sessions.json").write_text(
+        json_dumps({"owner": [ended.pid, 1], "sessions": [sandbox.pid]}),
+    )
+    monkeypatch.setattr(cli, "check_host", lambda: None)
+    caplog.set_level(logging.INFO)
+    argv = ["grade", "--suite", "tbs", "--images", str(tmp_path), "--agent", "oracle"]
+    assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
+    assert sandbox.popen.wait(timeout=1) == -9
+    reaped = [r.args for r in caplog.records if "reaped" in str(r.msg)]
+    assert reaped == [(left,)]
+
+
+@dataclass(slots=True, kw_only=True)
+class _Holder:
+    """Stand in for a pod's own process; count its kills."""
+
+    kills: int = 0
+    pid: int = 0
+
+    def poll(self) -> int | None:
+        return None
+
+    def kill(self) -> None:
+        self.kills += 1
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+def test_main_takes_down_every_live_pod_on_a_signal_then_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    signum: signal.Signals,
+) -> None:
+    _ = _package(tmp_path, "a")
+    holder = _Holder()
+    exits: list[int] = []
+    exited = threading.Event()
+
+    def solving(
+        task: Task,
+        agent: object,
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, agent, cap_sec
+        host.live.add(Pod(host=host, scratch=trial / "pod", holder=holder))
+        # Sent, as kill does, to the main thread, which waits on this one.
+        signal.pthread_kill(threading.main_thread().ident or 0, signum)
+        assert exited.wait(timeout=5)
+        raise RuntimeError("stopped")
+
+    def exiting(code: int) -> None:
+        exits.append(code)
+        exited.set()
+
+    monkeypatch.setattr(cli, "solve", solving)
+    monkeypatch.setattr(cli, "check_host", lambda: None)
+    monkeypatch.setattr(os, "_exit", exiting)
+    caplog.set_level(logging.INFO)
+    before = signal.getsignal(signum)
+    argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", "oracle"]
+    assert cli.main([*argv, "--out", str(tmp_path / "out")]) == 0
+    assert (exits, holder.kills) == ([128 + signum], 1)
+    trial = tmp_path / "out" / "tbs" / "oracle" / "a" / "0"
+    took_down = [r.args for r in caplog.records if r.msg == "took down %s"]
+    assert took_down == [(trial / "pod",)]
+    assert signal.getsignal(signum) == before
+
+
+def test_main_takes_down_what_is_still_up_when_it_ends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _ = _package(tmp_path, "a")
+    holder = _Holder()
+
+    def solving(
+        task: Task,
+        agent: object,
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, agent, cap_sec
+        host.live.add(Pod(host=host, scratch=trial / "pod", holder=holder))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "solve", solving)
+    monkeypatch.setattr(cli, "check_host", lambda: None)
+    caplog.set_level(logging.INFO)
+    argv = ["--suite", "tbs", "--images", str(tmp_path), "--agent", "oracle"]
+    with pytest.raises(KeyboardInterrupt):
+        _ = cli.main([*argv, "--out", str(tmp_path / "out")])
+    assert holder.kills == 1
 
 
 if __name__ == "__main__":

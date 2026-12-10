@@ -65,6 +65,11 @@ type Runner = Callable[[Command], Exit]
 class Process(Protocol):
     """A host command running in the background, in a session of its own."""
 
+    @property
+    def pid(self) -> int:
+        """Return its pid, which is also its session's and process group's id."""
+        ...
+
     def poll(self) -> int | None:
         """Return its exit code, or ``None`` while it runs."""
         ...
@@ -82,6 +87,11 @@ class Started:
     """A command ``spawn`` started."""
 
     popen: subprocess.Popen[bytes]
+
+    @property
+    def pid(self) -> int:
+        """Return its pid, which is also its session's and process group's id."""
+        return self.popen.pid
 
     def poll(self) -> int | None:
         """Return its exit code, or ``None`` while it runs."""
