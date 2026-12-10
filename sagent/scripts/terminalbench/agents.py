@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import os
+import platform
 import shlex
 import shutil
 import tomllib
@@ -249,13 +250,16 @@ def sagent_venv(wheel: Path, *, root: Path, run: Runner) -> Path:
       run: What runs uv and the environment's Python.
 
     Returns:
-      venv: The environment; its Python install is the one uv chose.
+      venv: The environment, for any image with glibc 2.28 or later: a uv-managed
+        Python and manylinux_2_28 wheels, as built inside the oldest image would be.
 
     Raises:
       RuntimeError: uv or the tool listing failed; the log is in ``root``.
 
     """
-    home = root / wheel.stem
+    # The oldest task image has glibc 2.31; tiktoken ships no cp314 wheel below 2_28.
+    target = "manylinux_2_28"
+    home = root / wheel.stem / target
     venv = home / "venv"
     listed = home / "tools.txt"
     if listed.exists():
@@ -263,9 +267,19 @@ def sagent_venv(wheel: Path, *, root: Path, run: Runner) -> Path:
     home.mkdir(parents=True, exist_ok=True)
     log = home / "install.log"
     python = venv / "bin" / "python"
+    wheels = ["--python-platform", f"{platform.machine()}-{target}"]
     for argv in (
-        ["uv", "venv", "--quiet", "--python", "3.14", str(venv)],
-        ["uv", "pip", "install", "--quiet", "--python", str(python), str(wheel)],
+        ["uv", "venv", "--quiet", "--managed-python", "--python", "3.14", str(venv)],
+        [
+            "uv",
+            "pip",
+            "install",
+            "--quiet",
+            *wheels,
+            "--python",
+            str(python),
+            str(wheel),
+        ],
         [str(python), "-c", "from sagent.tools.builtin import TOOLS; print(*TOOLS)"],
     ):
         output = home / "tools.all" if argv[0] == str(python) else log
