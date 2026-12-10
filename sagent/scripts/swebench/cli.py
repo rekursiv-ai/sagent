@@ -83,8 +83,8 @@ import time
 
 from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
 
+from sagent.agent.agent import calls_by_model
 from sagent.journal.jsonl import read_record
-from sagent.journal.types import TokenUsage
 from sagent.lib.userdirs import cache_dir, relocated_base_dir_variables
 from sagent.providers.moonshot.sub import KimiCode
 
@@ -246,7 +246,8 @@ class Usage:
     """Model calls made; ``None`` when the log does not count them."""
 
     model: str = ""
-    """The model the server says served the last call; ``""`` when none says."""
+    """The model of the last call: as sagent's session stated it, as the server named it
+    for the other agents; ``""`` when none says."""
 
     throttles: int | None = None
     """Rate limits met; ``None`` when the log does not report them."""
@@ -255,8 +256,8 @@ class Usage:
     """Kiro plan credits charged; ``None`` when the log names no credit."""
 
     by_model: Mapping[str, ModelTokens] = field(default_factory=dict[str, ModelTokens])
-    """Each served model's tokens, ``""`` for calls that named none; empty when the
-    log does not split them by model."""
+    """Each model's tokens, as the session stated the model of each call; ``""`` for
+    calls before it stated any; empty when the log does not split them by model."""
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1032,39 +1033,37 @@ def _sagent_usage(path: Path) -> Usage | None:
     charged = _infos(path)
     spawned = [_infos(j) for j in sorted(path.parent.glob("*/**/session.jsonl"))]
     # A charge names the agent it is for; every other record is a model call.
-    calls = [i for infos in [charged, *spawned] for i in infos if "agent" not in i]
-    models = sorted({i.get("model", "") for i in calls})
+    calls = [
+        (m, i) for infos in [charged, *spawned] for m, i in infos if "agent" not in i
+    ]
+    models = sorted({m for m, _ in calls})
     return Usage(
-        cost_usd=sum(i["spend_usd"] for i in charged),
-        input_tokens=_summed([_prompted(i) for i in calls]),
-        output_tokens=_summed([i.get("response") for i in calls]),
-        cache_read_tokens=_summed([i.get("cache_read") for i in calls]),
+        cost_usd=sum(i["spend_usd"] for _, i in charged),
+        input_tokens=_summed([_prompted(i) for _, i in calls]),
+        output_tokens=_summed([i.get("response") for _, i in calls]),
+        cache_read_tokens=_summed([i.get("cache_read") for _, i in calls]),
         turns=len(calls),
-        # A charge names no model, so the last that does is the session's own call.
-        model=next((i["model"] for i in reversed(charged) if "model" in i), ""),
+        model=next((m for m, i in reversed(charged) if "agent" not in i), ""),
         credits=sum(credits)
-        if (credits := [i["credits"] for i in calls if "credits" in i])
+        if (credits := [i["credits"] for _, i in calls if "credits" in i])
         else None,
         by_model={
             m: ModelTokens(
-                input_tokens=_summed(
-                    [_prompted(i) for i in calls if i.get("model", "") == m],
-                ),
-                output_tokens=_summed(
-                    [i.get("response") for i in calls if i.get("model", "") == m],
-                ),
+                input_tokens=_summed([_prompted(i) for n, i in calls if n == m]),
+                output_tokens=_summed([i.get("response") for n, i in calls if n == m]),
             )
             for m in models
         },
     )
 
 
-def _infos(journal: Path) -> list[_SagentInfo]:
-    """Return every usage record ``journal`` holds: its calls and its charges."""
+def _infos(journal: Path) -> list[tuple[str, _SagentInfo]]:
+    """Return each usage record ``journal`` holds, call or charge, beside its model."""
     return [
-        from_plain(dict(record.info), _SagentInfo)
-        for line in journal.read_bytes().splitlines()
-        if isinstance(record := read_record(line), TokenUsage)
+        (model, from_plain(dict(record.info), _SagentInfo))
+        for model, record in calls_by_model(
+            read_record(line) for line in journal.read_bytes().splitlines()
+        )
     ]
 
 
@@ -1203,7 +1202,6 @@ class _SagentInfo(TypedDict, total=False):
     # The journal prices every call and every charge; the meters it may leave out.
     spend_usd: Required[float]
     credits: float
-    model: str
     agent: str
     unreported: list[str]
 

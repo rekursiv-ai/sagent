@@ -657,14 +657,9 @@ class _Kiro(Conversation):
         raise DisconnectedError(said)
 
 
-_UNREPORTED: Final = (
-    "request",
-    "response",
-    "cache_write",
-    "cache_write_1h",
-    "cache_read",
-)
-"""Every token meter, as Kiro reports credits and no token counts."""
+_UNREPORTED: Final = ("request", "response", "cache_write", "cache_read")
+"""Every token meter Ergo has, as Kiro reports credits and no token counts; its prompt
+cache has one write tier (TTL 30 min), so a one-hour write is none, never unknown."""
 
 _ACP_SEC: Final = 60.0
 """How long ``kiro-cli`` may take to answer ``initialize`` or ``session/new``."""

@@ -485,7 +485,8 @@ def test_the_tokens_split_the_cached_prompt_from_the_uncached() -> None:
         cache_write=300,
         cache_read=600,
     )
-    assert response.unreported == ("cache_write_1h",)
+    # Responses has no one-hour cache write: that meter is none, never unknown.
+    assert response.unreported == ()
 
 
 def test_kiro_usage_aliases_and_the_served_model_are_read() -> None:
@@ -508,7 +509,7 @@ def test_kiro_usage_aliases_and_the_served_model_are_read() -> None:
         cache_read=4,
     )
     assert response.model == "amazon-ergo"
-    assert response.unreported == ("cache_write_1h",)
+    assert response.unreported == ()
 
 
 @pytest.mark.parametrize(
@@ -755,13 +756,7 @@ def test_a_reply_without_token_usage_used_nothing(
 
     response = reader.response()
     assert response.tokens == TokenCount()
-    assert response.unreported == (
-        "request",
-        "response",
-        "cache_write",
-        "cache_write_1h",
-        "cache_read",
-    )
+    assert response.unreported == ("request", "response", "cache_write", "cache_read")
 
 
 def test_a_kiro_credit_charge_is_captured_and_the_tokens_stay_unknown() -> None:
@@ -772,38 +767,23 @@ def test_a_kiro_credit_charge_is_captured_and_the_tokens_stay_unknown() -> None:
 
     assert response.credits == 0.5
     assert response.tokens == TokenCount()
-    assert response.unreported == (
-        "request",
-        "response",
-        "cache_write",
-        "cache_write_1h",
-        "cache_read",
-    )
+    assert response.unreported == ("request", "response", "cache_write", "cache_read")
     assert response.spend.total == pytest.approx(0.5 * 0.04)
 
 
 @pytest.mark.parametrize(
     ("usage", "expected"),
     [
-        (
-            {"input_tokens": 5},
-            ("response", "cache_write", "cache_write_1h", "cache_read"),
-        ),
-        (
-            {"output_tokens": 2},
-            ("request", "cache_write", "cache_write_1h", "cache_read"),
-        ),
-        (
-            {"input_tokens": 5, "output_tokens": 2},
-            ("cache_write", "cache_write_1h", "cache_read"),
-        ),
+        ({"input_tokens": 5}, ("response", "cache_write", "cache_read")),
+        ({"output_tokens": 2}, ("request", "cache_write", "cache_read")),
+        ({"input_tokens": 5, "output_tokens": 2}, ("cache_write", "cache_read")),
         (
             {
                 "input_tokens": 5,
                 "output_tokens": 2,
                 "input_token_details": {"cache_read": 0},
             },
-            ("cache_write", "cache_write_1h"),
+            ("cache_write",),
         ),
     ],
 )
