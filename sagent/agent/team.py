@@ -18,7 +18,9 @@ reply, unless the sender owed the receiver one: then it is that reply. An agent
 that goes idle owing replies is nudged, at every idle, until it replies by
 AgentSend; one with no AgentSend answers with that error. One that fails, is
 halted, cleared, or killed answers for itself; a watcher it owes, whose feed
-tells it the failure, halt, or clear, is settled without that answer.
+tells it the failure, halt, or clear, is settled without that answer. A reply is
+owed only to one it can reach: what an agent sends as a kill stops it is news,
+and a kill withdraws what others owed it.
 
 A child that stops tells its parent ``[<label> is idle] <last text>``, unless
 its last tool call was an AgentSend to that parent, or its reply to the parent
@@ -687,7 +689,13 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             del owed[recipient]
             self._book(sender)
             return "reply"
-        if "user" in (sender, recipient) or recipient == sender:
+        # A killed agent leaves before it stops, and its last turn can still send:
+        # no reply could reach it, so what it says is news.
+        if (
+            "user" in (sender, recipient)
+            or recipient == sender
+            or not self._answerable(sender)
+        ):
             return "tell"
         self._request(recipient, creditor=sender, content=content)
         return "ask"
@@ -719,9 +727,14 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Note that the user asked ``debtor`` ``content``: it owes ``user`` a reply."""
         self._request(debtor, creditor="user", content=content)
 
+    # A journal stood before a kill withdrew its debts can name one no longer here.
     def owes(self, label: str) -> dict[str, str]:
-        """Return whom ``label`` owes a reply, each with the first words asked."""
-        return dict(self._owed.get(label, {}))
+        """Return whom ``label`` owes a reply that can reach them, each with what they asked."""
+        return {
+            creditor: asked
+            for creditor, asked in self._owed.get(label, {}).items()
+            if self._answerable(creditor)
+        }
 
     def answer(self, label: str, content: str, *, heard: Collection[str] = ()) -> None:
         """Send ``content`` to each one ``label`` owes, settling every debt.
@@ -736,7 +749,7 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         if owed:
             self._book(label)
         for creditor in owed:
-            if creditor not in heard:
+            if creditor not in heard and self._answerable(creditor):
                 self._deliver(label, creditor, content, kind="reply")
 
     def tell(self, sender: str, recipient: str, content: str) -> None:
@@ -786,7 +799,8 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         if self._woken:
             return
         self._woken = True
-        for label, owed in list(self._owed.items()):
+        for label in list(self._owed):
+            owed = self.owes(label)
             if owed and label != addressed and label in self._members:
                 self._members[label].dun.nudge(owed)
 
@@ -897,6 +911,11 @@ class Team(Mapping[str, "Agent"], AsyncResource):
             # A session's end leaves debts and watchers standing, for a resume.
             if withdraw:
                 self.answer(label, f"[{label} killed]")
+                # What others owe it is withdrawn from their journals: a resume does
+                # not start it again, so no reply could reach it.
+                for debtor, owed in self._owed.items():
+                    if owed.pop(label, None) is not None:
+                        self._book(debtor)
                 watched = self.watched(label)
                 if watched is not None:
                     self._members[watched].agent.session.stand(_watch_key(label), None)
@@ -949,13 +968,15 @@ class Team(Mapping[str, "Agent"], AsyncResource):
         """Return whether ``label`` is a member, or an outside member."""
         return label in self._members or label in self._outside
 
+    def _answerable(self, label: str) -> bool:
+        """Return whether a message can reach ``label``: the user, a member, or by a relay."""
+        return (
+            label == "user" or self._reachable(label) or self._relay(label) is not None
+        )
+
     def _check(self, recipient: str) -> None:
         """Raise ``ValueError`` unless ``recipient`` can be reached."""
-        if (
-            recipient != "user"
-            and recipient not in self._members
-            and self._relay(recipient) is None
-        ):
+        if not self._answerable(recipient):
             active = sorted([*self, *self._outside])
             # A ``#`` label goes by the relay, so one that reaches here names no session.
             guess = (

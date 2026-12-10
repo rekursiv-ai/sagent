@@ -838,6 +838,85 @@ async def test_a_child_killed_with_its_parent_tells_those_it_owes(
     assert _told(team["Agent"]) == [("a1", "[a1 killed]")]
 
 
+# A kill leaves the team before it stops the agent, whose last turn can still send:
+# a request booked then could never be answered, and its debtor was nudged forever.
+@pytest.mark.asyncio
+async def test_what_a_killed_agent_sends_as_it_stops_is_news_owed_no_reply(
+    tmp_path: Path,
+) -> None:
+    team = _team()
+    _ = team.join(_agent(tmp_path, team))
+    _ = team.join(_agent(tmp_path), label="a", parent="Agent", closing=AsyncExitStack())
+    await team.kill("a")
+
+    assert team.book("a", "Agent", "archive done") == "tell"
+    team.send("a", "Agent", "archive done")
+
+    assert team.owes("Agent") == {}
+    assert _told(team["Agent"]) == [("a", "archive done")]
+    _complete_responses_and_idle(team["Agent"], reply("ok"))
+    assert _nudged(team["Agent"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_debt_to_a_killed_agent_is_withdrawn_from_its_debtor_s_journal(
+    tmp_path: Path,
+) -> None:
+    team = _team()
+    stand = Mock()
+    _ = team.join(_member(tmp_path, stand=stand))
+    _ = team.join(_agent(tmp_path), label="a", parent="Agent", closing=AsyncExitStack())
+    _ = team.join(_agent(tmp_path), label="b", parent="Agent")
+    team.send("a", "Agent", "x")
+    stand.assert_called_with(
+        "owed",
+        UncategorizedRecord(kind="owed", payload={"a": "x"}),
+    )
+    team.send("Agent", "b", "y")
+    stand.reset_mock()
+
+    await team.kill("a")
+
+    assert team.owes("Agent") == {}
+    assert team.owes("b") == {"Agent": "y"}
+    stand.assert_any_call("owed", None)
+
+
+# A session's end leaves its debts standing, so a resume, its children started again,
+# still owes them.
+@pytest.mark.asyncio
+async def test_a_session_s_end_leaves_a_debt_to_a_child_standing(
+    tmp_path: Path,
+) -> None:
+    team = _team()
+    stand = Mock()
+    _ = team.join(_member(tmp_path, stand=stand))
+    _ = team.join(_agent(tmp_path), label="a", parent="Agent", closing=AsyncExitStack())
+    team.send("a", "Agent", "x")
+    stand.reset_mock()
+
+    await team.aclose()
+
+    assert mock.call("owed", None) not in stand.call_args_list
+
+
+# A journal written before kills withdrew debts can name one no longer here.
+def test_a_restored_debt_to_one_not_here_is_not_owed(tmp_path: Path) -> None:
+    team = _team()
+    relay = team.relay = _Relayed()
+    stood = UncategorizedRecord(
+        kind="owed",
+        payload={"gone": "x", "b": "y", "lead#412": "z"},
+    )
+    _ = team.join(_member(tmp_path, standing=(stood,)))
+    _ = team.join(_agent(tmp_path), label="b", parent="Agent")
+
+    assert team.owes("Agent") == {"b": "y", "lead#412": "z"}
+    team.answer("Agent", "r")
+    assert _told(team["b"]) == [("Agent", "r")]
+    assert relay.sent == [("Agent", "lead#412", "r", "reply")]
+
+
 def test_a_reply_owed_an_unwatched_user_is_dropped(tmp_path: Path) -> None:
     team = _family(tmp_path)
     team.ask("a", "q")
@@ -1248,6 +1327,49 @@ def test_the_users_first_message_nudges_each_debtor_once(
     root.publish(first)
 
     assert [_nudged(team[label]) for label in team] == [0, 1, 0, 1]
+
+
+# A journal stood before kills withdrew debts can name one no longer here; a
+# member's and another session's are still owed.
+def test_the_user_s_first_message_nudges_no_one_for_a_debt_to_one_gone(
+    tmp_path: Path,
+) -> None:
+    team = _team()
+    team.relay = Mock()
+    stale = UncategorizedRecord(kind="owed", payload={"gone": "x"})
+    live = UncategorizedRecord(
+        kind="owed",
+        payload={"gone": "x", "Agent": "y", "lead#412": "z"},
+    )
+    _ = team.join(_agent(tmp_path, team))
+    pushed = {"b": Mock(), "c": Mock()}
+    for label, standing in (("b", stale), ("c", live)):
+        debtor = Mock(
+            spec=Agent,
+            tools=["AgentSend"],
+            session=Mock(spec=Session, standing=Mock(return_value=[standing])),
+            runtime=Mock(
+                spec=Runtime,
+                tool_context=ToolContext(cwd=tmp_path),
+                observers=[],
+                allowed=None,
+                push=pushed[label],
+            ),
+        )
+        _ = team.join(debtor, label=label, parent="Agent")
+
+    team["Agent"].runtime.publish(UserMessage(content="hi"))
+
+    assert pushed["b"].call_args_list == []
+    assert pushed["c"].call_args_list == [
+        mock.call(
+            SystemMessage(
+                content="You owe a reply to: Agent ('y'); lead#412 ('z'). Answer each"
+                " message with AgentSend. Do not acknowledge this note.",
+                subtype="nudge",
+            ),
+        ),
+    ]
 
 
 def _send(to: str, call_id: str = "s1") -> ToolCall:
