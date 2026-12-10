@@ -269,7 +269,9 @@ def test_report_shows_means_per_trial_with_units(
     (out / "d" / "0").mkdir(parents=True)
 
     def spent(agent: str, log: Path) -> Usage:
-        raise AssertionError(f"only sagent's spend is read, not {agent}'s at {log}")
+        raise AssertionError(
+            f"the oracle logs no spend, yet {agent}'s at {log} is read",
+        )
 
     monkeypatch.setattr(cli, "usage", spent)
     assert cli.report(out, agent="oracle", per_trial=True).splitlines() == [
@@ -325,6 +327,32 @@ def test_report_prices_sagent_trials_from_their_journals(
         out / "a" / "0" / "logs" / "agent",
         out / "b" / "0" / "logs" / "agent",
     ]
+
+
+# Dsh prints no price: its tokens show, its cost stays unknown.
+def test_report_reads_dsh_trials_from_its_printed_steps(tmp_path: Path) -> None:
+    out = tmp_path / "dsh"
+    trial = _trial(out, "a", reward=1.0, wall_sec=60.0)
+    stdout = trial / "logs" / "agent" / "stdout.txt"
+    stdout.parent.mkdir(parents=True)
+    step = {
+        "type": "status",
+        "phase": "step_end",
+        "turn": 1,
+        "step": 1,
+        "usage": {
+            "inputTokens": 1243,
+            "outputTokens": 214,
+            "cacheReadTokens": 5632,
+            "cacheWriteTokens": 0,
+            "totalTokens": 7089,
+        },
+    }
+    _ = stdout.write_text(json_dumps(step) + "\n")
+
+    row = cli.report(out, agent="dsh").splitlines()[2]
+
+    assert [c.strip() for c in row.split("|")[-5:-2]] == ["?", "7k", "0.2k"]
 
 
 def test_report_says_a_token_mean_is_unknown_when_a_trial_left_a_count_unsaid(

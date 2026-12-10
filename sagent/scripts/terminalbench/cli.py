@@ -61,7 +61,7 @@ import signal
 import sys
 
 from sagent.lib.userdirs import cache_dir
-from sagent.scripts.swebench.cli import ModelTokens, Usage, usage
+from sagent.scripts.swebench.cli import AGENTS, ModelTokens, Usage, usage
 from sagent.scripts.terminalbench import agents
 from sagent.scripts.terminalbench.image import build, image_files
 from sagent.scripts.terminalbench.pod import Host, Live, reap
@@ -74,6 +74,7 @@ from sagent.scripts.terminalbench.trial import grade, graded, pods, solve, solve
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Sequence
 
+    from sagent.scripts.swebench import cli
     from sagent.scripts.terminalbench.agents import Agent
     from sagent.scripts.terminalbench.process import Runner
     from sagent.scripts.terminalbench.task import Task
@@ -230,14 +231,14 @@ def report(out: Path, *, agent: str, per_trial: bool = False) -> str:
         unless every graded trial reports one.
 
     """
+    # The oracle has no log of spend; every other agent's own log says what it spent.
+    logged: list[cli.Agent] = [a for a in AGENTS if a == agent]
     entries = [
         _Entry(
             name=f"{path.parent.name}/{path.name}",
             reward=done.rewards.get("reward", 0.0),
             wall_sec=solve_.wall_sec,
-            spent=usage("sagent", path / "logs" / "agent")
-            if agent == "sagent"
-            else None,
+            spent=usage(logged[0], path / "logs" / "agent") if logged else None,
         )
         for path in sorted(out.glob("*/*"))
         if (done := graded(path)) is not None and (solve_ := solved(path)) is not None
