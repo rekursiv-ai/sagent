@@ -1081,23 +1081,31 @@ def _prompted(call: _SagentInfo) -> int | None:
     )
 
 
-# Unverified: dsh's headless output, read as DeepSeek's API names its usage
-# (https://api-docs.deepseek.com/api/create-chat-completion); check it against a
-# real dsh once installed.
+# Dsh 0.2.2's --json output prints no result and no model (its profile names the model):
+# each model call ends a step, and the step's usage counts it, its inputTokens less the
+# cache reads. A step a refused call ended carries no usage.
 def _dsh_usage(lines: Sequence[str]) -> Usage | None:
-    """Return what dsh's printed ``lines`` say it spent; ``None`` without a result."""
+    """Return what dsh's printed ``lines`` say it spent; ``None`` without a counted step."""
     objects = [o for s in lines if (o := _read(s, dict[str, object])) is not None]
-    results = [o for o in objects if o.get("type") == "result"]
-    if not results:
+    spent = [
+        _object(o["usage"])
+        for o in objects
+        if o.get("type") == "status" and o.get("phase") == "step_end" and "usage" in o
+    ]
+    if not spent:
         return None
-    spent = _object(results[-1].get("usage"))
     return Usage(
         cost_usd=None,
-        input_tokens=_int(spent.get("prompt_tokens")),
-        output_tokens=_int(spent.get("completion_tokens")),
-        cache_read_tokens=_int(spent.get("prompt_cache_hit_tokens")),
-        turns=_int(results[-1].get("num_turns")),
-        model=str(results[-1].get("model") or ""),
+        input_tokens=_summed(
+            [
+                _int(u.get(meter))
+                for u in spent
+                for meter in ("inputTokens", "cacheReadTokens", "cacheWriteTokens")
+            ],
+        ),
+        output_tokens=_summed([_int(u.get("outputTokens")) for u in spent]),
+        cache_read_tokens=_summed([_int(u.get("cacheReadTokens")) for u in spent]),
+        turns=len(spent),
         throttles=sum(
             o.get("type") == "error" and "rate limit" in str(o).casefold()
             for o in objects

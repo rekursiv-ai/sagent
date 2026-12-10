@@ -2274,31 +2274,54 @@ def test_a_fake_kimi_sees_its_own_key_and_never_sagent_s(
 
 
 def test_the_new_clis_say_what_they_spent_served_and_met(tmp_path: Path) -> None:
-    # Unverified formats: each as its docs or Harbor's adapter name it.
+    # Dsh 0.2.2-rc.5's --json output, as tb-run's first DeepSeek pass printed it: each
+    # model call ends a step whose usage leaves cache reads out of its inputTokens; a
+    # step a refused call ended carries none.
+    session = "session-1e2d763e-52d3-49c3-afdb-61c9907e4738"
     _logged(
         tmp_path,
         "dsh",
         "i",
         "stdout.txt",
-        {"type": "turn", "model": "deepseek-flash-2026-11"},
+        {"type": "session", "sessionId": session, "cwd": "/app"},
+        {"type": "status", "phase": "turn_start", "turn": 1},
+        {"type": "status", "phase": "step_start", "turn": 1, "step": 1},
         {
-            "type": "result",
-            "model": "deepseek-flash-2026-11",
-            "num_turns": 4,
+            "type": "status",
+            "phase": "step_end",
+            "turn": 1,
+            "step": 1,
             "usage": {
-                "prompt_tokens": 100,
-                "completion_tokens": 9,
-                "prompt_cache_hit_tokens": 60,
+                "inputTokens": 1243,
+                "outputTokens": 214,
+                "cacheReadTokens": 5632,
+                "cacheWriteTokens": 0,
+                "totalTokens": 7089,
             },
         },
+        {
+            "type": "status",
+            "phase": "step_end",
+            "turn": 1,
+            "step": 2,
+            "usage": {
+                "inputTokens": 57,
+                "outputTokens": 9,
+                "cacheReadTokens": 6912,
+                "cacheWriteTokens": 3,
+                "totalTokens": 6981,
+            },
+        },
+        {"type": "status", "phase": "step_end", "turn": 1, "step": 3},
+        {"type": "final", "sessionId": session, "reason": {"kind": "completed"}},
     )
     assert usage("dsh", tmp_path / "dsh" / "logs" / "i") == Usage(
         cost_usd=None,
-        input_tokens=100,
-        output_tokens=9,
-        cache_read_tokens=60,
-        turns=4,
-        model="deepseek-flash-2026-11",
+        input_tokens=1243 + 5632 + 57 + 6912 + 3,
+        output_tokens=214 + 9,
+        cache_read_tokens=5632 + 6912,
+        turns=2,
+        model="",
         throttles=0,
     )
     wire = tmp_path / "kimi" / "logs" / "i" / ".kimi-code" / "sessions" / "w"
@@ -2793,14 +2816,14 @@ def test_a_dsh_log_counts_only_rate_limit_errors_and_reads_what_it_names(
         {"type": "error", "message": "rate limit again"},
         {"type": "error", "message": "bad request"},
         {"type": "turn", "message": "rate limit talk is no error"},
-        {"type": "result", "usage": "none"},
+        {"type": "status", "phase": "step_end", "usage": "none"},
     )
     assert usage("dsh", tmp_path / "dsh" / "logs" / "i") == Usage(
         cost_usd=None,
         input_tokens=None,
         output_tokens=None,
         cache_read_tokens=None,
-        turns=None,
+        turns=1,
         model="",
         throttles=2,
     )
