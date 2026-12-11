@@ -175,6 +175,7 @@ def test_sagent_gets_the_keys_of_the_vendors_it_lists(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "ds")
     monkeypatch.setenv("OPENAI_API_KEY", "unlisted")
     monkeypatch.delenv("KIMI_CODE_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     secrets = config_dir() / "rekursiv-ai" / "secrets"
     secrets.mkdir(parents=True)
     _ = (secrets / "kimi-code").write_text("KIMI_CODE_API_KEY=kc\n")
