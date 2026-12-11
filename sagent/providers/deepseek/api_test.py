@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, cast
+
+import base64
+import hashlib
+import io
+
+from PIL import Image
+from treekle import json_dumps
+
 import pytest
 
+from sagent.agent.agent import Agent
+from sagent.agent.compaction.compactor import SummaryCompactor
 from sagent.journal.types import (
     AssistantMessage,
+    Attachment,
     Thinking,
     ToolCall,
     ToolMessage,
@@ -16,6 +28,11 @@ from sagent.model.exceptions import AuthError
 from sagent.model.types import Request
 from sagent.providers.deepseek.api import DeepSeek
 from sagent.providers.openai.compat import OpenAIModel
+from sagent.tools.types import ToolContext
+
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 @pytest.mark.asyncio
@@ -92,12 +109,59 @@ def test_catalog_defaults_and_limits() -> None:
         model = provider[name]
         assert model.capability.limits.max_request_tokens == 1_048_576
         assert model.capability.limits.max_response_tokens == 393_216
+        assert model.capability.limits.max_request_bytes == 47 << 20
+        assert model.capability.limits.max_image_edge_px == 1_302
+        assert model.capability.limits.max_image_bytes == (32 << 20) * 3 // 4
         assert model.capability.limits.truncates_at_context is None
         assert model.settings.thinking_effort == "high"
         assert model.capability.thinking_output == frozenset({"text"})
         assert model.capability.service_tier == frozenset({"auto"})
         assert model.capability.manage_context_server_side == frozenset({False})
         assert provider.encode(Request(), model=model)["reasoning_effort"] == "high"
+
+
+def test_a_picture_is_sent_no_larger_than_deepseek_keeps_it() -> None:
+    """Sent whole, 43 screenshots passed the 48 MiB body limit and drew a 413."""
+    out = io.BytesIO()
+    Image.new("RGB", (2_000, 20), "red").save(out, format="PNG")
+    picture = Attachment(mime_descriptor="image/png", data=out.getvalue())
+    provider = DeepSeek()
+    request = Request(records=(UserMessage(content="look", attachments=(picture,)),))
+
+    body = provider.encode(request, model=provider["default"])
+
+    message = cast(list[dict[str, object]], body["messages"])[0]
+    blocks = cast(list[dict[str, object]], message["content"])
+    image_url = next(b["image_url"] for b in blocks if b["type"] == "image_url")
+    url = cast(dict[str, str], image_url)["url"]
+    sent = Image.open(io.BytesIO(base64.b64decode(url.partition(",")[2])))
+    assert sent.size == (1_302, 13)
+
+
+def test_pictures_make_compaction_due_before_the_body_passes_deepseeks_edge(
+    tmp_path: Path,
+) -> None:
+    """A body of 50,331,649 bytes draws a 413; one of 50,331,648 is taken."""
+    pixels = hashlib.shake_256(b"noise").digest(600 * 600 * 3)
+    out = io.BytesIO()
+    Image.frombytes("RGB", (600, 600), pixels).save(out, format="PNG")
+    picture = Attachment(mime_descriptor="image/png", data=out.getvalue())
+    provider = DeepSeek()
+    model = provider["default"]
+    agent = Agent(model=model, tool_context=ToolContext(cwd=tmp_path))
+    compactor = SummaryCompactor(agent)
+    request = agent.runtime.request(max_response_tokens=0)
+    turns = 0
+    while not compactor.should_run():
+        assert turns < 64, "compaction never came due"
+        request = agent.runtime.request(max_response_tokens=0)
+        look = UserMessage(content="look", attachments=(picture,))
+        _ = agent.runtime.tape.append_history(look)
+        turns += 1
+
+    body = json_dumps(provider.encode(request, model=model)).encode()
+
+    assert 32 << 20 < len(body) <= 50_331_648
 
 
 def _call(index: int) -> dict[str, object]:

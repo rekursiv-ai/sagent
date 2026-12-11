@@ -2,6 +2,7 @@ sources:
   pricing: https://api-docs.deepseek.com/quick_start/pricing
   chat: https://api-docs.deepseek.com/api/create-chat-completion
   thinking: https://api-docs.deepseek.com/guides/thinking_mode
+  vision: https://api-docs.deepseek.com/guides/vision
 
 roles:
   default: deepseek-flash-4.1
@@ -15,6 +16,15 @@ reference:
   limits:
     max_request_tokens: 1_048_576
     max_response_tokens: 393_216
+    # "Request body size | 48 MiB": a body of 50,331,648 bytes was taken and
+    # one of 50,331,649 refused (413), measured 2026-12-11. 47 MiB leaves room
+    # for the JSON framing the character count does not see.
+    max_request_bytes: 49_283_072
+    # Larger images are scaled to "roughly that of a 1300x1300 image", 1024
+    # tokens: 31 cells of 42 px, the long edge of the largest square kept.
+    max_image_edge_px: 1_302
+    # "Max single image size (base64 / external URL) | 32 MiB", raw 3/4 of it.
+    max_image_bytes: 25_165_824
   thinking:
     effort: [none, low, high, max]
     budget: [none]
