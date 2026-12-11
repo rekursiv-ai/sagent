@@ -48,6 +48,9 @@ class WebBrowser:
         selector: Annotated[str, BrowserParamsSchema.selector.description] = ""
         text: Annotated[str, BrowserParamsSchema.text.description] = ""
         key: Annotated[str, BrowserParamsSchema.key.description] = ""
+        to_selector: Annotated[str, BrowserParamsSchema.to_selector.description] = ""
+        dx: Annotated[float, BrowserParamsSchema.dx.description] = 0
+        dy: Annotated[float, BrowserParamsSchema.dy.description] = 0
         mode: Annotated[BrowserMode | None, BrowserParamsSchema.mode.description] = None
         restart: Annotated[bool, BrowserParamsSchema.restart.description] = False
         max_chars: Annotated[
@@ -88,7 +91,8 @@ class WebBrowser:
     name = "WebBrowser"
     description = (
         "Interact with the existing persistent Chrome. List tabs, open/navigate, "
-        "inspect visible text and controls, click, fill, press a key, scroll down "
+        "inspect visible text and controls, click, fill, press a key, drag a "
+        "control (press, move, release; e.g. a slider), scroll down "
         "one screen to load more of a feed, screenshot, "
         "or explicitly close a tab. Inspect/scroll take a CSS selector to return only "
         "each match's numbered text, and a Grep-style pattern with Grep's flags to "
@@ -157,6 +161,9 @@ class WebBrowser:
                 selector=a.selector,
                 text=a.text,
                 key=a.key,
+                to_selector=a.to_selector,
+                dx=a.dx,
+                dy=a.dy,
                 mode=a.mode,
                 restart=a.restart,
                 max_chars=a.max_chars,
