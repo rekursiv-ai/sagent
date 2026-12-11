@@ -599,7 +599,7 @@ extend-safe-fixes = [
 #
 # runtime-evaluated-*: never move an import USED IN annotations of these.
 #   - pydantic.BaseModel: validates fields from annotations.
-#   - configgle Fig/Makes/Maker: resolves Config fields and owner __init__ hints.
+#   - configgle Fig/Makes/Makes2/Maker: resolves Config fields and owner __init__ hints.
 #   - dataclasses.dataclass: codec.from_plain, cli_override, and
 #     tool_spec.coerce_kwargs call get_type_hints on any dataclass. This pins
 #     every bare name in a dataclass field type eager. A heavy type stays lazy
@@ -617,6 +617,7 @@ runtime-evaluated-base-classes = [
     "trackinizer.wire.bodies.ActorMixin",
     "configgle.Fig",
     "configgle.Makes",
+    "configgle.Makes2",
     "configgle.Maker",
 ]
 runtime-evaluated-decorators = [

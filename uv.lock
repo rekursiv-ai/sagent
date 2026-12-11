@@ -449,8 +449,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.17.dev18+g6a1a64dfd"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#6a1a64dfd046e3c82d1cbb222961e0bbcce0dba0" }
+version = "0.1.17.dev19+g6422d568c"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#6422d568cbd647cf1d4c5802e9a62f7768dd60de" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -2887,8 +2887,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.30.dev11+g38cce9be8"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#38cce9be8fde323228eed7b367683abf6a08a042" }
+version = "0.1.30.dev12+g0cdc47593"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#0cdc47593b634a5f7b5e0d3bb2601e82f41c2a52" }
 
 [[package]]
 name = "requests"
@@ -4137,8 +4137,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev13+gcafdf437f"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#cafdf437f841561dff4ef8fad238fa0bb6be8aae" }
+version = "0.1.23.dev14+g8231b1dcb"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#8231b1dcbd12ca6a2fa3fabd81dc5cd1539eeb3b" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
