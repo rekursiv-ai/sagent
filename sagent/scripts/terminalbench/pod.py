@@ -3,7 +3,10 @@
 A service starts once every service it names in ``depends_on`` has reached its
 condition: started, healthy, or exited 0. Once all have started, each service
 with a healthcheck must pass it. Commands then run in any service by joining
-it, and leaving the pod kills every service, and the pod, whatever ran.
+it, and leaving the pod kills every service, and the pod, whatever ran. Each
+service ends in order: its pid namespace is killed and waited for, then its
+images are unmounted so their squashfuse servers exit, never while a process
+in the service may still be waiting on one.
 
 The pod and each service run in a session of their own, so they outlive a
 runner that dies without leaving the pod. Two things reap them. While the
@@ -21,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
+import logging
 import os
 import signal
 import threading
@@ -36,6 +40,7 @@ from sagent.scripts.terminalbench.sandbox import (
     place_command,
     pod_command,
     service_command,
+    unmount_command,
 )
 
 
@@ -46,6 +51,8 @@ if TYPE_CHECKING:
 
 
 __all__ = ["Host", "Live", "Pod", "reap", "running", "started_at"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -87,11 +94,20 @@ class Host:
     images: Path
     run: Runner
     spawn: Spawner = spawn
+    signal: Callable[[int, int], None] = os.kill
+    process_start: Callable[[int], int | None] = field(
+        default_factory=lambda: started_at,
+    )
+    """When a process started; ``None`` once it has ended (``started_at``)."""
+
     nice: int = 0
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     start_sec: float = 120.0
     """How long a service's sandbox, or the pod, may take to be built."""
+
+    stop_sec: float = 30.0
+    """How long a service's processes, then its squashfuse servers, may take to end."""
 
     live: Live = field(default_factory=Live)
 
@@ -103,6 +119,13 @@ class _Started:
     process: Process
     pid: int
     since: float
+    start: int | None
+    """When ``pid``, the pid namespace's first process, started."""
+
+    fuse: list[tuple[int, int | None]]
+    """Each squashfuse server's pid and start."""
+
+    ended: bool = False
 
 
 @dataclass(slots=True, kw_only=True)
@@ -119,9 +142,9 @@ class Pod:
     started: dict[str, _Started] = field(default_factory=dict[str, "_Started"])
 
     def down(self) -> None:
-        """Kill every service, then the pod, and forget its sessions; again does nothing."""
+        """End every service, then kill the pod, and forget its sessions; again does nothing."""
         for one in reversed(self.started.values()):
-            one.process.kill()
+            self._end(one)
         self.holder.kill()
         (self.scratch / "sessions.json").unlink(missing_ok=True)
 
@@ -240,8 +263,8 @@ class Pod:
         )
 
     def stop(self, name: str) -> None:
-        """Kill the service ``name`` and everything running in it."""
-        self.started[name].process.kill()
+        """End the service ``name`` and everything running in it."""
+        self._end(self.started[name])
 
     def healthy(self, name: str, check: Healthcheck, *, since: float) -> None:
         """Run ``check`` in the service ``name`` until it passes, as Docker does.
@@ -276,6 +299,25 @@ class Pod:
             self.host.sleep(
                 check.start_interval_sec if starting else check.interval_sec,
             )
+
+    def _end(self, one: _Started) -> None:
+        """Kill a service's pid namespace, then unmount its images, then its session."""
+        if one.ended:
+            return
+        one.ended = True
+        with suppress(ProcessLookupError):
+            self.host.signal(one.pid, signal.SIGKILL)
+        _ended(one.spec.name, [(one.pid, one.start)], host=self.host)
+        if one.fuse:
+            _ = self.host.run(
+                unmount_command(
+                    one.spec,
+                    pid=one.fuse[0][0],
+                    timeout_sec=self.host.stop_sec,
+                ),
+            )
+            _ended(one.spec.name, one.fuse, host=self.host)
+        one.process.kill()
 
 
 @contextmanager
@@ -369,15 +411,18 @@ def started_at(pid: int) -> int | None:
       pid: Any process.
 
     Returns:
-      ticks: Its start, in clock ticks since boot; ``None`` when it is gone.
+      ticks: Its start, in clock ticks since boot; ``None`` when it is gone,
+        or has ended and awaits its parent's ``wait``.
 
     """
     try:
         stat = Path(f"/proc/{pid}/stat").read_bytes()
     except OSError:
         return None
-    # Field 22, counted after the command name, which may hold spaces and parentheses.
-    return int(stat.rpartition(b")")[2].split()[19])
+    # Fields 3 and 22, counted after the command name, which may hold spaces and
+    # parentheses.
+    fields = stat.rpartition(b")")[2].split()
+    return None if fields[0] == b"Z" else int(fields[19])
 
 
 class _Record(TypedDict):
@@ -390,21 +435,54 @@ class _Record(TypedDict):
 def _start(spec: Spec, *, pod: Path, host: Host) -> _Started:
     """Start one service's sandbox and wait until commands can run in it."""
     scratch = pod / spec.name
-    scratch.mkdir(parents=True, exist_ok=True)
+    scratch.mkdir()
     since = host.clock()
     process = host.spawn(
         service_command(spec, pod=pod, scratch=scratch, nice=host.nice),
     )
-    for made in ("pid", "ready"):
-        _waited(
-            scratch / made,
-            process,
-            host=host,
-            failed=f"{spec.name} did not start",
-            limit_sec=host.start_sec,
-        )
+    try:
+        for made in ("pid", "ready"):
+            _waited(
+                scratch / made,
+                process,
+                host=host,
+                failed=f"{spec.name} did not start",
+                limit_sec=host.start_sec,
+            )
+    except RuntimeError:
+        # Not yet in the pod's services, so leaving the pod would not kill it.
+        process.kill()
+        raise
     pid = int((scratch / "pid").read_bytes())
-    return _Started(spec=spec, scratch=scratch, process=process, pid=pid, since=since)
+    fuse = [int(p) for p in (scratch / "fuse").read_bytes().split()]
+    return _Started(
+        spec=spec,
+        scratch=scratch,
+        process=process,
+        pid=pid,
+        since=since,
+        start=host.process_start(pid),
+        fuse=[(p, host.process_start(p)) for p in fuse],
+    )
+
+
+def _ended(
+    name: str,
+    processes: Sequence[tuple[int, int | None]],
+    *,
+    host: Host,
+) -> None:
+    """Wait for ``processes``, each a pid and its start, to end; warn past ``stop_sec``."""
+    ends = host.clock() + host.stop_sec
+    while any(s is not None and host.process_start(p) == s for p, s in processes):
+        if host.clock() >= ends:
+            logger.warning(
+                "%s did not end within %.0f s",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+                name,
+                host.stop_sec,
+            )
+            return
+        host.sleep(0.05)
 
 
 def _reached(
