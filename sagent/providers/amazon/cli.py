@@ -588,8 +588,17 @@ class _Kiro(Conversation):
                 list[dict[str, object]],
                 default=[],
             )
-            # The agent's permissions allow our tools; this is a backstop.
+            # The agent's permissions allow our tools; this is a backstop. kiro-cli
+            # 3.10's question after 3 failed calls offers "cancel" then
+            # "keep-iterating", both allow_once: continue, as kiro-cli headless does.
             chosen = next(
+                (
+                    o.get("optionId")
+                    for o in options
+                    if o.get("optionId") == "keep-iterating"
+                ),
+                None,
+            ) or next(
                 (o.get("optionId") for o in options if o.get("kind") == "allow_once"),
                 None,
             )

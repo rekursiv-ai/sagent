@@ -463,6 +463,57 @@ async def test_kiro_s_own_requests_are_answered_never_left_waiting(
 
 
 @pytest.mark.asyncio
+async def test_kiro_s_question_is_answered_by_keeping_on(
+    kiro: tuple[cli._Kiro, asyncio.StreamReader, _Pipe],
+) -> None:
+    session, stdout, stdin = kiro
+    await session.prompt("hi")
+    # As kiro-cli 3.10.2 sends it (captured on sf-b, 2026-12-12): both allow_once.
+    question = [
+        {"optionId": "cancel", "name": "Cancel", "kind": "allow_once"},
+        {"optionId": "keep-iterating", "name": "Keep Iterating", "kind": "allow_once"},
+    ]
+    _feed(
+        stdout,
+        {
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "session/request_permission",
+            "params": {"sessionId": "s1", "options": question},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 93,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s1",
+                "options": [{"optionId": "no", "kind": "reject_once"}],
+            },
+        },
+        # An ask with no options at all is answered too, not left waiting.
+        {
+            "jsonrpc": "2.0",
+            "id": 94,
+            "method": "session/request_permission",
+            "params": {"sessionId": "s1"},
+        },
+        _answered(3),
+    )
+    await _turn(session)
+    assert stdin.sent[1:] == [
+        {
+            "jsonrpc": "2.0",
+            "id": 92,
+            "result": {
+                "outcome": {"outcome": "selected", "optionId": "keep-iterating"},
+            },
+        },
+        {"jsonrpc": "2.0", "id": 93, "result": {"outcome": {"outcome": "cancelled"}}},
+        {"jsonrpc": "2.0", "id": 94, "result": {"outcome": {"outcome": "cancelled"}}},
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("message", "kind", "said"),
     [
