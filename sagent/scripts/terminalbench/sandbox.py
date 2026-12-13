@@ -11,11 +11,15 @@ joins them: joining, unlike creating, is outside Ubuntu's AppArmor
 user-namespace restriction, so root there keeps its capabilities and can become
 other users, as Rewardkit's verifiers do.
 
-Each service mounts its image's squashfs read-only with squashfuse, inside its
-own namespaces, so every file keeps the owner the image gave it: a directory a
-Dockerfile gave ``nobody`` is ``nobody``'s. A kernel overlay on top takes every
-write, so the overlay's upper directory holds exactly the files the service
-changed. Image uids must fall in the mapped range, as Docker's userns-remap needs.
+Each service mounts its image's squashfs read-only with squashfuse, in its user
+and mount namespaces, so every file keeps the owner the image gave it: a
+directory a Dockerfile gave ``nobody`` is ``nobody``'s. A kernel overlay on top
+takes every write, so the overlay's upper directory holds exactly the files the
+service changed. Image uids must fall in the mapped range, as Docker's
+userns-remap needs. Squashfuse stays outside the service's pid namespace: killing
+that namespace must never kill the FUSE server while a process in it still
+waits on a read, which no signal can end. Teardown kills the namespace, waits
+for it to empty, then ``unmount_command`` lets each squashfuse exit.
 
 A service sees its image layers, the binds named, ``/dev``, ``/proc``, an
 ``/etc/hosts`` naming every service at ``127.0.0.1``, and, with network, an
@@ -56,6 +60,7 @@ __all__ = [
     "remove",
     "service_command",
     "subordinate_ids",
+    "unmount_command",
 ]
 
 
@@ -215,9 +220,11 @@ def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Comman
 def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> Command:
     """Return the host command that runs ``spec``'s process in a sandbox in ``pod``.
 
-    ``scratch/pid`` gets the pid ``exec_command`` joins, ``scratch/ready``
-    appears once the service's filesystem is built, and ``scratch/exit`` holds
-    its process's exit code once it ends; the sandbox stays until killed.
+    ``scratch/pid`` gets the pid ``exec_command`` joins, and the pid namespace's
+    first process; ``scratch/fuse`` the pids of the image's squashfuse servers,
+    which ``unmount_command`` ends; ``scratch/ready`` appears once the service's
+    filesystem is built, and ``scratch/exit`` holds its process's exit code
+    once it ends; the sandbox stays until killed.
 
     Args:
       spec: The service.
@@ -246,8 +253,12 @@ def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> C
     )
     # The service's own namespaces; the pod gives it the user and network ones.
     own = ("--mount", "--pid", "--ipc", "--uts")
+    q = shlex.quote
+    mount = f"{_host('nsenter')} --target $pid --user --mount"
+    points = [point for _, point in _mounts(spec)]
+    listed = " ".join(q(str(point)) for point in points)
     lines = [
-        f"podpid=$(cat {shlex.quote(str(pod / 'pid'))})",
+        f"podpid=$(cat {q(str(pod / 'pid'))})",
         *_held(
             _host("nsenter"),
             *("--target", "$podpid", "--user", "--net"),
@@ -256,6 +267,25 @@ def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> C
             *("--propagation", "unchanged"),
         ),
         *_published("$pid", scratch / "pid"),
+        f"mkdir -p {listed}",
+        "fuse=",
+        *(
+            line
+            for image, point in _mounts(spec)
+            for line in (
+                f"{mount} {_host('squashfuse')} -f {q(str(image))} {q(str(point))} &",
+                'fuse="$fuse $!"',
+            )
+        ),
+        # The mount table names a mount by its resolved path, which a symlinked
+        # /opt/scratch hides; mountpoint resolves it.
+        (
+            f"mounted() {{ for p in {listed}; do {mount} {_host('mountpoint')} -q $p"
+            " || return 1; done; }"
+        ),
+        "for _ in $(seq 200); do mounted && break; sleep 0.05; done",
+        "mounted || exit 125",
+        *_published("$fuse", scratch / "fuse"),
         f"{_host('nsenter')} --target $pid --user {' '.join(own)} --net /bin/sh {setup}",
         *_published("$?", scratch / "exit"),
         "wait $holder",
@@ -323,6 +353,40 @@ def exec_command(
         env=env,
         stdin=stdin,
         output=output,
+        timeout_sec=timeout_sec,
+    )
+
+
+def unmount_command(spec: Spec, *, pid: int, timeout_sec: float) -> Command:
+    """Return the host command that unmounts a service's root, then its images.
+
+    Each squashfuse server exits once its image is unmounted. Run it after the
+    service's pid namespace has emptied, so no process still reads them.
+
+    Args:
+      spec: The service.
+      pid: One of its squashfuse servers, which hold its mount namespace.
+      timeout_sec: When it is killed.
+
+    Returns:
+      command: For a ``Runner``.
+
+    """
+    q = shlex.quote
+    # Lazy, as a plain unmount of the overlay waits on a stopped or hung server.
+    umount = f"{_host('umount')} -l"
+    script = "; ".join(
+        [
+            f"{_host('umount')} -R -l {q(str(spec.root))}",
+            *(f"{umount} {q(str(point))}" for _, point in _mounts(spec)),
+        ],
+    )
+    return Command(
+        argv=[
+            *(_host("nsenter"), "--target", str(pid), "--user", "--mount"),
+            *("/bin/sh", "-c", script),
+        ],
+        cwd=spec.upper.parent,
         timeout_sec=timeout_sec,
     )
 
@@ -567,25 +631,26 @@ def _ranges(etc: Path) -> tuple[tuple[int, int], tuple[int, int]] | None:
     return None if uids is None or gids is None else (uids, gids)
 
 
+def _mounts(spec: Spec) -> list[tuple[Path, Path]]:
+    """Return each of ``spec``'s images and where it is mounted, topmost first."""
+    return [
+        (image, spec.upper.parent / f"image{i}") for i, image in enumerate(spec.images)
+    ]
+
+
 def _setup_script(spec: Spec, *, binds: Sequence[Bind], ready: Path) -> str:
     """Return the script that builds the sandbox in its namespaces, then runs it."""
     root = spec.root
     dev = root / "dev"
     q = shlex.quote
-    mounts = [
-        (image, spec.upper.parent / f"image{i}") for i, image in enumerate(spec.images)
-    ]
-    lower = ":".join(str(layer) for layer in [*spec.layers, *(p for _, p in mounts)])
+    points = [point for _, point in _mounts(spec)]
+    lower = ":".join(str(layer) for layer in [*spec.layers, *points])
     options = f"lowerdir={lower},upperdir={spec.upper},workdir={spec.work},userxattr"
     lines = [
         "set -eu",
         "umask 022",
         'image_path="$PATH"',
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-        *(
-            f"mkdir -p {q(str(point))} && {_host('squashfuse')} {q(str(image))} {q(str(point))}"
-            for image, point in mounts
-        ),
         f"mkdir -p {q(str(root))}",
         f"mount -t overlay overlay -o {q(options)} {q(str(root))}",
         f"mount -t proc proc {q(str(root / 'proc'))}",

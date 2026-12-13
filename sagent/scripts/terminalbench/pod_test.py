@@ -53,27 +53,55 @@ class _Host:
     killed: set[str] = field(default_factory=set[str])
     """Services whose sandbox starts, then dies without its process ending."""
 
+    stuck: set[str] = field(default_factory=set[str])
+    """Services whose pid namespace outlives its kill, and squashfuse its unmount."""
+
+    alive: dict[int, str] = field(default_factory=dict[int, str])
+    """Each live namespace and squashfuse pid, and the service it belongs to."""
+
+    spawned: list[list[str]] = field(default_factory=list[list[str]])
     now: float = 0.0
 
     def spawn(self, command: Command) -> _Process:
+        self.spawned.append(list(command.argv))
         script = Path(command.argv[-1])
         name = "pod" if script.name == "pod.sh" else script.parent.name
         self.events.append(f"start {name}")
         if name in self.broken:
             return _Process(name=name, events=self.events, code=125)
-        _ = (script.parent / "pid").write_text("7\n")
-        if name != "pod":
+        pid = 100 + sum(e.startswith("start ") for e in self.events)
+        if name == "pod":
+            _ = (script.parent / "pid").write_text("7\n")
+        else:
+            _ = (script.parent / "pid").write_text(f"{pid + 1000}\n")
+            _ = (script.parent / "fuse").write_text(f"{pid + 2000}\n")
             _ = (script.parent / "ready").write_text("")
+            self.alive |= {pid + 1000: name, pid + 2000: name}
         if name in self.exits:
             _ = (script.parent / "exit").write_text(f"{self.exits[name]}\n")
         code = -9 if name in self.killed else None
-        pid = 100 + sum(e.startswith("start ") for e in self.events)
         return _Process(name=name, events=self.events, code=code, pid=pid)
+
+    def signal(self, pid: int, signum: int) -> None:
+        if pid not in self.alive:
+            raise ProcessLookupError(pid)
+        name = self.alive[pid]
+        self.events.append(f"end {name} {signum}")
+        if name not in self.stuck:
+            del self.alive[pid]
+
+    def process_start(self, pid: int) -> int | None:
+        return 1 if pid in self.alive else None
 
     def run(self, command: Command) -> Exit:
         argv = list(command.argv)
         # A command runs from its service's directory, which the test names after it.
         name = command.cwd.name
+        if "umount" in argv[-1]:
+            self.events.append(f"unmount {name}")
+            if name not in self.stuck:
+                self.alive = {p: n for p, n in self.alive.items() if n != name}
+            return Exit(code=0)
         if argv[-1] == "probe":
             results = self.probes[name]
             code = results.pop(0) if len(results) > 1 else results[0]
@@ -83,7 +111,8 @@ class _Host:
         return Exit(code=0)
 
     def sleep(self, seconds: float) -> None:
-        self.now += seconds
+        # Rounded, so many 50 ms polls add up to the time they stand for.
+        self.now = round(self.now + seconds, 6)
 
     def clock(self) -> float:
         return self.now
@@ -93,9 +122,12 @@ class _Host:
             images=tmp_path,
             run=self.run,
             spawn=self.spawn,
+            signal=self.signal,
+            process_start=self.process_start,
             sleep=self.sleep,
             clock=self.clock,
             start_sec=1.0,
+            stop_sec=2.0,
         )
 
 
@@ -167,10 +199,17 @@ def test_running_starts_services_after_what_they_need_and_kills_them_all(
             "probe db 0",
         ]
         assert sorted(pod.started) == ["db", "main", "seed"]
-        assert pod.started["main"].pid == 7
+        assert pod.started["main"].pid == 1104
         fake.events.clear()
         pod.stop("seed")
-    assert fake.events == ["kill seed", "kill main", "kill seed", "kill db", "kill pod"]
+    # Each service's namespace dies before its images are unmounted, then the pod.
+    assert fake.events == [
+        *("end seed 9", "unmount seed", "kill seed"),
+        *("end main 9", "unmount main", "kill main"),
+        *("end db 9", "unmount db", "kill db"),
+        "kill pod",
+    ]
+    assert fake.alive == {}
     pod_script = (tmp_path / "pod" / "pod.sh").read_text()
     assert "pasta" in pod_script
     assert (tmp_path / "pod" / "hosts").read_text().endswith("\tmain seed db\n")
@@ -188,7 +227,7 @@ def test_running_runs_commands_in_the_named_service(tmp_path: Path) -> None:
 
     with running(
         services,
-        host=Host(images=tmp_path, run=run, spawn=fake.spawn),
+        host=replace(host, run=run),
         scratch=tmp_path / "pod",
         network=False,
     ) as pod:
@@ -197,12 +236,18 @@ def test_running_runs_commands_in_the_named_service(tmp_path: Path) -> None:
         _ = pod.copy("main", "/out", tree=tmp_path / "tree", exclude=("*.pyc",))
         log = tmp_path / "place.txt"
         _ = pod.place("main", tmp_path / "tree" / "out", target="/out", output=log)
-    del host
-    ran, given, copied, placed = seen
-    assert (placed.argv[2], placed.cwd, placed.output) == ("7", tmp_path / "tree", log)
+    ran, given, copied, placed, unmounted = seen
+    assert (placed.argv[2], placed.cwd, placed.output) == (
+        "1102",
+        tmp_path / "tree",
+        log,
+    )
     assert placed.argv[-1].startswith(f"p={tmp_path}/main/root;")
     assert ran.argv[-1] == "ls"
-    assert tuple(ran.argv[1:3]) == ("--target", "7")
+    assert tuple(ran.argv[1:3]) == ("--target", "1102")
+    # Teardown unmounts through squashfuse's own namespaces: the service's are gone.
+    assert tuple(unmounted.argv[1:3]) == ("--target", "2102")
+    assert unmounted.timeout_sec == host.stop_sec
     assert (ran.stdin, ran.timeout_sec, dict(ran.env)) == ("x", 5.0, {})
     assert (dict(given.env), given.output) == ({"A": "b"}, tmp_path / "o.txt")
     assert "--exclude='*.pyc'" in copied.argv[-1]
@@ -321,7 +366,9 @@ def test_running_names_a_sandbox_that_did_not_start(
         ),
     ):
         pass
-    assert fake.events[-1] == "kill pod"
+    # A sandbox that failed to start is killed too, not left to outlive the pod.
+    killed = ["kill pod"] if broken == "pod" else ["kill db", "kill pod"]
+    assert fake.events[-len(killed) :] == killed
 
 
 def test_running_gives_a_sandbox_its_start_time_and_no_more(tmp_path: Path) -> None:
@@ -420,8 +467,41 @@ def test_live_downs_every_pod_through_its_own_teardown(tmp_path: Path) -> None:
         assert not (tmp_path / "pod" / "sessions.json").exists()
         fake.events.clear()
     # Leaving the pod tears it down again, harmlessly, and it is no longer live.
-    assert fake.events == ["kill main", "kill pod"]
+    assert fake.events == ["kill pod"]
     assert live.down_all() == []
+
+
+def test_down_unmounts_a_service_whose_namespace_already_ended(tmp_path: Path) -> None:
+    fake = _Host()
+    with running(
+        _services(tmp_path, Service(name="main", image=Image())),
+        host=fake.host(tmp_path),
+        scratch=tmp_path / "pod",
+        network=False,
+    ) as pod:
+        del fake.alive[pod.started["main"].pid]
+        fake.events.clear()
+    assert fake.events == ["unmount main", "kill main", "kill pod"]
+
+
+def test_down_gives_a_namespace_and_its_servers_their_stop_time_each(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake = _Host(stuck={"main"})
+    with running(
+        _services(tmp_path, Service(name="main", image=Image())),
+        host=replace(fake.host(tmp_path), nice=5),
+        scratch=tmp_path / "pod",
+        network=False,
+    ):
+        fake.events.clear()
+    assert fake.events == ["end main 9", "unmount main", "kill main", "kill pod"]
+    # Forty 50 ms polls for the namespace, then forty for squashfuse.
+    assert fake.now == 4.0
+    assert caplog.text.count("main did not end") == 2
+    # The service's sandbox runs at the host's niceness.
+    assert fake.spawned[1][1:3] == ["-n", "5"]
 
 
 def _left(tmp_path: Path, scratch: Path) -> Started:
@@ -481,6 +561,17 @@ def test_reap_spares_a_pid_now_held_by_another_process(tmp_path: Path) -> None:
 def test_reap_finds_nothing_without_a_record(tmp_path: Path) -> None:
     assert not reap(tmp_path / "pod")
     assert pod_module.started_at(_owner_gone(tmp_path)) is None
+
+
+def test_started_at_counts_an_unreaped_process_as_gone(tmp_path: Path) -> None:
+    ended = spawn(Command(argv=["true"], cwd=tmp_path))
+    try:
+        stat = Path(f"/proc/{ended.pid}/stat")
+        while stat.read_bytes().rpartition(b")")[2].split()[0] != b"Z":
+            pass
+        assert pod_module.started_at(ended.pid) is None
+    finally:
+        _ = ended.popen.wait()
 
 
 def test_started_at_reads_the_start_past_a_command_name_with_spaces_and_parens(

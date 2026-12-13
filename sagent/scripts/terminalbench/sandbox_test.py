@@ -27,6 +27,7 @@ from sagent.scripts.terminalbench.sandbox import (
     remove,
     service_command,
     subordinate_ids,
+    unmount_command,
 )
 
 
@@ -183,7 +184,11 @@ def test_service_command_joins_the_pod_then_builds_the_sandbox(tmp_path: Path) -
     built = service_command(spec, pod=pod, scratch=scratch, nice=19)
     script = scratch / "service.sh"
     assert list(built.argv) == ["/host/nice", "-n", "19", "/host/sh", str(script)]
-    assert (built.env, built.output) == (spec.env, scratch / "output.txt")
+    assert (built.env, built.output, built.cwd) == (
+        spec.env,
+        scratch / "output.txt",
+        scratch,
+    )
     assert "secret" not in script.read_text()
     assert _parses(script)
     lines = script.read_text().splitlines()
@@ -192,8 +197,25 @@ def test_service_command_joins_the_pod_then_builds_the_sandbox(tmp_path: Path) -
         "/host/nsenter --target $podpid --user --net /host/unshare --mount --pid --ipc"
         " --uts --propagation unchanged --fork --kill-child /host/sleep infinity &"
     )
-    assert lines[-4:] == [
+    # Squashfuse joins the user and mount namespaces only: outside the pid one,
+    # killing the service cannot kill the server its readers wait on.
+    mount = "/host/nsenter --target $pid --user --mount"
+    images = f"{tmp_path}/t/image0 {tmp_path}/t/image1"
+    assert lines[-14:] == [
         f"echo $pid > {scratch}/pid.partial && mv {scratch}/pid.partial {scratch}/pid",
+        f"mkdir -p {images}",
+        "fuse=",
+        f"{mount} /host/squashfuse -f {tmp_path}/a.sqsh {tmp_path}/t/image0 &",
+        'fuse="$fuse $!"',
+        f"{mount} /host/squashfuse -f {tmp_path}/b.sqsh {tmp_path}/t/image1 &",
+        'fuse="$fuse $!"',
+        (
+            f"mounted() {{ for p in {images}; do {mount} /host/mountpoint -q $p"
+            " || return 1; done; }"
+        ),
+        "for _ in $(seq 200); do mounted && break; sleep 0.05; done",
+        "mounted || exit 125",
+        f"echo $fuse > {scratch}/fuse.partial && mv {scratch}/fuse.partial {scratch}/fuse",
         (
             "/host/nsenter --target $pid --user --mount --pid --ipc --uts --net"
             f" /bin/sh {scratch}/setup.sh"
@@ -226,15 +248,6 @@ def test_service_setup_mounts_the_overlay_and_binds_then_runs_the_process(
         "umask 022",
         'image_path="$PATH"',
         "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-        # Mounted in the sandbox's own namespaces, each file keeps its owner.
-        (
-            f"mkdir -p {tmp_path}/t/image0"
-            f" && /host/squashfuse {tmp_path}/a.sqsh {tmp_path}/t/image0"
-        ),
-        (
-            f"mkdir -p {tmp_path}/t/image1"
-            f" && /host/squashfuse {tmp_path}/b.sqsh {tmp_path}/t/image1"
-        ),
         f"mkdir -p {root}",
         (
             f"mount -t overlay overlay -o lowerdir={tmp_path}/tree:{tmp_path}/t/image0"
@@ -332,6 +345,20 @@ def test_exec_command_joins_the_service_and_its_root(tmp_path: Path) -> None:
     )
     elsewhere = exec_command(spec, ["ls"], pid=42, env={}, workdir="/srv")
     assert "/srv" in elsewhere.argv
+
+
+def test_unmount_command_unmounts_the_overlay_then_the_images(tmp_path: Path) -> None:
+    spec = _spec(tmp_path)
+    built = unmount_command(spec, pid=9, timeout_sec=5.0)
+    # Lazy: a squashfuse server that no longer answers cannot hold the unmount.
+    assert list(built.argv) == [
+        *("/host/nsenter", "--target", "9", "--user", "--mount", "/bin/sh", "-c"),
+        (
+            f"/host/umount -R -l {spec.root}; /host/umount -l {tmp_path}/t/image0;"
+            f" /host/umount -l {tmp_path}/t/image1"
+        ),
+    ]
+    assert (built.cwd, built.timeout_sec) == (spec.upper.parent, 5.0)
 
 
 def _copied(tmp_path: Path, source: str, exclude: tuple[str, ...] = ()) -> Path:
