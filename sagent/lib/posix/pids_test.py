@@ -245,10 +245,11 @@ async def test_a_pid_is_read_once_its_file_holds_one(
     reading = asyncio.create_task(written_pid(path))
     await polls.after(1)
     path.write_text("")
-    await polls.after(polls.count + 1)
+    await polls.after(len(polls.waited) + 1)
     assert not reading.done()
     path.write_text("4242\n")
     assert await asyncio.wait_for(reading, timeout=0.5) == 4242
+    assert set(polls.waited) == {0.01}
 
 
 @pytest.mark.asyncio
@@ -563,22 +564,21 @@ def _kill_noting(
 
 
 class _Polls:
-    """Stands in for ``pids``' wait between reads, counting each read that found nothing."""
+    """Stands in for ``pids``' wait between reads, noting each read that found nothing."""
 
     def __init__(self) -> None:
-        self.count = 0
+        self.waited: list[float] = []
         self._polled = asyncio.Event()
 
     async def sleep(self, seconds: float) -> None:
-        del seconds
-        self.count += 1
+        self.waited.append(seconds)
         self._polled.set()
         await asyncio.sleep(0)
 
     async def after(self, count: int) -> None:
         """Return once ``count`` reads have found nothing."""
         async with asyncio.timeout(5):
-            while self.count < count:
+            while len(self.waited) < count:
                 self._polled.clear()
                 _ = await self._polled.wait()
 

@@ -102,7 +102,20 @@ class BillingError(Exception):
 
 
 class ContextOverflowError(Exception):
-    """The request has more tokens than the model's window."""
+    """The request has more tokens than the model's window.
+
+    Args:
+      message: What failed.
+      tokens: The request's tokens, as the vendor counted them; ``0`` when it
+        did not say.
+      limit: The most the vendor takes; ``0`` when it did not say.
+
+    """
+
+    def __init__(self, message: str, *, tokens: int = 0, limit: int = 0) -> None:
+        super().__init__(message)
+        self.tokens = tokens
+        self.limit = limit
 
 
 class RequestTooLargeError(Exception):

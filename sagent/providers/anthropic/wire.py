@@ -441,7 +441,13 @@ def to_exception(
     if status == 413 or kind == "request_too_large":
         return RequestTooLargeError(text)
     if "prompt is too long" in lower:
-        return ContextOverflowError(text)
+        # "prompt is too long: 1376130 tokens > 1000000 maximum" (2026-12-14).
+        counted = re.search(r"(\d+) tokens > (\d+) maximum", text)
+        return ContextOverflowError(
+            text,
+            tokens=int(counted[1]) if counted else 0,
+            limit=int(counted[2]) if counted else 0,
+        )
     if kind == "invalid_request_error" and _blocked(lower):
         return RefusedError(text)
     # A spent monthly cap is a 429 too, with no ``retry-after``, until the month turns.

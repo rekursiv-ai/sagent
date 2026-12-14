@@ -161,8 +161,6 @@ selfhosted = [
     "auto-round>=0.16.1",
     "compressed-tensors>=0.20.1",
     "kernels>=0.18.0",
-    "nvidia-cudnn-cu13>=9.19.0.56 ; sys_platform == 'linux'",
-    "nvidia_cudnn_frontend>=1.32.1 ; sys_platform == 'linux'",
     "protobuf>=6.33.6",
     "safetensors>=0.8.0",
     "sentencepiece>=0.2.2",
@@ -833,9 +831,10 @@ conflicts = [[
     {extra = "cu130"},
     {extra = "cu134"},
 ]]
+# The torch stack ships no PyPy wheels (cuda-bindings).
 environments = [
-    "sys_platform == 'linux'",
-    "sys_platform == 'darwin'",
+    "sys_platform == 'linux' and platform_python_implementation == 'CPython'",
+    "sys_platform == 'darwin' and platform_python_implementation == 'CPython'",
 ]
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",

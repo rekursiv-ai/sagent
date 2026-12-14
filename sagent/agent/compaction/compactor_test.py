@@ -2075,6 +2075,38 @@ async def test_an_overflow_with_small_results_retains_the_oldest_prefix(
 
 
 @pytest.mark.asyncio
+async def test_an_overflow_that_counts_its_tokens_cuts_to_what_fits(
+    tmp_path: Path,
+) -> None:
+    """Sol's counts undercut Opus by half: one entry shorter overflowed every try."""
+    history = tuple(
+        e
+        for i in range(30)
+        for e in (_user(f"ask {i} " + "x" * 1_000), _turn(f"answer {i} " + "y" * 1_000))
+    )
+    provider, agent = _agent(
+        tmp_path,
+        capability=_capability(window=20_000, response=500),
+    )
+    compactor = SummaryCompactor(agent)
+
+    def overflow(request: Request) -> Response:
+        raise ContextOverflowError(
+            "prompt is too long",
+            tokens=2 * compactor._request_size(agent.model, request),
+            limit=20_000,
+        )
+
+    provider.replies.extend([overflow, *[_SUMMARY] * 8])
+
+    _ = await _compact(compactor, agent, history)
+
+    first, second = (_texts(_sent(r)) for r in provider.requests[:2])
+    assert first[: len(second)] == second
+    assert len(second) * 3 <= len(first) * 2
+
+
+@pytest.mark.asyncio
 async def test_an_overflowing_indivisible_pair_is_not_discarded(tmp_path: Path) -> None:
     provider, agent = _agent(tmp_path, ContextOverflowError("too long"))
     history = (

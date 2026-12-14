@@ -193,6 +193,7 @@ class TokenAccounting:
         Returns:
           tokens: A matching measured prefix plus the remaining blocks. No count
             from a modified prefix is reused; changed framing uses block estimates.
+            Another tokenizer's prefix counts no less than the characters estimate.
 
         """
         request = bound(request)
@@ -204,23 +205,43 @@ class TokenAccounting:
             for m in self._prompts.values()
             if m.frame == snapshot.frame and m.prefix in prefixes
         ]
-        if matching:
-            best = max(
-                matching,
-                key=lambda m: (m.tokenizer == snapshot.tokenizer, m.records),
-            )
-            return best.prompt + self._block_tokens(
-                request.records[best.records :],
-                snapshot.hashes[best.records :],
-                chain[best.records :],
-                model=model,
-            )
+        best = max(
+            matching,
+            key=lambda m: (m.tokenizer == snapshot.tokenizer, m.records),
+            default=None,
+        )
+        measured = (
+            []
+            if best is None
+            else [
+                best.prompt
+                + self._block_tokens(
+                    request.records[best.records :],
+                    snapshot.hashes[best.records :],
+                    chain[best.records :],
+                    model=model,
+                ),
+            ]
+        )
+        if best is not None and best.tokenizer == snapshot.tokenizer:
+            return measured[0]
+        # Another tokenizer's count is in its own units: what Sol counted as 707k
+        # tokens Opus read as 1.38M, so taken as is it undercounts a switch.
         chars = sum(map(len, request.system)) + sum(
             len(_encoded(tool)) for tool in _tools(request)
         )
-        return int(
-            chars / model.capability.approx_chars_per_token,
-        ) + self._block_tokens(request.records, snapshot.hashes, chain, model=model)
+        return max(
+            [
+                *measured,
+                int(chars / model.capability.approx_chars_per_token)
+                + self._block_tokens(
+                    request.records,
+                    snapshot.hashes,
+                    chain,
+                    model=model,
+                ),
+            ],
+        )
 
     def estimate_block(
         self,
@@ -236,7 +257,8 @@ class TokenAccounting:
 
         Returns:
           tokens: Whole measured groups plus character estimates only for unmeasured
-            records. Subsets of a measured group are not exact individual counts.
+            records. Subsets of a measured group are not exact individual counts;
+            another tokenizer's group counts no less than its characters estimate.
 
         """
         records = tuple(
@@ -270,10 +292,18 @@ class TokenAccounting:
             if found is None:
                 total += _estimated(records[at], model=model)
                 at += 1
-            else:
-                size, tokens = found
-                total += tokens
-                at += size
+                continue
+            size, tokens, own = found
+            # Another tokenizer's count, in its own units, as ``estimate_request``.
+            total += (
+                tokens
+                if own
+                else max(
+                    tokens,
+                    sum(_estimated(r, model=model) for r in records[at : at + size]),
+                )
+            )
+            at += size
         return total
 
     def _block(
@@ -284,7 +314,8 @@ class TokenAccounting:
         start: int,
         tokenizer: str,
         sizes: list[int],
-    ) -> tuple[int, int] | None:
+    ) -> tuple[int, int, bool] | None:
+        """Return the measured group at ``start``: size, count, and if ``tokenizer``'s."""
         choices = [
             (
                 size,
@@ -295,10 +326,10 @@ class TokenAccounting:
         ]
         for size, counts in choices:
             if tokenizer in counts:
-                return size, counts[tokenizer]
+                return size, counts[tokenizer], True
         for size, counts in choices:
             if counts:
-                return size, next(reversed(counts.values()))
+                return size, next(reversed(counts.values())), False
         return None
 
     # The chain at both ends names the slice and everything before it, so a key

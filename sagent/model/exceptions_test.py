@@ -43,6 +43,14 @@ def test_a_rate_limit_names_the_window_spent_if_told() -> None:
     assert untold.limit == ""
 
 
+def test_an_overflow_carries_the_count_the_vendor_named_if_told() -> None:
+    told = ContextOverflowError("too long", tokens=1_376_130, limit=1_000_000)
+    untold = ContextOverflowError("too long")
+
+    assert (str(told), told.tokens, told.limit) == ("too long", 1_376_130, 1_000_000)
+    assert (untold.tokens, untold.limit) == (0, 0)
+
+
 def test_no_advised_wait_is_zero() -> None:
     assert RetryableError("x").retry_after_sec == 0.0
     assert DisconnectedError("x").retry_after_sec == 0.0
