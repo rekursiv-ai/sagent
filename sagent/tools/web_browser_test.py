@@ -60,8 +60,10 @@ def tool() -> Tool:
 
 @pytest.fixture
 def unsearched() -> dict[str, object]:
-    """Return the page-search fields a call that searches nothing forwards."""
+    """Return the search and workflow fields a plain action forwards."""
     return {
+        "operation": "",
+        "params": {},
         "pattern": "",
         "ignore_case": False,
         "before": 0,
@@ -83,6 +85,8 @@ def test_schema_and_secret_safe_summary(
     props = from_plain(tool.schema["properties"], dict[str, object])
     assert set(props) == {
         "action",
+        "backend",
+        "profile",
         "tab_id",
         "url",
         "selector",
@@ -207,6 +211,7 @@ async def test_inspection_is_structured_and_image_is_an_attachment(
         "truncated": True,
         "mode": None,
         "restarted": False,
+        "data": {},
         "elements": [
             {
                 "selector": "#p",
@@ -259,6 +264,8 @@ async def test_page_search_is_forwarded_for_wesearch_to_run(
             "max_chars": 20_000,
             "timeout_sec": 30,
             **searched,
+            "operation": "",
+            "params": {},
             "session": context.fetch_session,
         },
     ]
@@ -282,6 +289,57 @@ async def test_errors_are_tool_results(
     assert result.is_error is True
     assert result.result == WebBrowserResult(action="inspect", exit_code=1)
     assert "Unknown tab" in result.text()
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_reaches_the_sessions_browser_backend(
+    tool: Tool,
+    calls: Calls,
+) -> None:
+    calls.result = BrowserResult(data={"outcome": "pending", "request": 4})
+    context = ToolContext(fetch_session=FetchSession(browser_backend="extension"))
+    result = await settled(
+        tool.call(
+            context,
+            {
+                "action": "workflow",
+                "tab_id": "t",
+                "operation": "takeover",
+                "params": {"reason": "sign in"},
+            },
+        ),
+    )
+    assert calls.seen[0]["operation"] == "takeover"
+    assert calls.seen[0]["params"] == {"reason": "sign in"}
+    assert calls.seen[0]["session"] is context.fetch_session
+    body = json_loads(result.text(), dict[str, object])
+    assert body["data"] == {"outcome": "pending", "request": 4}
+
+
+@pytest.mark.asyncio
+async def test_backend_overrides_reuse_the_profile_session(
+    tool: Tool,
+    calls: Calls,
+) -> None:
+    async with FetchSession(browser_backend="isolated", browser_profile="") as default:
+        context = ToolContext(fetch_session=default)
+        selections: tuple[dict[str, PlainTree], ...] = (
+            {"backend": "extension", "profile": "work"},
+            {},
+            {"backend": "extension", "profile": "work"},
+            {"backend": "extension"},
+        )
+        for selection in selections:
+            assert not (
+                await settled(tool.call(context, {"action": "tabs", **selection}))
+            ).is_error
+        first, unchanged, again, unnamed = (call["session"] for call in calls.seen)
+        assert unchanged is default
+        assert isinstance(first, FetchSession)
+        assert first is again
+        assert (first.browser_backend, first.browser_profile) == ("extension", "work")
+        assert isinstance(unnamed, FetchSession)
+        assert (unnamed.browser_backend, unnamed.browser_profile) == ("extension", "")
 
 
 def test_serialization_is_per_tab_not_global(tool: Tool) -> None:

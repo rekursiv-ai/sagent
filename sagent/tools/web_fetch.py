@@ -22,6 +22,7 @@ import time
 
 from treekle import PlainTree, mutable
 from wesearch.fetch import Extractor, PolicyParams, Transport
+from wesearch.fetch.types import BrowserBackend
 from wesearch.mcp.types import FetchBodyParamsSchema, FetchMethod
 from wesearch.types.errors import BotDetectionError, FetchError
 from wesearch.types.params import NO_BODY
@@ -57,6 +58,11 @@ class WebFetch:
         """What the model passes."""
 
         url: Annotated[str, FetchBodyParamsSchema.url.description]
+        backend: Annotated[
+            BrowserBackend | None,
+            FetchBodyParamsSchema.backend.description,
+        ] = None
+        profile: Annotated[str, FetchBodyParamsSchema.profile.description] = ""
         method: Annotated[FetchMethod, FetchBodyParamsSchema.method.description] = "GET"
         transport: Annotated[
             Transport | None,
@@ -199,9 +205,14 @@ class WebFetch:
         )
         key = (a.url, policy.transport, policy.extractor)
         started = time.monotonic()
-        text = self._cache.get(key) if a.method == "GET" else None
-        if text is None:
-            try:
+        try:
+            session = context.fetch_session.select_browser(
+                backend=a.backend,
+                profile=a.profile,
+            )
+            cacheable = a.method == "GET" and session.browser_backend == "isolated"
+            text = self._cache.get(key) if cacheable else None
+            if text is None:
                 fetched = await asyncio.to_thread(
                     fetch_web,
                     a.url,
@@ -209,21 +220,21 @@ class WebFetch:
                     json_body=NO_BODY if a.json is None else mutable(a.json),
                     form_body=None if a.form is None else dict(a.form),
                     policy=policy,
-                    session=context.fetch_session,
+                    session=session,
                 )
-            except BotDetectionError as e:
-                return ToolOutput(
-                    stderr=(e.explain(a.url),),
-                    result=WebFetchResult(exit_code=1),
-                )
-            except (FetchError, ValueError, OSError) as e:
-                return ToolOutput(
-                    stderr=(f"Fetch failed: {e}",),
-                    result=WebFetchResult(exit_code=1),
-                )
-            text = fetched.text
-            if a.method == "GET":
-                self._cache[key] = text
+                text = fetched.text
+                if cacheable:
+                    self._cache[key] = text
+        except BotDetectionError as e:
+            return ToolOutput(
+                stderr=(e.explain(a.url),),
+                result=WebFetchResult(exit_code=1),
+            )
+        except (FetchError, ValueError, OSError) as e:
+            return ToolOutput(
+                stderr=(f"Fetch failed: {e}",),
+                result=WebFetchResult(exit_code=1),
+            )
         lines = text.splitlines(keepends=True)
         note = f"\n... ({len(lines):,} more lines omitted)"
         body, kept = context.fit(lines, reserve=len(note))

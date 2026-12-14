@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated
 
@@ -10,6 +11,8 @@ import asyncio
 from treekle import PlainTree, json_dumps
 from wesearch import browser
 from wesearch.browser import BrowserAction, BrowserError, BrowserMode
+from wesearch.chrome.workflows import BrowserOperation
+from wesearch.fetch.types import BrowserBackend
 from wesearch.mcp.types import BrowserParamsSchema, browser_data
 from wesearch.types.errors import FetchError
 
@@ -26,8 +29,6 @@ from sagent.tools.types import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from sagent.tools.types import ToolContext
 
 
@@ -43,6 +44,11 @@ class WebBrowser:
         """What the model passes."""
 
         action: Annotated[BrowserAction, BrowserParamsSchema.action.description]
+        backend: Annotated[
+            BrowserBackend | None,
+            BrowserParamsSchema.backend.description,
+        ] = None
+        profile: Annotated[str, BrowserParamsSchema.profile.description] = ""
         tab_id: Annotated[str, BrowserParamsSchema.tab_id.description] = ""
         url: Annotated[str, BrowserParamsSchema.url.description] = ""
         selector: Annotated[str, BrowserParamsSchema.selector.description] = ""
@@ -87,6 +93,14 @@ class WebBrowser:
             Arg(minimum=0),
         ] = 0
         multiline: Annotated[bool, BrowserParamsSchema.multiline.description] = False
+        operation: Annotated[
+            BrowserOperation | None,
+            BrowserParamsSchema.operation.description,
+        ] = None
+        params: Annotated[
+            Mapping[str, PlainTree] | None,
+            BrowserParamsSchema.params.description,
+        ] = None
 
     name = "WebBrowser"
     description = (
@@ -105,7 +119,11 @@ class WebBrowser:
         "Screenshots are native images. Reads need no approval. Obtain user approval "
         "before purchases, accepting terms, account changes, or other consequential "
         "externally visible actions. "
-        "Never include filled text in summaries; it may be a password or key."
+        "Never include filled text in summaries; it may be a password or key. "
+        "When wesearch drives a Chrome profile the user paired (the extension "
+        "backend), tabs are this session's own, sites need the user's approval, "
+        "and action='workflow' runs one operation; one needing consent answers "
+        "outcome pending with a request id to poll with operation='request'."
     )
     schema = json_schema(Arguments)
     display: ToolDisplay = field(default=ToolDisplay())
@@ -179,7 +197,12 @@ class WebBrowser:
                 only_matching=a.only_matching,
                 max_count=a.max_count,
                 multiline=a.multiline,
-                session=context.fetch_session,
+                operation=a.operation or "",
+                params=dict(a.params or {}),
+                session=context.fetch_session.select_browser(
+                    backend=a.backend,
+                    profile=a.profile,
+                ),
             )
         except (BrowserError, FetchError, ValueError, OSError) as error:
             return ToolOutput(

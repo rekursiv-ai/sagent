@@ -310,6 +310,28 @@ async def test_a_call_may_choose_transport_and_extractor(
 
 
 @pytest.mark.asyncio
+async def test_extension_fetch_neither_reads_nor_populates_the_http_cache(
+    fetches: Fetches,
+    context: ToolContext,
+) -> None:
+    tool = WebFetch()
+    args = {"url": "https://e.com"}
+    await settled(tool.call(context, args))
+    fetches.text = "signed-in page"
+    for _ in range(2):
+        result = await settled(
+            tool.call(context, {**args, "backend": "extension", "profile": "work"}),
+        )
+        assert result.text() == "signed-in page"
+    assert (await settled(tool.call(context, args))).text() == "page text\n"
+    default, first, again = (call["session"] for call in fetches.seen)
+    assert default is context.fetch_session
+    assert isinstance(first, FetchSession)
+    assert first is again
+    assert (first.browser_backend, first.browser_profile) == ("extension", "work")
+
+
+@pytest.mark.asyncio
 async def test_a_get_is_cached_by_url_transport_and_extractor(
     fetches: Fetches,
     context: ToolContext,
