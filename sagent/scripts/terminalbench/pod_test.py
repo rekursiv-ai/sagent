@@ -6,7 +6,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import os
-import shutil
+import sys
 
 from treekle import json_dumps, json_loads
 
@@ -577,10 +577,15 @@ def test_started_at_counts_an_unreaped_process_as_gone(tmp_path: Path) -> None:
 def test_started_at_reads_the_start_past_a_command_name_with_spaces_and_parens(
     tmp_path: Path,
 ) -> None:
+    # Linux names a process after the file it ran. Not ``sleep``: a multicall
+    # coreutils (uutils) exits at once when run under another name.
     odd = tmp_path / "a) b c"
-    odd.symlink_to(shutil.which("sleep") or "/bin/sleep")
-    process = spawn(Command(argv=[str(odd), "30"], cwd=tmp_path))
+    odd.symlink_to(sys.executable)
+    process = spawn(
+        Command(argv=[str(odd), "-c", "import time; time.sleep(30)"], cwd=tmp_path),
+    )
     try:
+        assert b" (a) b c) " in Path(f"/proc/{process.pid}/stat").read_bytes()
         ticks = os.sysconf("SC_CLK_TCK")
         now = float(Path("/proc/uptime").read_text().split()[0]) * ticks
         assert abs((pod_module.started_at(process.pid) or 0) - now) < 5 * ticks
