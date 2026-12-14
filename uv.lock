@@ -4137,8 +4137,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev19+ge359c0ff3"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#e359c0ff3d39c185e90b056308be6bc9f44facfa" }
+version = "0.1.23.dev22+gfc3997cff"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#fc3997cff426ca4ad78f56f05d64f24c79cf0c2f" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },

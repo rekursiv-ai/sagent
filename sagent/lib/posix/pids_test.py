@@ -102,9 +102,11 @@ async def test_a_name_holding_a_parenthesis_does_not_hide_the_state(
     tmp_path: Path,
 ) -> None:
     """``/proc``'s ``stat`` puts the name in parentheses, and a name may hold ``) Z``."""
+    # Linux names a process after the file it ran. Not ``sleep``: a multicall
+    # coreutils (uutils) exits at once when run under another name.
     program = tmp_path / "x) Z"
-    program.symlink_to("/bin/sleep")
-    child = await asyncio.create_subprocess_exec(str(program), "60")
+    program.symlink_to(sys.executable)
+    child = await asyncio.create_subprocess_exec(str(program), "-c", _SLEEP)
     try:
         assert running(child.pid)
     finally:
