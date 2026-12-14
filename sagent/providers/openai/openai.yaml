@@ -221,6 +221,39 @@ profiles:
       truncates_at_context: true
 
 models:
+# GPT-6.3 Astra has no flex tier and, unlike GPT-6.2, no ultrafast one.
+- model_id: astra-6.3
+  wire_model_id: gpt-6.3-astra
+  profile: reasoning_only
+  knowledge_cutoff: '2026-05-18'
+  prices:
+  - service_tier: auto
+    request: 8.0
+    response: 40.0
+    cache_write: 10.0
+    cache_write_1h: 0.0
+    cache_read: 0.4
+  - service_tier: auto
+    effective_prompt_tokens: 272_000
+    request: 16.0
+    response: 60.0
+    cache_write: 20.0
+    cache_write_1h: 0.0
+    cache_read: 0.8
+  - service_tier: priority
+    request: 16.0
+    response: 80.0
+    cache_write: 20.0
+    cache_write_1h: 0.0
+    cache_read: 0.8
+  - service_tier: priority
+    effective_prompt_tokens: 272_000
+    request: 32.0
+    response: 120.0
+    cache_write: 40.0
+    cache_write_1h: 0.0
+    cache_read: 1.6
+
 # GPT-6.2 has no flex tier; ultrafast is 3x standard through 2027-02-28, 6x after.
 - model_id: astra-6.2
   wire_model_id: gpt-6.2-astra

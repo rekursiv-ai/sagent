@@ -69,6 +69,7 @@ async def _lines(*lines: str) -> AsyncIterator[str]:
 @pytest.mark.parametrize(
     "model_id",
     [
+        "astra-6.3",
         "astra-6.2",
         "sol-6.2",
         "astra-6.0",
