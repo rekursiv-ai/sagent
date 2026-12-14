@@ -1407,13 +1407,22 @@ def test_a_request_too_large_in_bytes(status: int, body: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "message",
-    ["prompt is too long: 250000 tokens > 200000 maximum", "Prompt is too long"],
+    ("message", "tokens", "limit"),
+    [
+        ("prompt is too long: 250000 tokens > 200000 maximum", 250_000, 200_000),
+        ("Prompt is too long", 0, 0),
+    ],
 )
-def test_a_prompt_past_the_window_is_a_context_overflow(message: str) -> None:
+def test_a_prompt_past_the_window_is_a_context_overflow(
+    message: str,
+    tokens: int,
+    limit: int,
+) -> None:
+    """The count it names says how far the request's estimate was off."""
     error = wire.to_exception(400, body=_error("invalid_request_error", message))
     assert isinstance(error, ContextOverflowError)
     assert str(error) == message
+    assert (error.tokens, error.limit) == (tokens, limit)
 
 
 def test_a_tool_schema_naming_the_context_window_is_not_an_overflow() -> None:

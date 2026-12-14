@@ -171,6 +171,32 @@ def test_tokenizer_matches_win_over_newer_other_tokenizer_measurements() -> None
     assert accounting.estimate_request(request, model=other) == 900
 
 
+def test_another_tokenizers_count_is_no_less_than_this_ones_characters() -> None:
+    """Sol's 707k tokens were 1.38M to Opus: taken as is, the switch overflowed."""
+    model = ScriptedProvider(
+        name="one",
+        capability=ModelCapability(model_id="m", tokenizer="dense"),
+    )["m"]
+    other = ScriptedProvider(
+        name="two",
+        capability=ModelCapability(model_id="n", tokenizer="sparse"),
+    )["n"]
+    accounting = TokenAccounting()
+    first = Request(records=(UserMessage(content="x" * 400),))
+    block = (AssistantMessage(content="y" * 400), UserMessage(content="z" * 400))
+    second = replace(first, records=(*first.records, *block))
+    for request, tokens in ((first, 10), (second, 30)):
+        accounting.observe(
+            accounting.capture(request, model=model),
+            tokens=TokenCount(request=tokens),
+        )
+
+    assert accounting.estimate_request(second, model=model) == 30
+    assert accounting.estimate_block(block, model=model) == 20
+    assert accounting.estimate_request(second, model=other) == 300
+    assert accounting.estimate_block(block, model=other) == 200
+
+
 def test_snapshot_freezes_settings_and_records_before_streaming() -> None:
     model = ScriptedProvider()["scripted"]
     accounting = TokenAccounting()

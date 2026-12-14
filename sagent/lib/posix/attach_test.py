@@ -489,6 +489,10 @@ def _shell(address: Path, follower: int, go: int) -> int:
         code = 1
         try:
             os.setpgid(0, 0)
+            # Taken here too, as a shell's child does: the attach sets raw mode
+            # at once, and from the background, before the parent's tcsetpgrp,
+            # that stops it with SIGTTOU. SIGTTOU is still ignored here.
+            os.tcsetpgrp(0, os.getpgrp())
             _ = signal.signal(signal.SIGTTOU, signal.SIG_DFL)
             status = asyncio.run(attach(address, stdin=_Fd(0), stdout=_Fd(1)))
             code = 0 if status is None else status
@@ -562,12 +566,12 @@ class _Shell:
                 while wanted not in self.seen[start:]:
                     await ready.wait()
                     ready.clear()
-                    try:
-                        self.seen += os.read(self._leader, 65_536)
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        raise AssertionError(bytes(self.seen)) from None
+                    self._take()
+        # The screen says where the shell or its job stopped; the timeout alone does not.
+        except TimeoutError:
+            raise AssertionError(
+                f"{wanted!r} not shown in {timeout_sec}s: {bytes(self.seen)!r}",
+            ) from None
         finally:
             loop.remove_reader(self._leader)
         return bytes(self.seen[start:])
@@ -614,6 +618,15 @@ class _Shell:
     def job(self) -> int:
         """The attach's pid, which leads its job's process group."""
         return int(self.seen.split(b"JOB ", 1)[1].split()[0])
+
+    def _take(self) -> None:
+        """Add what the screen holds now to ``seen``; nothing if it holds nothing yet."""
+        try:
+            self.seen += os.read(self._leader, 65_536)
+        except BlockingIOError:
+            pass
+        except OSError:
+            raise AssertionError(bytes(self.seen)) from None
 
 
 @contextlib.contextmanager
@@ -710,6 +723,8 @@ class TestTheTerminalBehavesAsBeforeHosting:
             async with _hosted(short_dir) as (spec, serving):
                 shell.start()
                 _ = await shell.until(b"early")
+                # The job draws ``early`` without waiting for the shell to name it.
+                _ = await shell.line(b"JOB ")
                 os.kill(shell.job, signal.SIGTERM)
                 ended = await shell.line(b"EXIT")
                 alive = await submit(spec.address, text="after")

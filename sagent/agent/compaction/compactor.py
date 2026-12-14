@@ -203,6 +203,8 @@ class SummaryCompactor:
         self._model = model
         self._effort: ThinkingEffort | None = effort
         self.style: Style = style
+        self._scales: dict[str, float] = {}
+        """How many tokens each model counted per one estimated, by its overflows."""
 
     def should_run(self) -> bool:
         """Return whether the next request nears its token or its byte ceiling.
@@ -385,6 +387,7 @@ class SummaryCompactor:
         """
         summarizer = self._model if self._model is not None else model
         instructions = custom_instructions or ""
+        self._scales.clear()
         context = self._restored(tape, context)
         # What no splice can undo, as after a resume, the journal still holds whole.
         sealed_left = any(
@@ -420,7 +423,7 @@ class SummaryCompactor:
                     instructions,
                     keep=self._tail_len(context),
                 )
-        return ContextSplice(
+        splice = ContextSplice(
             ref=mint_ref(),
             mask=full_tape_mask(tape),
             insert_after=None,
@@ -432,6 +435,9 @@ class SummaryCompactor:
             entries_kept_verbatim=kept,
             paired_externally=unpaired_call_ids(replacement),
         )
+        # The next window's calls measure it exactly; a scale would count it twice.
+        self._scales.clear()
+        return splice
 
     # The request is the live one, its system prompt and tools too, so the vendor
     # accepts the thinking in the kept tail as made after its summary.
@@ -820,10 +826,11 @@ class SummaryCompactor:
 
     def _request_size(self, model: Model, request: Request) -> int:
         """Measure unchanged blocks when available, otherwise estimate their size."""
-        return self._agent.runtime.token_accounting.estimate_request(
+        estimated = self._agent.runtime.token_accounting.estimate_request(
             request,
             model=model,
         )
+        return math.ceil(estimated * self._scales.get(_named(model), 1.0))
 
     def _size(self, model: Model, context: Sequence[ModelContextEvent]) -> int:
         """Return the size of the next request were its context ``context``, as sent."""
@@ -957,9 +964,13 @@ class SummaryCompactor:
         request = runtime.sending(request)
         snapshot = runtime.token_accounting.capture(request, model=model)
         reply = None
-        async for event in model.stream(request):
-            if isinstance(event, Response):
-                reply = event
+        try:
+            async for event in model.stream(request):
+                if isinstance(event, Response):
+                    reply = event
+        except ContextOverflowError as exc:
+            self._calibrate(model, request, counted=exc.tokens)
+            raise
         if reply is None:
             raise RuntimeError("The model ended its stream without a reply.")
         measurement = runtime.token_accounting.observe(snapshot, tokens=reply.tokens)
@@ -969,6 +980,17 @@ class SummaryCompactor:
             measurement=measurement,
         )
         return replace(reply, measurement=measurement)
+
+    # An overflow that names its count says how far off the estimate was: what
+    # another model measured, or characters, can undercount by half. Each later
+    # sizing of this compaction scales by it, so a retry cuts to what fits rather
+    # than one entry shorter.
+    def _calibrate(self, model: Model, request: Request, *, counted: int) -> None:
+        """Scale ``model``'s sizings by the tokens it ``counted`` in ``request``."""
+        estimated = self._request_size(model, request)
+        if counted > estimated > 0:
+            name = _named(model)
+            self._scales[name] = self._scales.get(name, 1.0) * counted / estimated
 
     def _enrich(
         self,
@@ -1513,6 +1535,11 @@ def _room(model: Model, request: int) -> int:
     if limits.truncates_at_context is True or limits.max_request_tokens <= 0:
         return 0
     return max(1, _request_ceiling(model) - request)
+
+
+def _named(model: Model) -> str:
+    """Return ``PROVIDER/MODEL``, the model a scale was learned of."""
+    return f"{model.provider.name}/{model.capability.model_id}"
 
 
 def _tokens(model: Model, entries: Sequence[ModelContextEvent]) -> int:

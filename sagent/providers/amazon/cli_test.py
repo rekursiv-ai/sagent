@@ -362,8 +362,8 @@ async def test_a_reply_s_parallel_calls_are_all_held_before_the_turn_yields(
         ]
         answer_held(results, held=turn.calls, mount=mount)
         replies: list[str] = []
-        for call in reversed(turn.calls):
-            (block,) = (await mount.hold("Echo", arguments=call.arguments)).content
+        for tool_call in reversed(turn.calls):
+            (block,) = (await mount.hold("Echo", arguments=tool_call.arguments)).content
             assert isinstance(block, mcp_types.TextContent)
             replies.append(block.text)
         assert replies == ["echo 2", "echo 1", "echo 0"]
