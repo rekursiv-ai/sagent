@@ -216,8 +216,11 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
     }
     assert {(p, m) for p, m, f in named if f == "catalogued"} == {
         ("anthropic", "Claude Mythos Preview"),
+        ("anthropic", "Claude Sonnet 4.5"),
         ("google", "gemini-3-pro-preview"),
         ("google", "gemini-robotics-er-2-preview"),
+        ("google", "gemini-nano-banana-3"),
+        ("google", "gemini-nano-banana-2.1"),
         ("google-cli", "gemini-pro-orchestrator"),
         ("google-cli", "gemini-pro-orchestrator-neon"),
         ("google-cli", "gemini-pro-orchestrator-argon"),
@@ -240,7 +243,7 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         ("vertex", "gemini-carbon-4.0"),
         ("vertex", "gemini-argon-4.0"),
     }
-    assert len(named) == 1 + catalogued + 7 + 7 + len(decodes)
+    assert len(named) == 1 + catalogued + 7 + 6 + len(decodes)
     budgets = {m for _, m, f in named if f == "thinking_budget_default"}
     assert budgets == {
         "opus-4.8",
@@ -248,7 +251,6 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         "opus-4.6",
         "opus-4.5",
         "sonnet-4.6",
-        "sonnet-4.5",
         "haiku-4.5",
     }
 
@@ -633,6 +635,22 @@ def test_an_unpublished_tier_and_a_changed_rate_are_mismatches() -> None:
     findings = _catalogued(_openai(_sol(), _openai_page(), no_flex))
     assert {f.field for f in findings if f.status == "mismatch"} == {"price.flex"}
     assert _status(findings, "price.flex") == ("priced", "absent", "mismatch")
+
+
+def test_flex_published_under_batch_pricing_data_is_read_as_flex() -> None:
+    """OpenAI's pricing page moved Flex to a ``#### Flex`` table of its Batch section."""
+    nested = _openai_prices().replace(
+        "### Batch pricing data\n\n| Model | Input |\n| --- | --- |\n| gpt-6.1-sol | $1.00 |\n\n"
+        "### Flex pricing data\n",
+        "### Batch pricing data\n\n#### Batch\n\n| Model | Input |\n| --- | --- |\n"
+        "| gpt-6.1-sol | $1.00 |\n\n#### Flex\n",
+    )
+    assert "### Flex pricing data" not in nested
+
+    findings = _catalogued(_openai(_sol(), _openai_page(), nested))
+
+    assert {f.field for f in findings if f.status == "mismatch"} == set()
+    assert _status(findings, "price.flex.request") == ("1", "1", "ok")
 
 
 def test_a_price_row_that_does_not_fit_its_header_is_refused() -> None:

@@ -168,46 +168,6 @@ profiles:
   # Efforts measured 2026-11-18 (a refused effort is a 400 from the free
   # input_tokens count), and each default as a reply sent none reported it;
   # no window was measured, so no truncation is claimed.
-  gpt_5:
-    limits:
-      max_request_tokens: 272_000
-      max_context_tokens: 400_000
-      max_response_tokens: 128_000
-      max_request_bytes: 536_870_912
-      max_image_edge_px: 2_048
-      truncates_at_context: null
-    thinking:
-      effort: [min, low, medium, high]
-      budget: [none, auto]
-      output: [none, text]
-
-  gpt_pro_5:
-    thinking_effort_default: high
-    limits:
-      max_request_tokens: 400_000
-      max_context_tokens: 0
-      max_response_tokens: 272_000
-      max_request_bytes: 536_870_912
-      max_image_edge_px: 2_048
-      truncates_at_context: null
-    thinking:
-      effort: [high]
-      budget: [none, auto]
-      output: [none, text]
-
-  o_3:
-    limits:
-      max_request_tokens: 200_000
-      max_context_tokens: 0
-      max_response_tokens: 100_000
-      max_request_bytes: 536_870_912
-      max_image_edge_px: 2_048
-      truncates_at_context: null
-    thinking:
-      effort: [low, medium, high]
-      budget: [none, auto]
-      output: [none, text]
-
   # gpt-4o-mini served 120,014 input tokens beside max_output_tokens 16,384.
   gpt_omni:
     thinking_effort_default: none
@@ -675,6 +635,52 @@ models:
     cache_write: 20.0
     cache_write_1h: 0.0
     cache_read: 1.6
+  # Repriced; the first daily check that saw the new rates ran 2026-12-01.
+  - service_tier: auto
+    effective_date: '2026-12-01'
+    request: 5.0
+    response: 30.0
+    cache_write: 6.25
+    cache_write_1h: 0.0
+    cache_read: 0.5
+  - service_tier: auto
+    effective_date: '2026-12-01'
+    effective_prompt_tokens: 272_000
+    request: 10.0
+    response: 45.0
+    cache_write: 12.5
+    cache_write_1h: 0.0
+    cache_read: 1.0
+  - service_tier: flex
+    effective_date: '2026-12-01'
+    request: 2.5
+    response: 15.0
+    cache_write: 3.125
+    cache_write_1h: 0.0
+    cache_read: 0.25
+  - service_tier: flex
+    effective_date: '2026-12-01'
+    effective_prompt_tokens: 272_000
+    request: 5.0
+    response: 22.5
+    cache_write: 6.25
+    cache_write_1h: 0.0
+    cache_read: 0.5
+  - service_tier: priority
+    effective_date: '2026-12-01'
+    request: 10.0
+    response: 60.0
+    cache_write: 12.5
+    cache_write_1h: 0.0
+    cache_read: 1.0
+  - service_tier: priority
+    effective_date: '2026-12-01'
+    effective_prompt_tokens: 272_000
+    request: 20.0
+    response: 90.0
+    cache_write: 25.0
+    cache_write_1h: 0.0
+    cache_read: 2.0
 
 # OpenAI routes the ``gpt-5.6`` alias to GPT-5.6 Sol, so it is that row by name.
 - <<: *sol_5_6
@@ -1014,120 +1020,6 @@ models:
     cache_write_1h: 0.0
     cache_read: 0.25
 
-- model_id: gpt-5.0
-  wire_model_id: gpt-5
-  profile: gpt_5
-  knowledge_cutoff: '2024-09-30'
-  prices:
-  - service_tier: auto
-    request: 1.25
-    response: 10.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.125
-  - service_tier: flex
-    request: 0.625
-    response: 5.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.0625
-  - service_tier: priority
-    request: 2.5
-    response: 20.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.25
-
-- model_id: gpt-pro-5.0
-  wire_model_id: gpt-5-pro
-  profile: gpt_pro_5
-  knowledge_cutoff: '2024-09-30'
-  prices:
-  - service_tier: auto
-    request: 15.0
-    response: 120.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.0
-
-- model_id: gpt-mini-5.0
-  wire_model_id: gpt-5-mini
-  profile: gpt_5
-  knowledge_cutoff: '2024-05-31'
-  prices:
-  - service_tier: auto
-    request: 0.25
-    response: 2.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.025
-  - service_tier: flex
-    request: 0.125
-    response: 1.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.0125
-  - service_tier: priority
-    request: 0.45
-    response: 3.6
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.045
-
-- model_id: gpt-nano-5.0
-  wire_model_id: gpt-5-nano
-  profile: gpt_5
-  knowledge_cutoff: '2024-05-31'
-  prices:
-  - service_tier: auto
-    request: 0.05
-    response: 0.4
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.005
-  - service_tier: flex
-    request: 0.025
-    response: 0.2
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.0025
-
-- model_id: o-3.0
-  wire_model_id: o3
-  profile: o_3
-  knowledge_cutoff: '2024-06-01'
-  prices:
-  - service_tier: auto
-    request: 2.0
-    response: 8.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.5
-  - service_tier: flex
-    request: 1.0
-    response: 4.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.25
-  - service_tier: priority
-    request: 3.5
-    response: 14.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.875
-
-- model_id: o-pro-3.0
-  wire_model_id: o3-pro
-  profile: o_3
-  knowledge_cutoff: '2024-06-01'
-  prices:
-  - service_tier: auto
-    request: 20.0
-    response: 80.0
-    cache_write: 0.0
-    cache_write_1h: 0.0
-    cache_read: 0.0
-
 - model_id: gpt-4.1
   wire_model_id: gpt-4.1
   profile: gpt_4_1
@@ -1224,11 +1116,6 @@ providers:
       gpt-mini-5.4: *in_memory
       gpt-nano-5.4: *in_memory
       gpt-pro-5.2: *in_memory
-      gpt-pro-5.0: *in_memory
-      gpt-mini-5.0: *in_memory
-      gpt-nano-5.0: *in_memory
-      o-3.0: *in_memory
-      o-pro-3.0: *in_memory
       gpt-mini-4.1: *in_memory
       gpt-omni-4.0: *in_memory
       gpt-omni-mini-4.0: *in_memory

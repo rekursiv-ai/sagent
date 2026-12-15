@@ -998,9 +998,9 @@ async def test_a_new_lines_images_and_pdfs_reach_the_running_claude(
 
 
 def test_a_model_that_takes_no_effort_is_told_none(shared: _Resources) -> None:
-    sonnet = _model(shared, name="sonnet-4.5")
-    assert sonnet.settings.thinking_effort == "none"
-    assert "--effort" not in sonnet.command(Request(), url="http://127.0.0.1:9/m")
+    haiku = _model(shared, name="haiku-4.5")
+    assert haiku.settings.thinking_effort == "none"
+    assert "--effort" not in haiku.command(Request(), url="http://127.0.0.1:9/m")
     opus = _model(shared)
     command = opus.command(Request(), url="http://127.0.0.1:9/m")
     assert command[command.index("--effort") + 1] == opus.settings.thinking_effort
@@ -1337,7 +1337,7 @@ def test_the_cli_offers_what_claude_takes_and_no_tier(
             },
         ),
         (
-            "sonnet-4.5",
+            "haiku-4.5",
             (),
             {"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h", "MAX_THINKING_TOKENS": "32000"},
         ),
