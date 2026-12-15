@@ -197,6 +197,78 @@ def test_another_tokenizers_count_is_no_less_than_this_ones_characters() -> None
     assert accounting.estimate_block(block, model=other) == 200
 
 
+def test_another_tokenizers_reasoning_counts_nothing_in_the_floor() -> None:
+    """Sol's reasoning, which no other provider is sent, put Opus's estimate 42% high."""
+    sol = ScriptedProvider(
+        name="one",
+        capability=ModelCapability(model_id="m", tokenizer="sol"),
+    )["m"]
+    opus = ScriptedProvider(
+        name="two",
+        capability=ModelCapability(model_id="n", tokenizer="opus"),
+    )["n"]
+    accounting = TokenAccounting()
+    first = Request(records=(UserMessage(content="x" * 400),))
+    reasoning = Thinking(summary="r" * 4_000, encrypted="e" * 40, reasoning_id="rs_1")
+    block = (reasoning, AssistantMessage(content="y" * 400))
+    second = replace(first, records=(*first.records, *block))
+    for request, tokens in ((first, 10), (second, 30)):
+        accounting.observe(
+            accounting.capture(request, model=sol),
+            tokens=TokenCount(request=tokens),
+        )
+
+    assert accounting.estimate_block(block, model=sol) == 20
+    assert accounting.estimate_block(block, model=opus) == 100
+
+
+def test_a_switch_within_a_provider_keeps_the_reasoning_its_count_measured() -> None:
+    """One model on two providers is two tokenizer keys, one wire.
+
+    The floor leaves the reasoning out, so the measured count, which holds it,
+    is what stands.
+    """
+    sub = ScriptedProvider(name="plan", capability=ModelCapability(model_id="opus"))[
+        "opus"
+    ]
+    keys = ScriptedProvider(name="keys", capability=ModelCapability(model_id="opus"))[
+        "opus"
+    ]
+    accounting = TokenAccounting()
+    first = Request(records=(UserMessage(content="x" * 400),))
+    thinking = Thinking(content="r" * 4_000, encrypted="sig")
+    block = (thinking, AssistantMessage(content="y" * 400))
+    second = replace(first, records=(*first.records, *block))
+    for request, tokens in ((first, 100), (second, 1_200)):
+        accounting.observe(
+            accounting.capture(request, model=sub),
+            tokens=TokenCount(request=tokens),
+        )
+
+    assert accounting.estimate_block(block, model=keys) == 1_100
+
+
+def test_the_longest_group_measured_at_a_place_counts_whole() -> None:
+    """A shorter group measured where a longer one starts is part of it, not its count."""
+    model = ScriptedProvider()["scripted"]
+    accounting = TokenAccounting()
+    first = Request(records=(UserMessage(content="first"),))
+    short = (AssistantMessage(content="a"), UserMessage(content="b"))
+    long = (*short, AssistantMessage(content="c"), UserMessage(content="d"))
+    for request, tokens in (
+        (first, 100),
+        (replace(first, records=(*first.records, *short)), 157),
+        (first, 100),
+        (replace(first, records=(*first.records, *long)), 300),
+    ):
+        accounting.observe(
+            accounting.capture(request, model=model),
+            tokens=TokenCount(request=tokens),
+        )
+
+    assert accounting.estimate_block(long, model=model) == 200
+
+
 def test_snapshot_freezes_settings_and_records_before_streaming() -> None:
     model = ScriptedProvider()["scripted"]
     accounting = TokenAccounting()
