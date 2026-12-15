@@ -570,7 +570,6 @@ def waivers() -> Mapping[tuple[str, str, str], str]:
             "opus-4.6",
             "opus-4.5",
             "sonnet-4.6",
-            "sonnet-4.5",
             "haiku-4.5",
         )
     }
@@ -583,12 +582,21 @@ def waivers() -> Mapping[tuple[str, str, str], str]:
             ("anthropic", "Claude Mythos Preview", "catalogued"): (
                 "a research preview served only to invited partners"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
             ),
+            ("anthropic", "Claude Sonnet 4.5", "catalogued"): (
+                "retired November 30, 2026; the deprecations page says so"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
+            ),
             ("google", "gemini-3-pro-preview", "catalogued"): (
                 "shut down; its page says so"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
             ),
             ("google", "gemini-robotics-er-2-preview", "catalogued"): (
                 "an embodied-reasoning model for robots, not a chat model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
             ),
+            **{
+                ("google", model, "catalogued"): (
+                    "an image generation model, not a chat model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
+                )
+                for model in ("gemini-nano-banana-3", "gemini-nano-banana-2.1")
+            },
             # Vertex states Gemini 4's output as a long decode, which sagent never
             # follows past its first 64K segment.
             **{
@@ -1160,8 +1168,10 @@ def _openai_prices(page: str) -> dict[str, _OpenAICards]:
     day = None if starts is None else _day(starts)
     listed = date.max if day is None else date.fromisoformat(day)
     cards: dict[str, _OpenAICards] = {}
-    for section in re.split(r"^### ", page, flags=re.MULTILINE)[1:]:
-        heading = _match(r"\A(.+) pricing data$", section)
+    # A tier's table sits under its own ``### Flex pricing data``, or under a
+    # ``#### Flex`` of another tier's section: the page moved Flex under Batch's.
+    for section in re.split(r"^#{3,} ", page, flags=re.MULTILINE)[1:]:
+        heading = _match(r"\A(.+?)(?: pricing data)?$", section)
         if heading not in tiers:
             continue
         at = listed if heading == "Ultrafast list" else date.min

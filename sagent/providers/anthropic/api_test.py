@@ -590,7 +590,7 @@ def test_a_context_tag_selects_its_size() -> None:
 def test_iterating_lists_the_sections_models() -> None:
     names = list(Anthropic())
     assert names[:3] == ["fable-5.2", "fable-5.1", "fable-5.0"]
-    assert len(names) == 18
+    assert len(names) == 17
     assert "default" not in names
 
 
@@ -656,7 +656,7 @@ def test_a_row_bills_the_published_standard_card(
 def test_only_the_fast_mode_models_offer_priority() -> None:
     table = Anthropic.models()
     fast = {name for name, row in table.items() if "priority" in row.service_tier}
-    assert fast == {"fable-5.2", "mythos-5.2", "opus-5.5", "opus-5.0", "opus-4.8"}
+    assert fast == {"fable-5.2", "mythos-5.2", "opus-5.5", "opus-5.0"}
     card = table["opus-5.0"].prices["priority", 1, date(2026, 10, 22)]
     assert (card.request, card.cache_write, card.cache_read) == (10.0, 12.5, 1.0)
     # Fast mode's $16 / $80 card, with the caching multipliers on top.
@@ -692,7 +692,7 @@ def test_1m_models_serve_1m(model_id: str) -> None:
     assert limits.max_response_tokens == 128_000
 
 
-@pytest.mark.parametrize("model_id", ["opus-4.5", "sonnet-4.5", "haiku-4.5"])
+@pytest.mark.parametrize("model_id", ["opus-4.5", "haiku-4.5"])
 def test_pre_4_6_models_have_a_200k_window(model_id: str) -> None:
     limits = Anthropic.models()[model_id].limits
     assert limits.max_request_tokens == 200_000
@@ -759,7 +759,7 @@ def test_xhigh_effort_is_a_4_7_and_later_level() -> None:
 
 @pytest.mark.parametrize(
     ("model_id", "edge_px", "chars_per_token"),
-    [("opus-5.5", 2576, 2.38), ("opus-4.6", 1568, 3.12), ("sonnet-4.5", 1568, 3.12)],
+    [("opus-5.5", 2576, 2.38), ("opus-4.6", 1568, 3.12), ("haiku-4.5", 1568, 3.12)],
 )
 def test_image_limits_and_tokenizer_follow_the_generation(
     model_id: str,
@@ -888,7 +888,6 @@ def _kept_thinking(body: Mapping[str, object]) -> object:
         ("sonnet-5.5", "medium"),
         ("sonnet-5.0", "high"),
         ("sonnet-4.6", "high"),
-        ("sonnet-4.5", "none"),
         ("haiku-5.5", "medium"),
         ("haiku-4.5", "none"),
     ],
@@ -913,7 +912,6 @@ def test_a_model_starts_at_the_effort_claude_code_gives_it(
         ("sonnet-4.6", "auto"),
         ("haiku-5.5", "auto"),
         ("opus-4.5", "fixed"),
-        ("sonnet-4.5", "fixed"),
         ("haiku-4.5", "fixed"),
     ],
 )
