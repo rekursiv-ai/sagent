@@ -258,7 +258,8 @@ class TokenAccounting:
         Returns:
           tokens: Whole measured groups plus character estimates only for unmeasured
             records. Subsets of a measured group are not exact individual counts;
-            another tokenizer's group counts no less than its characters estimate.
+            another tokenizer's group counts no less than its characters estimate,
+            its reasoning left out.
 
         """
         records = tuple(
@@ -295,12 +296,19 @@ class TokenAccounting:
                 continue
             size, tokens, own = found
             # Another tokenizer's count, in its own units, as ``estimate_request``.
+            # Its turns are another provider's, whose reasoning is sealed to it and
+            # sent to no other (``anthropic/wire.py``, ``openai/responses.py``):
+            # counted, it put a Sol window 42% over what Opus was sent.
             total += (
                 tokens
                 if own
                 else max(
                     tokens,
-                    sum(_estimated(r, model=model) for r in records[at : at + size]),
+                    sum(
+                        _estimated(r, model=model)
+                        for r in records[at : at + size]
+                        if not isinstance(r, Thinking)
+                    ),
                 )
             )
             at += size
