@@ -12,13 +12,13 @@ Typical usage example:
 
 from __future__ import annotations
 
-from typing import override
+from collections.abc import Sequence
+from typing import cast, override
 
 import math
 
 from torch import Tensor, nn
 from torch.nn import functional as f
-from treekle import from_plain
 
 import torch
 
@@ -91,7 +91,7 @@ class VisionAttention(nn.Module):
         )
         cos, sin = position_embeddings
         q, k = _rotate(q, cos=cos, sin=sin), _rotate(k, cos=cos, sin=sin)
-        lengths = from_plain((cu_seqlens[1:] - cu_seqlens[:-1]).tolist(), list[int])
+        lengths = cast(Sequence[int], (cu_seqlens[1:] - cu_seqlens[:-1]).tolist())
         outs = [
             f.scaled_dot_product_attention(
                 qc.transpose(0, 1).unsqueeze(0),
@@ -262,7 +262,7 @@ class VisionModel(nn.Module):
           ValueError: A grid's height or width is not a multiple of the merge.
 
         """
-        grids = [from_plain(row, list[int]) for row in grid_thw.tolist()]
+        grids = cast(Sequence[Sequence[int]], grid_thw.tolist())
         merge = self.spatial_merge_size
         for frames, height, width in grids:
             # A grid the merger cannot tile would leave ``empty`` positions
@@ -300,7 +300,7 @@ class VisionModel(nn.Module):
         embedded = self.patch_embed(x.to(self.patch_embed.weight.dtype))
         return embedded.view(-1, self.hidden_size)
 
-    def _rotary(self, grids: list[list[int]]) -> Tensor:
+    def _rotary(self, grids: Sequence[Sequence[int]]) -> Tensor:
         """Return each patch's 2-D rotary frequencies, in the merger's order."""
         merge = self.spatial_merge_size
         device = self.pos_embed.weight.device
@@ -321,7 +321,7 @@ class VisionModel(nn.Module):
             ids.append(coords.repeat(frames, 1))
         return table[torch.cat(ids)].flatten(1)
 
-    def _positions(self, grids: list[list[int]]) -> Tensor:
+    def _positions(self, grids: Sequence[Sequence[int]]) -> Tensor:
         """Interpolate the learned positions bilinearly onto each image's grid."""
         device = self.pos_embed.weight.device
         dtype = self.pos_embed.weight.dtype
@@ -342,13 +342,13 @@ class VisionModel(nn.Module):
                 (hc * side, wc, dh, dw),
             )
             for i, (base, offset, row_weight, col_weight) in enumerate(corners):
-                indices[i] += from_plain(
+                indices[i] += cast(
+                    Sequence[int],
                     (base[None].T + offset[None]).flatten().tolist(),
-                    list[int],
                 )
-                weights[i] += from_plain(
+                weights[i] += cast(
+                    Sequence[float],
                     (row_weight[None].T * col_weight[None]).flatten().tolist(),
-                    list[float],
                 )
         index = torch.tensor(indices, dtype=torch.long, device=device)
         weight = torch.tensor(weights, dtype=dtype, device=device)

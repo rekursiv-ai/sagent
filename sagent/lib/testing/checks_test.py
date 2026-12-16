@@ -117,7 +117,10 @@ def test_help_that_exits_zero_without_a_docstring_passes(
 def test_help_that_fails_without_a_docstring_is_reported(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(ValueError, match=r"^Expected exit_info\.value\.code == 0\.$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^--help without a docstring exited 2, not 0\.$",
+    ):
         assert_help_without_docstring(monkeypatch, checks, partial(sys.exit, 2))
 
 

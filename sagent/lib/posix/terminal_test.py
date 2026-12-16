@@ -1371,7 +1371,7 @@ class TestTerminalBranchEdges:
             return pid, 0
 
         monkeypatch.setattr(os, "waitpid", waitpid)
-        with pytest.raises(ValueError, match="_proc"):
+        with pytest.raises(ValueError, match="no Popen"):
             _ = term._reap()
 
     def test_terminate_returns_when_signal_fails(
