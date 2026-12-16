@@ -56,7 +56,9 @@ def assert_help_without_docstring(
     with pytest.raises(SystemExit) as exit_info:
         entry()
     if exit_info.value.code != 0:
-        raise ValueError("Expected exit_info.value.code == 0.")
+        raise ValueError(
+            f"--help without a docstring exited {exit_info.value.code}, not 0.",
+        )
 
 
 def bash_path() -> str:

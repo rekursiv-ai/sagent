@@ -409,7 +409,7 @@ def test_e2b_auth_keeps_integration_selection_and_network_deadline() -> None:
 
 
 def test_resource_marker_family_rejects_malformed_names() -> None:
-    with pytest.raises(ValueError, match="separator"):
+    with pytest.raises(ValueError, match="prefix"):
         resources.resource_marker_family("network")
     with pytest.raises(ValueError, match="family"):
         resources.resource_marker_family("unknown_probe")
@@ -1128,7 +1128,10 @@ def test_registered_resource_markers_are_the_concrete_family_names() -> None:
 
 @pytest.mark.parametrize(
     ("marker", "message"),
-    [("network", r"^Expected separator\.$"), ("unknown_probe", r"^Expected family")],
+    [
+        ("network", r"^Resource marker 'network' needs a <family>_ prefix\.$"),
+        ("unknown_probe", r"^Resource marker 'unknown_probe' has an unknown family"),
+    ],
 )
 def test_resource_marker_family_names_what_is_wrong(marker: str, message: str) -> None:
     with pytest.raises(ValueError, match=message):

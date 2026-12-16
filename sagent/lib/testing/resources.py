@@ -444,9 +444,9 @@ def resource_marker_family(
     """
     family, separator, _specific = marker.partition("_")
     if not separator:
-        raise ValueError("Expected separator.")
+        raise ValueError(f"Resource marker {marker!r} needs a <family>_ prefix.")
     if family not in resource_families:
-        raise ValueError("Expected family in resource_families.")
+        raise ValueError(f"Resource marker {marker!r} has an unknown family.")
     return family
 
 
