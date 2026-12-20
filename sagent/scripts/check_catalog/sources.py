@@ -591,6 +591,9 @@ def waivers() -> Mapping[tuple[str, str, str], str]:
             ("google", "gemini-robotics-er-2-preview", "catalogued"): (
                 "an embodied-reasoning model for robots, not a chat model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
             ),
+            ("google", "gemini-helium", "catalogued"): (
+                "an id with no version, and a catalog id is family-major.minor"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
+            ),
             **{
                 ("google", model, "catalogued"): (
                     "an image generation model, not a chat model"  # pragma: no mutate[diagnostic-text] -- Only a person reads a waiver.
@@ -984,46 +987,57 @@ def _claude_image_edge(
     edges: tuple[int | None, int | None],
 ) -> int | None:
     """Return the long edge a model's resolution tier downscales to; ``None`` unstated."""
-    version = re.fullmatch(r"Claude \w+ (\d+)(?:\.(\d+))?", name)
+    version = _claude_version(name)
     if version is None:
         return None
     later, other = edges
-    # pragma: no mutate start -- A missing minor read as 0 or 1 falls below 4.7 alike.
+    return later if version >= (4, 7) else other
+
+
+def _claude_version(name: str) -> tuple[int, int] | None:
+    """Return ``Claude Opus 4.7`` as ``(4, 7)``, ``Claude Opus 5`` as ``(5, 0)``."""
+    version = re.fullmatch(r"Claude \w+ (\d+)(?:\.(\d+))?", name)
+    if version is None:
+        return None
+    # pragma: no mutate start -- A missing minor read as 0 or 1 orders against x.7 alike.
     minor = int(version[2] or 0)
     # pragma: no mutate end
-    return later if (int(version[1]), minor) >= (4, 7) else other
+    return int(version[1]), minor
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _ClaudeEfforts:
-    """The effort guide: which ids take effort, and which names take each top level."""
+    """The effort guide: which ids take effort, and which take the top levels."""
 
     ids: tuple[str, ...]
-    xhigh: frozenset[str]
-    max: frozenset[str]
+    both_since: tuple[int, ...] | None
+    """The version from which every model takes ``xhigh`` and ``max``; ``None``,
+    unstated."""
+
+    max_only: frozenset[str]
+    """The names of the earlier models that take ``max`` and not ``xhigh``."""
 
 
+# The guide's "Models that support `max` and `xhigh`" section: "Claude 4.7 and later
+# models support both levels. The only other models that support `max` are A, B, and
+# C. They don't support `xhigh`."
 def _claude_efforts(page: str) -> _ClaudeEfforts:
-    """Return the effort guide's supported ids and its ``xhigh`` and ``max`` names."""
+    """Return the effort guide's supported ids and who takes ``xhigh`` and ``max``."""
     # Only the front matter's model list: platform lists follow it.
     front = _match(r"(?s)\A(.*?)supportedPlatforms:", page)
+    since = _match(r"^Claude ([\d.]+) and later models support both levels\.", page)
+    listed = _match(r"The only other models that support `max` are (.+?)\. ", page)
     return _ClaudeEfforts(
         ids=() if front is None else tuple(_all(r"^\s+- (claude-[\w-]+)$", front)),
-        xhigh=_claude_names(_match(r"^\| `xhigh`\s*\|([^|]+)\|", page)),
-        max=_claude_names(_match(r"^\| `max`\s*\|([^|]+)\|", page)),
+        both_since=None if since is None else tuple(map(int, since.split("."))),
+        max_only=frozenset()
+        if listed is None
+        else frozenset(re.split(r",\s*(?:and\s+)?|\s+and\s+", listed)),
     )
 
 
-def _claude_names(text: str | None) -> frozenset[str]:
-    """Return the names in ``... Available on A, B, and C.``."""
-    listed = _match(r"Available on (.*?)\.?$", text)
-    if listed is None:
-        return frozenset()
-    return frozenset(
-        name.strip() for name in re.split(r",\s*(?:and\s+)?|\s+and\s+", listed)
-    )
-
-
+# A guide that no longer says which models take the top levels leaves the levels
+# unstated: read as none, every model taking them would be a false mismatch.
 def _claude_effort_levels(
     name: str,
     wire_model_id: str,
@@ -1038,9 +1052,13 @@ def _claude_effort_levels(
         i == wire_model_id or i.startswith(f"{wire_model_id}-2") for i in efforts.ids
     ):
         return frozenset({"none"})
+    if efforts.both_since is None:
+        return None
+    version = _claude_version(name)
     levels = {"low", "medium", "high"}
-    levels |= {"xhigh"} if name in efforts.xhigh else set()
-    levels |= {"max"} if name in efforts.max else set()
+    if version is not None and version >= efforts.both_since:
+        levels |= {"xhigh", "max"}
+    levels |= {"max"} if name in efforts.max_only else set()
     return frozenset(levels)
 
 

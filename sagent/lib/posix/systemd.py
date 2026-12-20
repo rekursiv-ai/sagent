@@ -14,11 +14,15 @@ Typical usage example:
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol
 
+import os
 import re
 import shutil
 import subprocess
+
+from sagent.lib.userdirs import runtime_dir_variables
 
 
 if TYPE_CHECKING:
@@ -40,11 +44,16 @@ class Run(Protocol):
         ...
 
 
-def run(argv: Sequence[str]) -> tuple[int, str]:
+# A login without PAM (sshd's ``UsePAM no``) sets no ``XDG_RUNTIME_DIR``, and
+# ``systemctl --user`` and ``systemd-run --user`` then find no manager, though linger
+# keeps one running at logind's folder.
+def run(argv: Sequence[str], *, logind: Path = Path("/run/user")) -> tuple[int, str]:
     """Run ``argv`` with no input, for at most 30 seconds.
 
     Args:
       argv: The program and its arguments.
+      logind: Where logind keeps each user's runtime folder, given to ``argv`` when
+        the environment names none.
 
     Returns:
       code: Its exit code; 127 when the program is not on ``PATH``, and 124 when it
@@ -58,6 +67,7 @@ def run(argv: Sequence[str]) -> tuple[int, str]:
     try:
         done = subprocess.run(  # noqa: S603 -- fixed argv.
             [program, *argv[1:]],
+            env={**os.environ, **runtime_dir_variables(logind=logind)},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

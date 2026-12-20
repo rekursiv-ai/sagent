@@ -219,6 +219,7 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
         ("anthropic", "Claude Sonnet 4.5"),
         ("google", "gemini-3-pro-preview"),
         ("google", "gemini-robotics-er-2-preview"),
+        ("google", "gemini-helium"),
         ("google", "gemini-nano-banana-3"),
         ("google", "gemini-nano-banana-2.1"),
         ("google-cli", "gemini-pro-orchestrator"),
@@ -507,14 +508,24 @@ def test_a_manual_budget_claude_still_offers_fixed() -> None:
     )
 
 
-def test_each_top_effort_level_goes_to_the_models_the_guide_names() -> None:
-    row = _haiku(model_id="fable-5.2", wire="claude-fable-5-2")
-    page = _claude_page().replace("Claude Haiku 5.5", "Claude Fable 5.2")
-    findings = _anthropic(row, page)
-    assert _status(findings, "thinking_effort")[1] == "high,low,max,medium,xhigh"
-    row = _haiku(model_id="opus-4.6", wire="claude-opus-4-6")
-    page = _claude_page().replace("Claude Haiku 5.5", "Claude Opus 4.6")
-    assert _status(_anthropic(row, page), "thinking_effort")[1] == "high,low,max,medium"
+@pytest.mark.parametrize(
+    ("model_id", "name", "levels"),
+    [
+        ("fable-5.2", "Fable 5.2", "high,low,max,medium,xhigh"),
+        ("opus-4.7", "Opus 4.7", "high,low,max,medium,xhigh"),
+        ("opus-4.6", "Opus 4.6", "high,low,max,medium"),
+        ("sonnet-4.6", "Sonnet 4.6", "high,low,max,medium"),
+    ],
+)
+def test_each_top_effort_level_goes_to_the_models_the_guide_names(
+    model_id: str,
+    name: str,
+    levels: str,
+) -> None:
+    """From the guide's version on both levels, and ``max`` to each it names."""
+    row = _haiku(model_id=model_id, wire=f"claude-{model_id.replace('.', '-')}")
+    page = _claude_page().replace("Claude Haiku 5.5", f"Claude {name}")
+    assert _status(_anthropic(row, page), "thinking_effort")[1] == levels
 
 
 def test_a_model_the_effort_guide_omits_takes_no_effort() -> None:
@@ -533,6 +544,17 @@ def test_a_dated_snapshot_in_the_effort_guide_counts_as_the_model() -> None:
     row = _haiku(model_id="opus-4.5", wire="claude-opus-4-5", effort={"low", "medium"})
     findings = _anthropic(row, _claude_page().replace("Haiku 5.5", "Opus 4.5"))
     assert _status(findings, "thinking_effort")[1] == "high,low,medium"
+
+
+def test_an_effort_guide_without_its_top_level_models_leaves_them_unstated() -> None:
+    """Read as none, every model taking ``xhigh`` would be a false mismatch."""
+    effort = _CLAUDE_EFFORT.replace("Claude 4.7 and later models", "Newer models")
+    findings = _anthropic(_haiku(), _claude_page(), effort=effort)
+    assert _status(findings, "thinking_effort") == (
+        "high,low,max,medium,xhigh",
+        None,
+        "unstated",
+    )
 
 
 def test_a_deliberate_default_is_waived_with_its_reason() -> None:
@@ -962,13 +984,20 @@ _CLAUDE_EFFORT = """\
   supportedModels:
     - claude-haiku-5-5
     - claude-fable-5-2
+    - claude-opus-4-7
     - claude-opus-4-6
+    - claude-sonnet-4-6
     - claude-opus-4-5-20251101
   supportedPlatforms:
     - claude-sonnet-4-5
 ---
-| `max`    | Most. Available on Claude Fable 5.2, Claude Opus 4.6, and Claude Haiku 5.5. | x |
-| `xhigh`  | More. Available on Claude Fable 5.2 and Claude Haiku 5.5. | x |
+| `max`    | Most. Available on [most models](https://x#models-that-support-max-and-xhigh). | x |
+
+#### Models that support `max` and `xhigh`
+
+Claude 4.7 and later models support both levels. The only other models that support\
+ `max` are Claude Mythos Preview, Claude Opus 4.6, and Claude Sonnet 4.6. They don\u2019t\
+ support `xhigh`.
 """
 
 

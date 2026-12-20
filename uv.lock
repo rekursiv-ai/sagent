@@ -23,12 +23,14 @@ required-markers = [
 conflicts = [[
     { package = "sagent", extra = "cpu" },
     { package = "sagent", extra = "cu126" },
+    { package = "sagent", extra = "cu128" },
     { package = "sagent", extra = "cu130" },
     { package = "sagent", extra = "cu132" },
     { package = "sagent", extra = "cu134" },
 ], [
     { package = "sagent", extra = "cpu" },
     { package = "sagent", extra = "cu126" },
+    { package = "sagent", extra = "cu128" },
     { package = "sagent", extra = "cu130" },
     { package = "sagent", extra = "cu134" },
     { package = "sagent", group = "default-cuda" },
@@ -428,8 +430,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.18.dev2+g98ba50eed"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#98ba50eed41ba3abe437bcf3281fff06ac3f5b9a" }
+version = "0.1.18.dev3+g5b8ba0ce3"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#5b8ba0ce38525f60caf266c425954549168cbfae" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -2192,8 +2194,33 @@ wheels = [
 
 [[package]]
 name = "protobuf"
+version = "7.36.1"
+source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version >= '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
+    "python_full_version == '3.13.*' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
+    "python_full_version < '3.13' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
+    "python_full_version >= '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
+    "python_full_version == '3.13.*' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
+    "python_full_version < '3.13' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
+]
+sdist = { url = "https://files.pythonhosted.org/packages/86/73/f66c748df06e7fe24e658eddd600d19c4b40bad836c97ce2d0ad9851fb6b/protobuf-7.36.1.tar.gz", hash = "sha256:d0f6470f0ce2b84e3feaea2d4b816378b37ba4d4aa08a274305373de93e2d524", size = 512499, upload-time = "2026-08-31T22:40:04.667Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f7/6c/3a54a58f2948b0f485df9ecdd06590f15d0a7abf46a89d50c3de709ff4ff/protobuf-7.36.1-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:3cf2ee25d006cee57294a1196ea43b37feb78e0dcd1e8af5c1aeddb777655aca", size = 456046, upload-time = "2026-08-31T22:39:56.865Z" },
+    { url = "https://files.pythonhosted.org/packages/6e/08/9f9548793c771095245c0eeaf0c84b76b16a5ef26158043d456f551344a0/protobuf-7.36.1-cp310-abi3-manylinux2014_aarch64.whl", hash = "sha256:43d3d37b1eb24c113b9b7d02008cac44e423f00b611b7781ae998d7623972969", size = 344226, upload-time = "2026-08-31T22:39:58.263Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/51/1bdbd612fa3c51e42ea6f45d05e84dc748ddcd2663e1aa1e89a00a33facd/protobuf-7.36.1-cp310-abi3-manylinux2014_s390x.whl", hash = "sha256:39c518c05586c016d7874ff6079ee115bcec1ea5fbb1d177fbf7867ef4c67e44", size = 357229, upload-time = "2026-08-31T22:39:59.198Z" },
+    { url = "https://files.pythonhosted.org/packages/22/df/c799fe7a05ef16ba853a59db01f3a2c5f7d0676469589ccc4874f76a2a88/protobuf-7.36.1-cp310-abi3-manylinux2014_x86_64.whl", hash = "sha256:97198b77e369a0abd8e262b8f6c7266c55ddb796a3a12c76d7b8881188ed83aa", size = 343228, upload-time = "2026-08-31T22:40:00.179Z" },
+    { url = "https://files.pythonhosted.org/packages/39/ca/c47f91d3cab175b01fd8c4f0d80fdf8613be876cc616e66ad281a59c5ddf/protobuf-7.36.1-py3-none-any.whl", hash = "sha256:7d951e46b3f963d6c264c367c437921de9d5aedd9c3f9612b9077736b4e3ad5c", size = 179813, upload-time = "2026-08-31T22:40:03.54Z" },
+]
+
+[[package]]
+name = "protobuf"
 version = "7.37.0"
 source = { registry = "https://pypi.org/simple" }
+resolution-markers = [
+    "python_full_version == '3.14.*' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
+    "python_full_version == '3.14.*' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
+]
 sdist = { url = "https://files.pythonhosted.org/packages/27/0a/5c3fb7b817c1ff3be1813a36ffc22cfdd92777109d6e630b7eead6a26eb8/protobuf-7.37.0.tar.gz", hash = "sha256:0d80590cc4d9a7b0ef96537fe9e4dcb5abc9219eea11c8f1db59156940a8ea68", size = 542334, upload-time = "2026-12-09T16:24:09.148Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/53/e5/f82eb3a0ea14f7894eaa586320f3b62765365c2b49de1669836f2bc1f697/protobuf-7.37.0-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:707d3e47a92fa0756dba406fef964afd19b43983dbeb95fda408c9915b78cd18", size = 486514, upload-time = "2026-12-09T16:24:01.444Z" },
@@ -2760,8 +2787,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.31.dev1+g052149ee1"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#052149ee119efdf7b4d67ba30c4b9285c23acc56" }
+version = "0.1.31.dev3+gccd745fe0"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#ccd745fe0a7c6bb0d24159400d12985149f8e33b" }
 
 [[package]]
 name = "requests"
@@ -3087,7 +3114,8 @@ selfhosted = [
     { name = "auto-round" },
     { name = "compressed-tensors" },
     { name = "kernels" },
-    { name = "protobuf" },
+    { name = "protobuf", version = "7.36.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
+    { name = "protobuf", version = "7.37.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.14.*'" },
     { name = "safetensors" },
     { name = "sentencepiece" },
     { name = "torch" },
@@ -4007,8 +4035,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev31+ga6a9c2798"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#a6a9c2798f988476b9b92dba0e049a0ce4f894a3" }
+version = "0.1.23.dev32+g2c6033b24"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#2c6033b24e9f357d9a9ae0d33149e599f10aee94" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
