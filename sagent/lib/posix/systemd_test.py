@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import os
 import shutil
 import subprocess
 
@@ -14,6 +15,7 @@ from sagent.lib.posix.systemd import Scoping, run, scope_argv
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from pathlib import Path
 
 
 class _Run:
@@ -174,10 +176,17 @@ def test_run_returns_the_programs_exit_code_and_output(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[list[str]] = []
+    options: list[dict[str, object]] = []
 
-    def finished(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        del kwargs
+    def finished(
+        argv: list[str],
+        *,
+        env: dict[str, str],
+        **kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        del env
         seen.append(argv)
+        options.append(kwargs)
         return subprocess.CompletedProcess(argv, 3, stdout="hi\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", finished)
@@ -185,6 +194,54 @@ def test_run_returns_the_programs_exit_code_and_output(
     assert run(["sh", "-c", "exit 3"]) == (3, "hi\n")
     assert run(["no-such-program-anywhere"]) == (127, "")
     assert seen == [[shutil.which("sh"), "-c", "exit 3"]]
+    assert options == [
+        {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "check": False,
+            "timeout": 30,
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    ("set_runtime", "lingers", "expected"),
+    [(False, True, "logind"), (True, True, "/run/user/7"), (False, False, None)],
+    ids=["unset, lingering", "set", "unset, no manager"],
+)
+def test_run_gives_a_login_without_pam_the_runtime_folder_logind_keeps(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    set_runtime: bool,
+    lingers: bool,
+    expected: str | None,
+) -> None:
+    seen: list[str | None] = []
+
+    def finished(
+        argv: list[str],
+        *,
+        env: dict[str, str],
+        **kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        seen.append(env.get("XDG_RUNTIME_DIR"))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", finished)
+    if set_runtime:
+        monkeypatch.setenv("XDG_RUNTIME_DIR", "/run/user/7")
+    else:
+        monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    if lingers:
+        (tmp_path / str(os.getuid())).mkdir()
+
+    run(["sh", "-c", "true"], logind=tmp_path)
+
+    assert seen == [
+        str(tmp_path / str(os.getuid())) if expected == "logind" else expected,
+    ]
 
 
 def test_run_says_124_for_a_program_that_runs_out_of_time(
