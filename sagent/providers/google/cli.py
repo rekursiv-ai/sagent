@@ -543,7 +543,7 @@ def _failure(result: Mapping[str, object]) -> Exception:
     """Return the exception a failed ``result`` from ``agy`` means."""
     error = str(result.get("error") or result.get("status") or "agy failed")
     lowered = error.casefold()
-    if "authenticat" in lowered or "sign in" in lowered:
+    if "authenticat" in lowered or "sign in" in lowered:  # spellchecker:disable-line
         return AuthError(f"{error}; run agy once to sign in")
     if "resource_exhausted" in lowered or "quota" in lowered or "429" in lowered:
         return RateLimitedError(

@@ -541,10 +541,10 @@ async def test_a_refused_request_closes_the_sdk_flow_before_one_expired_retry(
     flow = shared.async_auth_flow(request)
     try:
         assert await anext(flow) is request
-        sent = await flow.asend(httpx2.Response(401))  # codespell:ignore asend
+        sent = await flow.asend(httpx2.Response(401))
         assert sent is request
         with pytest.raises(StopAsyncIteration):
-            await flow.asend(httpx2.Response(status))  # codespell:ignore asend
+            await flow.asend(httpx2.Response(status))
     finally:
         await flow.aclose()
     assert seen == [(200.0, 0), (99.0, 1)]
@@ -582,10 +582,10 @@ async def test_expiry_reloads_storage_before_forwarding_sdk_exchange_responses(
     flow = shared.async_auth_flow(request)
     try:
         assert await anext(flow) is exchange
-        sent = await flow.asend(httpx2.Response(401))  # codespell:ignore asend
+        sent = await flow.asend(httpx2.Response(401))
         assert sent is request
         with pytest.raises(StopAsyncIteration):
-            await flow.asend(httpx2.Response(200))  # codespell:ignore asend
+            await flow.asend(httpx2.Response(200))
     finally:
         await flow.aclose()
     assert answered == [401, 200]

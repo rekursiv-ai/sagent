@@ -1397,7 +1397,7 @@ async def test_a_child_keeps_its_parent_s_window_and_stands_with_it(
             for r in kept
             if isinstance(r, UncategorizedRecord) and r.kind == "model"
         ]
-    assert stood == ["wide/wide-1.0+200k+nothink"]  # codespell:ignore nothink
+    assert stood == ["wide/wide-1.0+200k+nothink"]
 
 
 @pytest.mark.asyncio

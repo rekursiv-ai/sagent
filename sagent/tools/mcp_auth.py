@@ -397,7 +397,7 @@ class _Shared(httpx2.Auth):
                         if not last and sent is request and response.status_code == 401:
                             refused = context.current_tokens
                             break
-                        sent = await flow.asend(response)  # codespell:ignore asend
+                        sent = await flow.asend(response)
                 except StopAsyncIteration:
                     return
                 finally:

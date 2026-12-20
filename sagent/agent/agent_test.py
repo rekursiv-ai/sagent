@@ -2717,10 +2717,7 @@ async def test_the_model_stands_once_until_it_changes(tmp_path: Path) -> None:
         for r in journal.history()
         if isinstance(r, UncategorizedRecord) and r.kind == "model"
     ]
-    assert stood == [
-        "scripted/a+fullcontext+nothink",  # codespell:ignore nothink
-        "scripted/a+3k+nothink",  # codespell:ignore nothink
-    ]
+    assert stood == ["scripted/a+fullcontext+nothink", "scripted/a+3k+nothink"]
 
 
 @pytest.mark.asyncio

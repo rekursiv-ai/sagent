@@ -1,0 +1,134 @@
+# Spell-check settings for `typos`. Every exported package ships this file, and
+# `codedoctor install` writes it into a project that has none.
+
+[files]
+# The one skip list: the pre-commit hooks honor it through `--force-exclude`,
+# and a bare `typos` walk reads it too. Gitignore syntax: a pattern holding a
+# `/` matches from the repository root only, so a skip at any depth needs `**/`.
+extend-exclude = [
+    "uv.lock",
+    "/typings/",
+    "**/typings/stubs/",
+    "**/.export/typings/",
+    "**/third_party/",
+    "/target/",
+    # Generated: SQL migrations, rendered HTML, and domain lists.
+    "*.sql",
+    "*.html",
+    "*-domains.txt",
+]
+
+[default]
+extend-ignore-re = [
+    # Session reports render verbatim, clip-truncated agent-transcript quotes
+    # as ``> <quote>  — `sid` @ref`` lines; the quote is evidence a reader greps
+    # at the ref, so a spellcheck "fix" would corrupt it (``proceeding wit`` is
+    # a real mid-word truncation, not a typo). Skip only the quote span, between
+    # ``> `` and the distinctive ``  — `` + backtick sid marker, so ordinary
+    # markdown blockquotes and the surrounding prose are still checked.
+    '> .+?  — `',
+    # URLs, inline code spans, and fenced code blocks are names, not prose.
+    'https?://[^\s)>\]]+',
+    '`[^`\n]+`',
+    '(?ms)^[ \t]*```.*?^[ \t]*```',
+    # Citation keys (``[ba-1870]``, ``[gam-interview]``) are labels, not prose.
+    '\[[a-z][a-z0-9-]*[0-9-][a-z0-9-]*\]',
+    # The author Stich; a lowercase ``stich`` is still checked.
+    '\bStich\b',
+    # ``mis-`` is a prefix (``mis-prompted``); a lone ``mis`` is still checked.
+    '\bmis-',
+    # A name ``Teh`` alone would hide the classic typo of ``the``.
+    'Yee Whye Teh',
+    # A numbered theorem reference (``Thm. 2``); a lone ``thm`` is still checked.
+    '\bThm\.? ?[0-9]',
+    # A line ending in ``# spellchecker:disable-line`` (or ``//``, ``<!-- -->``)
+    # is skipped whole, as is the line after ``# spellchecker:ignore-next-line``
+    # (for a line the formatter would wrap). Suppress at the site, never in
+    # extend-words: a word listed there is silenced everywhere, so a real typo
+    # elsewhere goes unseen.
+    '(?Rm)^.*(#|//|<!--)\s*spellchecker:disable-line\b.*$',
+    '(#|//|<!--)\s*spellchecker:ignore-next-line[^\n]*\n[^\n]*',
+]
+# Mixed-case identifiers are names (``SerDes``, ``FoBa``); fixing them would
+# rewrite a name into a dictionary word (``SimPy`` -> ``simply``).
+extend-ignore-identifiers-re = ['^\w*[a-z][A-Z]\w*$']
+# All-caps words are acronyms (``ADN``, ``GPUs``), not typos.
+extend-ignore-words-re = ['^[A-Z][A-Z0-9]+s?$']
+
+# Only words that are legitimate everywhere they could appear, and no common
+# word's misspelling: ``ot`` or ``thr`` here would pass every ``to`` and ``the``
+# typo.
+[default.extend-words]
+anull = "anull"
+appen = "appen"
+arange = "arange"
+bilt = "bilt"
+bre = "bre"
+certifi = "certifi"
+claus = "claus"
+clonable = "clonable"
+consol = "consol"
+dota = "dota"
+exportfs = "exportfs"
+failer = "failer"
+fike = "fike"
+fpr = "fpr"
+# A file and module name (``render_fullset_roofline.py``); a marker cannot
+# reach a file name.
+fullset = "fullset"
+gae = "gae"
+nd = "nd"
+nmae = "nmae"
+nothink = "nothink"
+numer = "numer"
+overwriteable = "overwriteable"
+passt = "passt"
+recomment = "recomment"
+recomments = "recomments"
+reparametrization = "reparametrization"
+requeueing = "requeueing"
+uncatalogued = "uncatalogued"
+unparseable = "unparseable"
+valu = "valu"
+wirth = "wirth"
+writeable = "writeable"
+yor = "yor"
+
+# Code tokens. Prose stays strict: in markdown each of these is a misspelling.
+[type.py.extend-words]
+ba = "ba"
+cpy = "cpy"
+inh = "inh"
+thr = "thr"
+thw = "thw"
+# A test name drops a possessive's apostrophe: ``test_the_policys_window``.
+anothers = "anothers"
+boxs = "boxs"
+branchs = "branchs"
+childs = "childs"
+classs = "classs"
+copys = "copys"
+dictionarys = "dictionarys"
+directorys = "directorys"
+entrys = "entrys"
+factorys = "factorys"
+fetchs = "fetchs"
+harnesss = "harnesss"
+launchs = "launchs"
+librarys = "librarys"
+memorys = "memorys"
+patchs = "patchs"
+penaltys = "penaltys"
+policys = "policys"
+processs = "processs"
+proxys = "proxys"
+querys = "querys"
+replys = "replys"
+repositorys = "repositorys"
+
+[type.sh.extend-words]
+inh = "inh"
+
+[default.extend-identifiers]
+# ``AND``-ed: a bitwise verb, not ``AN`` + ``Ded``.
+ANDed = "ANDed"

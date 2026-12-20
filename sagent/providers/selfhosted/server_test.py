@@ -291,7 +291,7 @@ async def test_a_switch_keeps_every_load_option_the_name_gives(
     local = SelfHosted()
     model = await successor(
         local.__getitem__,
-        "Org/M+shard+bfloat16+compile+nothink",  # codespell:ignore nothink
+        "Org/M+shard+bfloat16+compile+nothink",
         current=local["Org/N"],
     )
     assert isinstance(model, SelfHostedModel)

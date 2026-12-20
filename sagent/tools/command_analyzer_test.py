@@ -416,7 +416,7 @@ def test_a_command_that_only_reads_may_run_beside_others(command: str) -> None:
         "command rm victim",
         "nice rm a.txt",
         "sort -o out input",
-        "sort -oout input",
+        "sort -oout input",  # spellchecker:disable-line
         "sort --output=out input",
         "find . -delete",
         "find . -exec rm {} ;",

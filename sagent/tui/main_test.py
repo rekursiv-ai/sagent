@@ -1060,10 +1060,7 @@ def test_a_resumed_session_comes_back_on_its_account(
         assert main.main() == 0
     (path,) = project_dir(tmp_path).glob("*/session.jsonl")
 
-    assert (
-        _stood_model(path)
-        == "work@scripted/scripted+fullcontext+nothink"  # codespell:ignore nothink
-    )
+    assert _stood_model(path) == "work@scripted/scripted+fullcontext+nothink"
     assert script.catalogs[-1].account == "work"
 
 
@@ -2024,9 +2021,7 @@ def test_an_interactive_run_opens_the_prompt_and_names_the_model(
         assert main.main() == 0
     assert welcomed == [tmp_path]
     err = capsys.readouterr().err
-    assert err.startswith(
-        "[/model] scripted/scripted+fullcontext+nothink\n",  # codespell:ignore nothink
-    )
+    assert err.startswith("[/model] scripted/scripted+fullcontext+nothink\n")
     (journal,) = project_dir(tmp_path).glob("*/session.jsonl")
     assert any(
         isinstance(h, logging.FileHandler)
@@ -4622,9 +4617,7 @@ def test_an_interactive_resume_picks_and_logs_at_the_level_asked(
     assert logging.getLogger("sagent").level == logging.INFO
     shown = screen.getvalue()
     assert "deliberating" in shown
-    assert (
-        "[/model] deep/deep+fullcontext+nothink\n" in shown  # codespell:ignore nothink
-    )
+    assert "[/model] deep/deep+fullcontext+nothink\n" in shown
     assert "/model deep/deep" in (tmp_path / "h").read_text()
     del script, logs
 
@@ -4746,9 +4739,7 @@ async def test_run_wires_the_catalog_team_and_printer_into_its_commands(
         assert agent.model.capability.model_id == "deep"
         assert child.runtime.inbox.drain_nowait() == [types.ModelHalt()]
     shown = screen.getvalue()
-    assert (
-        "[/model] deep/deep+fullcontext+nothink\n" in shown  # codespell:ignore nothink
-    )
+    assert "[/model] deep/deep+fullcontext+nothink\n" in shown
     assert "[/halt] halted kid" in shown
     assert "the model, by name, family, or role, with any tags" in shown
     assert "$1.25" in shown
