@@ -322,21 +322,19 @@ repos:
         types_or: [python, jupyter]
         entry: uv --quiet run --frozen --group pre-commit python -m codedoctor lint
 
-      - id: codespell
-        name: codespell
+      # The skip list is `_typos.toml` alone: pre-commit names each file, and
+      # typos checks a named file unless `--force-exclude` applies the list.
+      #
+      # Reports only, never `--write-changes`: a fix renames an identifier in
+      # the changed files but not its callers elsewhere, and in prose it turned
+      # `Thm.` into `Them.` and citation keys into other words.
+      - id: typos
+        name: typos
         language: system
         stages: [pre-commit]
         types_or: [python, markdown, jupyter, shell]
-        entry: uv --quiet run --frozen --group pre-commit codespell
-        args: [-w]
-        exclude: |
-          (?x)^(
-            typings/
-            |(.*/)?typings/stubs/
-            |(.*/)?\.export/typings/
-            |(.*/)?third_party/
-            |\.(claude|sagent)/sessions/
-          )
+        entry: uv --quiet run --frozen --group pre-commit typos
+        args: [--force-exclude]
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.4

@@ -430,8 +430,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.18.dev3+g5b8ba0ce3"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#5b8ba0ce38525f60caf266c425954549168cbfae" }
+version = "0.1.18.dev4+g99894817e"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#99894817ed1c0c998aa5ae2791e16a204fd5a955" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -456,15 +456,6 @@ notebook = [
     { name = "jupytext" },
     { name = "nbstripout", marker = "sys_platform != 'linux'" },
     { name = "nbstripout-fast", marker = "sys_platform == 'linux'" },
-]
-
-[[package]]
-name = "codespell"
-version = "2.4.3"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/80/19/45e941380f69c042b43423513d201e6592346f992394347f5e7174c31407/codespell-2.4.3.tar.gz", hash = "sha256:cbe085e331227b37bb86ef8bddd08dc768c704ee9a07ca869852c093fa2793e2", size = 352773, upload-time = "2026-07-15T11:51:54.159Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/8b/bf/bdb951d34eb169140b546f44be9ec4525d1acefb9eb5572071f5492b19fc/codespell-2.4.3-py3-none-any.whl", hash = "sha256:af2505b335e8573dbd2d384d1c4ef498f4006f4ba2d6fceca01e55b91f52628a", size = 340736, upload-time = "2026-07-15T11:51:52.925Z" },
 ]
 
 [[package]]
@@ -2194,33 +2185,8 @@ wheels = [
 
 [[package]]
 name = "protobuf"
-version = "7.36.1"
-source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version >= '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
-    "python_full_version == '3.13.*' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
-    "python_full_version < '3.13' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
-    "python_full_version >= '3.15' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-    "python_full_version == '3.13.*' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-    "python_full_version < '3.13' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-]
-sdist = { url = "https://files.pythonhosted.org/packages/86/73/f66c748df06e7fe24e658eddd600d19c4b40bad836c97ce2d0ad9851fb6b/protobuf-7.36.1.tar.gz", hash = "sha256:d0f6470f0ce2b84e3feaea2d4b816378b37ba4d4aa08a274305373de93e2d524", size = 512499, upload-time = "2026-08-31T22:40:04.667Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/6c/3a54a58f2948b0f485df9ecdd06590f15d0a7abf46a89d50c3de709ff4ff/protobuf-7.36.1-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:3cf2ee25d006cee57294a1196ea43b37feb78e0dcd1e8af5c1aeddb777655aca", size = 456046, upload-time = "2026-08-31T22:39:56.865Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/08/9f9548793c771095245c0eeaf0c84b76b16a5ef26158043d456f551344a0/protobuf-7.36.1-cp310-abi3-manylinux2014_aarch64.whl", hash = "sha256:43d3d37b1eb24c113b9b7d02008cac44e423f00b611b7781ae998d7623972969", size = 344226, upload-time = "2026-08-31T22:39:58.263Z" },
-    { url = "https://files.pythonhosted.org/packages/fe/51/1bdbd612fa3c51e42ea6f45d05e84dc748ddcd2663e1aa1e89a00a33facd/protobuf-7.36.1-cp310-abi3-manylinux2014_s390x.whl", hash = "sha256:39c518c05586c016d7874ff6079ee115bcec1ea5fbb1d177fbf7867ef4c67e44", size = 357229, upload-time = "2026-08-31T22:39:59.198Z" },
-    { url = "https://files.pythonhosted.org/packages/22/df/c799fe7a05ef16ba853a59db01f3a2c5f7d0676469589ccc4874f76a2a88/protobuf-7.36.1-cp310-abi3-manylinux2014_x86_64.whl", hash = "sha256:97198b77e369a0abd8e262b8f6c7266c55ddb796a3a12c76d7b8881188ed83aa", size = 343228, upload-time = "2026-08-31T22:40:00.179Z" },
-    { url = "https://files.pythonhosted.org/packages/39/ca/c47f91d3cab175b01fd8c4f0d80fdf8613be876cc616e66ad281a59c5ddf/protobuf-7.36.1-py3-none-any.whl", hash = "sha256:7d951e46b3f963d6c264c367c437921de9d5aedd9c3f9612b9077736b4e3ad5c", size = 179813, upload-time = "2026-08-31T22:40:03.54Z" },
-]
-
-[[package]]
-name = "protobuf"
 version = "7.37.0"
 source = { registry = "https://pypi.org/simple" }
-resolution-markers = [
-    "python_full_version == '3.14.*' and platform_python_implementation == 'CPython' and sys_platform == 'linux'",
-    "python_full_version == '3.14.*' and platform_python_implementation == 'CPython' and sys_platform == 'darwin'",
-]
 sdist = { url = "https://files.pythonhosted.org/packages/27/0a/5c3fb7b817c1ff3be1813a36ffc22cfdd92777109d6e630b7eead6a26eb8/protobuf-7.37.0.tar.gz", hash = "sha256:0d80590cc4d9a7b0ef96537fe9e4dcb5abc9219eea11c8f1db59156940a8ea68", size = 542334, upload-time = "2026-12-09T16:24:09.148Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/53/e5/f82eb3a0ea14f7894eaa586320f3b62765365c2b49de1669836f2bc1f697/protobuf-7.37.0-cp310-abi3-macosx_10_9_universal2.whl", hash = "sha256:707d3e47a92fa0756dba406fef964afd19b43983dbeb95fda408c9915b78cd18", size = 486514, upload-time = "2026-12-09T16:24:01.444Z" },
@@ -2787,8 +2753,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.31.dev3+gccd745fe0"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#ccd745fe0a7c6bb0d24159400d12985149f8e33b" }
+version = "0.1.31.dev4+g965cc380d"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#965cc380db49467bb56f7c9d2d8a8cb30d3cf9d3" }
 
 [[package]]
 name = "requests"
@@ -3114,8 +3080,7 @@ selfhosted = [
     { name = "auto-round" },
     { name = "compressed-tensors" },
     { name = "kernels" },
-    { name = "protobuf", version = "7.36.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version != '3.14.*'" },
-    { name = "protobuf", version = "7.37.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.14.*'" },
+    { name = "protobuf" },
     { name = "safetensors" },
     { name = "sentencepiece" },
     { name = "torch" },
@@ -3136,7 +3101,6 @@ default-cuda = [
 dev = [
     { name = "basedpyright" },
     { name = "codedoctor", extra = ["coverage", "mutation", "notebook"] },
-    { name = "codespell" },
     { name = "hypothesis" },
     { name = "ipython" },
     { name = "pre-commit" },
@@ -3152,15 +3116,15 @@ dev = [
     { name = "sagent", extra = ["selfhosted"] },
     { name = "tqdm" },
     { name = "ty" },
+    { name = "typos" },
 ]
 lint = [
-    { name = "codespell" },
     { name = "ruff" },
+    { name = "typos" },
 ]
 pre-commit = [
     { name = "basedpyright" },
     { name = "codedoctor", extra = ["coverage", "mutation", "notebook"] },
-    { name = "codespell" },
     { name = "hypothesis" },
     { name = "pre-commit" },
     { name = "pyrefly" },
@@ -3174,6 +3138,7 @@ pre-commit = [
     { name = "ruff" },
     { name = "sagent", extra = ["selfhosted"] },
     { name = "ty" },
+    { name = "typos" },
 ]
 test = [
     { name = "hypothesis" },
@@ -3258,7 +3223,6 @@ default-cuda = [
 dev = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "codedoctor", extras = ["coverage", "mutation", "notebook"], git = "https://github.com/rekursiv-ai/codedoctor?branch=main" },
-    { name = "codespell", specifier = ">=2.4.3" },
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "ipython", specifier = ">=9.18.0" },
     { name = "pre-commit", specifier = ">=4.7.0" },
@@ -3274,15 +3238,15 @@ dev = [
     { name = "sagent", extras = ["selfhosted"] },
     { name = "tqdm", specifier = ">=4.70.1" },
     { name = "ty", specifier = ">=1.2.0" },
+    { name = "typos", specifier = ">=1.53.0" },
 ]
 lint = [
-    { name = "codespell", specifier = ">=2.4.3" },
     { name = "ruff", specifier = ">=0.17.3" },
+    { name = "typos", specifier = ">=1.53.0" },
 ]
 pre-commit = [
     { name = "basedpyright", specifier = ">=1.40.2" },
     { name = "codedoctor", extras = ["coverage", "mutation", "notebook"], git = "https://github.com/rekursiv-ai/codedoctor?branch=main" },
-    { name = "codespell", specifier = ">=2.4.3" },
     { name = "hypothesis", specifier = ">=6.170.14" },
     { name = "pre-commit", specifier = ">=4.7.0" },
     { name = "pyrefly", specifier = ">=1.4.0" },
@@ -3296,6 +3260,7 @@ pre-commit = [
     { name = "ruff", specifier = ">=0.17.3" },
     { name = "sagent", extras = ["selfhosted"] },
     { name = "ty", specifier = ">=1.2.0" },
+    { name = "typos", specifier = ">=1.53.0" },
 ]
 test = [
     { name = "hypothesis", specifier = ">=6.170.14" },
@@ -3844,6 +3809,20 @@ wheels = [
 ]
 
 [[package]]
+name = "typos"
+version = "1.53.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/70/7f/d25756ef830c3b0df8dcebd58aba17cb8469b609a6091abd052d337acb81/typos-1.53.0.tar.gz", hash = "sha256:0c2a52305fd0720e7ba337a8c7e546de36c508805c948b9998906c4da5eda2b9", size = 1858555, upload-time = "2026-12-01T03:38:48.611Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b8/b7/dd9f035e63ba564bf7f8e8fb3244bca18e7c400811a568872053bd0efe18/typos-1.53.0-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:a35fb5545509fdbbd121f6eee7bd9433154468c8dd31232e5c201ae41bb76627", size = 3489667, upload-time = "2026-12-01T03:38:37.771Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/6d/ca2d3663753edb8b55c76a6e412803180136bb8d5d6615aa73542c74b7e4/typos-1.53.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:6dc385e75a7916d0f8f85cd3eb00301f300d0cab73b43a1660e7397361fb279a", size = 3384943, upload-time = "2026-12-01T03:38:39.673Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/c7/38464c3fe2557f0fd1dcb4c0e630f795b171f37b9d6d544598127285395e/typos-1.53.0-py3-none-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:c6726263b78ff39dd8b6ea3e6d31889064a062c40f691c8aa989bcb257f69e07", size = 8416520, upload-time = "2026-12-01T03:38:41.116Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/09/e7ce75dd072b8a7ac02d26752c0faea19451a8c881e6aa23c23ade950b8f/typos-1.53.0-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:c4bb011a3f73e7dcea6d5a8e753e5922219ac965df8a92973689c7c5644dcd74", size = 7942061, upload-time = "2026-12-01T03:38:42.817Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/6b/80e69b8ed4fad45b7dd8da37907c4d86446420a5df0b14306ad038bc541b/typos-1.53.0-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:68b78e50a22b6e76f78020396fcb0a5d2632fa5d22f9fd67074d9cb22e061773", size = 7265089, upload-time = "2026-12-01T03:38:44.317Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/cc/87c5c0c1b344c5d1ee052dbd6fa32bad92c146764509bb814d4e863ec849/typos-1.53.0-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:d90fdb159bf42bc52b891d5a28e571815f5f42d105da4c553dbd663d4c06a2f0", size = 8313967, upload-time = "2026-12-01T03:38:45.718Z" },
+]
+
+[[package]]
 name = "tzlocal"
 version = "5.4.5"
 source = { registry = "https://pypi.org/simple" }
@@ -4035,8 +4014,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev32+g2c6033b24"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#2c6033b24e9f357d9a9ae0d33149e599f10aee94" }
+version = "0.1.23.dev33+g2508c2b69"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#2508c2b69923175b535e50c038c9ad49dd911726" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },

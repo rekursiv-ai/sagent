@@ -76,7 +76,7 @@ utilities:
   - cksum
   - b2sum
   - base64
-  - od  # codespell:ignore od
+  - od
   - xxd
   - hexdump
   - ps

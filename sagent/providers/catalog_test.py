@@ -1096,19 +1096,14 @@ def test_a_model_line_spells_the_model_as_its_name_takes_it() -> None:
         service_tier="priority",
         thinking_budget="auto",
     )
-    assert (
-        str(
-            ModelTags.from_settings(
-                model.capability,
-                model.settings,
-                provider="scripted",
-                account="work",
-            ),
-        )
-        == (
-            "work@scripted/wide-1.0+300k+nothink+priority budget=auto"  # codespell:ignore nothink
-        )
-    )
+    assert str(
+        ModelTags.from_settings(
+            model.capability,
+            model.settings,
+            provider="scripted",
+            account="work",
+        ),
+    ) == ("work@scripted/wide-1.0+300k+nothink+priority budget=auto")
 
 
 @pytest.mark.asyncio
@@ -1352,8 +1347,8 @@ def test_a_repo_whose_org_names_a_provider_says_so_only_when_one_hosts_repos() -
 @pytest.mark.parametrize(
     ("account", "line"),
     [
-        (None, "scripted/wide-1.0+300k+nothink"),  # codespell:ignore nothink
-        ("work", "work@scripted/wide-1.0+300k+nothink"),  # codespell:ignore nothink
+        (None, "scripted/wide-1.0+300k+nothink"),
+        ("work", "work@scripted/wide-1.0+300k+nothink"),
     ],
 )
 def test_a_memory_names_the_account_its_model_signs_in_as(
@@ -1378,9 +1373,7 @@ def test_a_memory_names_the_account_its_model_signs_in_as(
         account=account,
     )
     assert (memory.model, memory.account) == (line, account)
-    assert memory.cache == (
-        "scripted/narrow-1.0+fullcontext+nothink",  # codespell:ignore nothink
-    )
+    assert memory.cache == ("scripted/narrow-1.0+fullcontext+nothink",)
 
 
 def test_every_model_setting_name_is_offered_chosen_and_fixed_when_unsent(

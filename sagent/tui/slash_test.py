@@ -2041,18 +2041,12 @@ async def test_a_bare_model_names_what_each_name_resolved_to() -> None:
     await desk.commands("/provider")
     await desk.commands("/context")
     await desk.commands("/account")
-    assert (
-        desk.printer.printed
-        == [
-            (
-                "note",
-                "[/model] wide/wide-1.0+fullcontext+nothink   (wide-1.0)",  # codespell:ignore nothink
-            ),
-            ("note", "[/model.provider] wide   (scripted, deep, signing, wide)"),
-            ("note", "[/model.context] 1m (default)   (default, fullcontext)"),
-            ("note", "[/model.provider.account] default   (default)"),
-        ]
-    )
+    assert desk.printer.printed == [
+        ("note", "[/model] wide/wide-1.0+fullcontext+nothink   (wide-1.0)"),
+        ("note", "[/model.provider] wide   (scripted, deep, signing, wide)"),
+        ("note", "[/model.context] 1m (default)   (default, fullcontext)"),
+        ("note", "[/model.provider.account] default   (default)"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -2067,10 +2061,7 @@ async def test_model_switches_and_keeps_what_the_new_model_still_offers() -> Non
     assert desk.agent.model.settings.thinking_effort == "none"
     assert desk.printer.printed == [
         ("note", "[/model] deep/deep+fullcontext+highthink"),
-        (
-            "note",
-            "[/model] scripted/scripted+fullcontext+nothink",  # codespell:ignore nothink
-        ),
+        ("note", "[/model] scripted/scripted+fullcontext+nothink"),
     ]
 
 
@@ -2108,8 +2099,8 @@ async def test_context_picks_the_window_and_a_switch_keeps_it() -> None:
     assert desk.agent.model.settings.context_size.tokens == 258_000
     assert desk.printer.printed == [
         ("note", "[/model.context] 200k"),
-        ("note", "[/model] wide/wide-1.0+200k+nothink"),  # codespell:ignore nothink
-        ("note", "[/model] wide/wide-1.0+258k+nothink"),  # codespell:ignore nothink
+        ("note", "[/model] wide/wide-1.0+200k+nothink"),
+        ("note", "[/model] wide/wide-1.0+258k+nothink"),
     ]
 
 
@@ -2118,15 +2109,9 @@ async def test_provider_keeps_the_model_where_the_new_one_serves_it() -> None:
     desk = _Desk()
     await desk.commands("/provider deep")
     assert desk.agent.model.provider.name == "deep"
-    assert (
-        desk.printer.printed
-        == [
-            (
-                "note",
-                "[/model.provider] deep/deep+fullcontext+nothink",  # codespell:ignore nothink
-            ),
-        ]
-    )
+    assert desk.printer.printed == [
+        ("note", "[/model.provider] deep/deep+fullcontext+nothink"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -2161,19 +2146,13 @@ async def test_thinking_sets_the_catalog_s_axes_and_the_model_shows_them() -> No
         desk.agent.model.settings.thinking_budget,
         desk.agent.model.settings.thinking_output,
     ) == ("auto", "text")
-    assert (
-        desk.printer.printed
-        == [
-            ("note", "[/model.thinking] effort=none budget=auto output=text"),
-            (
-                "note",
-                (
-                    "[/model] deep/deep+fullcontext+nothink budget=auto output=text"  # codespell:ignore nothink
-                    "   (deep)"
-                ),
-            ),
-        ]
-    )
+    assert desk.printer.printed == [
+        ("note", "[/model.thinking] effort=none budget=auto output=text"),
+        (
+            "note",
+            ("[/model] deep/deep+fullcontext+nothink budget=auto output=text   (deep)"),
+        ),
+    ]
 
 
 @pytest.mark.asyncio

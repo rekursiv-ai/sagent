@@ -489,7 +489,7 @@ async def test_a_memory_files_under_its_name_s_letters_alone(tmp_path: Path) -> 
 @pytest.mark.asyncio
 async def test_a_name_that_must_be_quoted_keeps_its_own_letters(tmp_path: Path) -> None:
     _ = await _save(Memory(directory=tmp_path), "café: menu")
-    text = (tmp_path / "feedback_caf_menu.md").read_text()
+    text = (tmp_path / "feedback_caf_menu.md").read_text()  # spellchecker:disable-line
     assert 'name: "café: menu"\n' in text
 
 
