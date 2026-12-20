@@ -60,8 +60,8 @@ async def test_a_websocket_upgrade_is_answered_as_plain_http() -> None:
             ).encode(),
         )
 
-    # The MCP handler refuses a GET that does not accept an event stream.
-    assert status == 406
+    # The stateless MCP handler serves only POST.
+    assert status == 405
 
 
 @pytest.mark.asyncio
