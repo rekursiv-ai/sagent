@@ -270,7 +270,7 @@ async def test_a_turn_starts_claude_with_our_tools_only(
         "--thinking-display",
         "summarized",
         "--model",
-        "claude-opus-5-5",
+        "claude-opus-5-6",
         "--system-prompt-file",
         str(system),
         "--no-session-persistence",
@@ -285,7 +285,7 @@ async def test_a_turn_starts_claude_with_our_tools_only(
         "--disable-slash-commands",
         "--permission-mode",
         "bypassPermissions",
-        # opus-5.5 starts where Claude Code starts it.
+        # opus-5.6 starts where Claude Code starts it.
         "--effort",
         "medium",
     ]

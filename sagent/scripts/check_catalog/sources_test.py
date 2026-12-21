@@ -262,7 +262,7 @@ def test_every_waiver_names_a_shipped_row_and_a_compared_fact() -> None:
 def test_a_model_a_vendor_lists_and_the_catalog_lacks_is_a_mismatch() -> None:
     docs = "https://platform.claude.com/docs/en"
     assert _uncatalogued(_anthropic(_haiku(), _claude_page())) == {
-        ("Claude Opus 4.6", f"{docs}/build-with-claude/thinking.md"),
+        ("Claude Opus 4.6", f"{docs}/{_CLAUDE_THINKING_PAGE}"),
     }
     gpt = "https://developers.openai.com/api/docs/pricing.md"
     # Audio, realtime, and dated snapshots are listed too, and are no text model.
@@ -329,9 +329,11 @@ def test_a_model_left_out_on_purpose_is_waived_with_its_reason(
     model: str,
 ) -> None:
     if provider == "anthropic":
-        thinking = (
-            _CLAUDE_THINKING + f"| {model} | Adaptive thinking | Adaptive thinking"
-            " | Extended thinking | 400 error | 400 error |\n"
+        # The table names a model with no page bare, without "Claude".
+        thinking = _CLAUDE_THINKING.replace(
+            "\n\n## Display",
+            f"\n| {model.removeprefix('Claude ')} | Adaptive | Adaptive | 400 error"
+            " | Extended |\n\n## Display",
         )
         findings = _anthropic(_haiku(), _claude_page(), thinking=thinking)
     else:
@@ -442,10 +444,7 @@ def test_a_claude_page_that_disagrees_names_the_fact() -> None:
 
 
 def test_thinking_off_offered_where_claude_refuses_it_is_a_mismatch() -> None:
-    thinking = _CLAUDE_THINKING.replace(
-        "Thinking off at `high` effort or below",
-        "400 error",
-    )
+    thinking = _CLAUDE_THINKING.replace("Off, at `high` or lower", "400 error")
     findings = _anthropic(_haiku(), _claude_page(), thinking=thinking)
     assert _status(findings, "thinking_budget") == ("auto,none", "auto", "mismatch")
     # A cap on a row the guide never lets turn thinking off is stray.
@@ -463,10 +462,7 @@ def test_thinking_off_is_capped_at_the_effort_the_guide_names() -> None:
     uncapped = replace(_haiku(), thinking_off_max_effort=None)
     findings = _anthropic(uncapped, _claude_page())
     assert _status(findings, "thinking_off_max_effort") == ("any", "high", "mismatch")
-    thinking = _CLAUDE_THINKING.replace(
-        "Thinking off at `high` effort or below",
-        "Thinking off",
-    )
+    thinking = _CLAUDE_THINKING.replace("Off, at `high` or lower", "Off")
     findings = _anthropic(uncapped, _claude_page(), thinking=thinking)
     assert _status(findings, "thinking_off_max_effort") == ("any", "any", "ok")
     findings = _anthropic(_haiku(), _claude_page(), thinking=thinking)
@@ -476,9 +472,9 @@ def test_thinking_off_is_capped_at_the_effort_the_guide_names() -> None:
 @pytest.mark.parametrize(
     ("cell", "unasked"),
     [
-        ("Thinking off", "none"),
-        ("Adaptive thinking", "auto"),
-        ("Extended thinking", "fixed"),
+        ("Off", "none"),
+        ("Adaptive", "auto"),
+        ("Extended", "fixed"),
         ("Something new", None),
     ],
 )
@@ -487,8 +483,8 @@ def test_what_claude_does_with_no_thinking_field_is_the_default_budget(
     unasked: str | None,
 ) -> None:
     thinking = _CLAUDE_THINKING.replace(
-        "| Claude Haiku 5.5 | Adaptive thinking |",
-        f"| Claude Haiku 5.5 | {cell} |",
+        "| [Haiku 5.5](https://x) | Adaptive |",
+        f"| [Haiku 5.5](https://x) | {cell} |",
     )
     findings = _anthropic(_haiku(), _claude_page(), thinking=thinking)
     assert _status(findings, "thinking_budget_default")[:2] == ("auto", unasked)
@@ -591,6 +587,15 @@ def test_a_guide_whose_layout_changed_leaves_facts_unstated() -> None:
         overview="",
     )
     assert {f.field for f in findings if f.status != "unstated"} == {"price.priority"}
+
+
+def test_a_thinking_page_read_without_its_model_table_is_refused() -> None:
+    """Moved to its own page on 2026-12-21, the table read empty: no model was missing."""
+    moved = _CLAUDE_THINKING.replace("## Thinking types by model", "## By model")
+    with pytest.raises(ValueError, match="Thinking types by model"):
+        _anthropic(_haiku(), _claude_page(), thinking=moved)
+    with pytest.raises(ValueError, match="thinking guide"):
+        _google(_flash(), _gemini_page(), thinking="# Thinking\n")
 
 
 def test_a_page_without_a_default_effort_row_leaves_it_unstated() -> None:
@@ -972,12 +977,22 @@ def test_an_unlisted_gemini_leaves_thinking_and_prices_unstated() -> None:
 # Helpers.
 
 
-_CLAUDE_THINKING = (
-    "| Claude Opus 4.6 | Thinking off | Adaptive thinking"
-    " | Extended thinking (deprecated) | 400 error | Thinking off |\n"
-    "| Claude Haiku 5.5 | Adaptive thinking | Adaptive thinking | 400 error | 400 error"
-    " | Thinking off at `high` effort or below |\n"
-)
+_CLAUDE_THINKING_PAGE = "build-with-claude/thinking/reference/configuration.md"
+
+_CLAUDE_THINKING = """\
+## Thinking types by model
+
+| Model | No `thinking` field | `"adaptive"` | `"disabled"` | `"enabled"` |
+| ----- | ----- | ----- | ----- | ----- |
+| [Opus 4.6](https://x) | Off | Adaptive | Off | Extended, deprecated |
+| [Haiku 5.5](https://x) | Adaptive | Adaptive | Off, at `high` or lower | 400 error |
+
+## Display values
+
+| Value | Reasoning blocks | Progress update blocks | Beta header |
+| ----- | ----- | ----- | ----- |
+| `"omitted"` | Empty | Empty | None |
+"""
 
 _CLAUDE_EFFORT = """\
 ---
@@ -1009,7 +1024,7 @@ def test_a_claude_model_the_catalog_lacks_comes_with_the_row_its_pages_state() -
     findings = check_anthropic(
         ModelTable(rows=(_haiku(),)),
         fetch=lambda url: {
-            f"{docs}/build-with-claude/thinking.md": _CLAUDE_THINKING,
+            f"{docs}/{_CLAUDE_THINKING_PAGE}": _CLAUDE_THINKING,
             f"{docs}/build-with-claude/effort.md": _CLAUDE_EFFORT,
             f"{docs}/about-claude/pricing.md": fast,
             f"{docs}/models/haiku-5-5/overview.md": _claude_page(),
@@ -1224,7 +1239,7 @@ def _anthropic(
 ) -> list[Finding]:
     docs = "https://platform.claude.com/docs/en"
     pages = {
-        f"{docs}/build-with-claude/thinking.md": thinking,
+        f"{docs}/{_CLAUDE_THINKING_PAGE}": thinking,
         f"{docs}/build-with-claude/effort.md": effort,
         f"{docs}/about-claude/pricing.md": pricing,
         f"{docs}/build-with-claude/vision.md": vision,

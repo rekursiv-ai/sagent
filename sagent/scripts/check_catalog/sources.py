@@ -139,7 +139,7 @@ def check_anthropic(table: ModelTable, *, fetch: Fetch, today: date) -> list[Fin
 
     """
     docs = "https://platform.claude.com/docs/en"
-    guide = f"{docs}/build-with-claude/thinking.md"
+    guide = f"{docs}/build-with-claude/thinking/reference/configuration.md"
     budgets = _claude_budgets(fetch(guide))
     efforts = _claude_efforts(fetch(f"{docs}/build-with-claude/effort.md"))
     fast = _claude_fast(fetch(f"{docs}/about-claude/pricing.md"))
@@ -235,7 +235,7 @@ def check_anthropic(table: ModelTable, *, fetch: Fetch, today: date) -> list[Fin
     for row in table.rows:
         url, stated = facts(row)
         findings += _findings("anthropic", row, url=url, facts=stated)
-    # The thinking guide's table names every model the API serves; a page that
+    # The thinking types table names every model the API serves; a page that
     # names no model leaves each one it lists maybe that one.
     missing = set(budgets) - names
     known = "" not in names
@@ -924,7 +924,7 @@ def _price(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _ClaudeThinking:
-    """One model's row of the thinking guide's table."""
+    """One model's row of the thinking types table."""
 
     budgets: frozenset[str]
     unasked: str | None
@@ -934,17 +934,30 @@ class _ClaudeThinking:
     """The highest effort ``disabled`` is taken at; ``any`` when the cell names none."""
 
 
+# A row names its model ``[Opus 5.6](url)``, or bare where it has no page; the
+# model pages' titles say ``Claude Opus 5.6``.
 def _claude_budgets(page: str) -> dict[str, _ClaudeThinking]:
-    """Return each model's budget modes, by name, from the thinking guide's table."""
-    unasked = {"Thinking off": "none", "Adaptive": "auto", "Extended": "fixed"}
+    """Return each model's budget modes, by name, from the thinking types table."""
+    # An unreachable page reads empty and is named unreachable already.
+    if not page:
+        return {}
+    section = _match(r"(?s)^## Thinking types by model$(.*?)(?:^## |\Z)", page)
+    if section is None:
+        raise ValueError(
+            "Anthropic's thinking page has no 'Thinking types by model'.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
+    unasked = {"Off": "none", "Adaptive": "auto", "Extended": "fixed"}
     budgets: dict[str, _ClaudeThinking] = {}
     for found in re.finditer(
-        r"^\| (Claude [^|]+?)\s*\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|\s*$",
-        page,
+        r"^\| (?:\[([^\]]+)\]\([^)]*\)|(\w[^|]*?))\s*\|([^|]+)\|([^|]+)\|([^|]+)"
+        r"\|([^|]+)\|\s*$",
+        section,
         flags=re.MULTILINE,
     ):
-        # ``between_tools`` (column 5) has no budget of sagent's to compare.
-        omitted, adaptive, enabled, disabled = found[2], found[3], found[4], found[6]
+        name = found[1] or found[2]
+        if name == "Model":
+            continue
+        omitted, adaptive, disabled, enabled = found[3], found[4], found[5], found[6]
         offered = {
             mode
             for mode, cell in (
@@ -955,7 +968,7 @@ def _claude_budgets(page: str) -> dict[str, _ClaudeThinking]:
             if "400 error" not in cell
         }
         budgets.setdefault(
-            found[1],
+            f"Claude {name}",
             _ClaudeThinking(
                 budgets=frozenset(offered),
                 unasked=next(
@@ -966,7 +979,7 @@ def _claude_budgets(page: str) -> dict[str, _ClaudeThinking]:
                     ),
                     None,
                 ),
-                off_max_effort=_match(r"at `(\w+)` effort or below", disabled) or "any",
+                off_max_effort=_match(r"at `(\w+)` or lower", disabled) or "any",
             ),
         )
     return budgets
@@ -1403,6 +1416,11 @@ def _gemini_thinking(page: str) -> dict[str, tuple[str, frozenset[str]]]:
     ):
         levels = frozenset(names.get(v, v) for v in found[3].split(", "))
         rows[found[1]] = (found[2], levels)
+    # Read empty, the list of models served would hide each new one.
+    if page and not rows:
+        raise ValueError(
+            "Google's thinking guide lists no model.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
     return rows
 
 
