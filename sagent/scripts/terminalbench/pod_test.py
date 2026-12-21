@@ -526,9 +526,20 @@ def test_down_gives_a_namespace_and_its_servers_their_stop_time_each(
     assert fake.spawned[1][1:3] == ["-n", "5"]
 
 
+def _running(tmp_path: Path, argv: list[str]) -> Started:
+    """Start ``argv``; return once ``/proc`` names it, as it names a process long run."""
+    process = spawn(Command(argv=argv, cwd=tmp_path))
+    # Spawn returns when exec closes its error pipe, before the kernel names the
+    # process and gives it its command line: /proc shows Python's, or none.
+    cmdline = Path(f"/proc/{process.pid}/cmdline")
+    while cmdline.read_bytes() != b"".join(os.fsencode(a) + b"\0" for a in argv):
+        assert process.poll() is None, f"{argv[0]} ended before it ran"
+    return process
+
+
 def _left(tmp_path: Path, scratch: Path) -> Started:
     """Start a stand-in sandbox whose command line names ``scratch``, as a pod's does."""
-    return spawn(Command(argv=["sh", "-c", "sleep 30", str(scratch)], cwd=tmp_path))
+    return _running(tmp_path, ["sh", "-c", "sleep 30", str(scratch)])
 
 
 def _owner_gone(tmp_path: Path) -> int:
@@ -603,9 +614,7 @@ def test_started_at_reads_the_start_past_a_command_name_with_spaces_and_parens(
     # coreutils (uutils) exits at once when run under another name.
     odd = tmp_path / "a) b c"
     odd.symlink_to(sys.executable)
-    process = spawn(
-        Command(argv=[str(odd), "-c", "import time; time.sleep(30)"], cwd=tmp_path),
-    )
+    process = _running(tmp_path, [str(odd), "-c", "import time; time.sleep(30)"])
     try:
         assert b" (a) b c) " in Path(f"/proc/{process.pid}/stat").read_bytes()
         ticks = os.sysconf("SC_CLK_TCK")
