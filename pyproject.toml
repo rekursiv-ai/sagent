@@ -12,6 +12,12 @@
 #   uv sync --all-groups --frozen --no-group default-cuda --extra cu126
 #   export UV_NO_SYNC=1
 
+# sudo apt-get install curl gh git fd-find nodejs ripgrep rustup -y
+# curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+# rustup default stable
+# curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+# ./ops/github/shared/install-libjpeg-turbo.sh
+
 [project]
 name = "sagent"
 description = "Python-first Coding Agent API and CLI."
