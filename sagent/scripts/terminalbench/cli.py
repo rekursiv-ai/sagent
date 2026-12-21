@@ -30,11 +30,13 @@ The images must be on the host first: ``build`` packs them where Docker runs,
   report:     reward, wall time, tokens and cost; --per-trial for each trial.
 
 Agents: oracle (the task's solution/), sagent (a wheel, on --config's setup or
---model and --effort), and, experimental and not yet gated, dsh and kiro
-(installed per trial). Keys come from
-<VENDOR>_API_KEY or config_dir()/rekursiv-ai/secrets/<vendor>. Trials go to
---out/<suite>/<setup>/<task>/<n>/; see ``trial`` for what each holds, sagent's
-journal included (``logs/agent/session.jsonl``).
+--model and --effort), and claude, codex, agy, dsh, kimi and kiro (installed per
+trial). Claude, Codex and Antigravity need a fresh file-backed CLI login on the
+runner. Each trial uses a writable copy on its private tmpfs; refreshes are not
+written back to the runner. Dsh, Kimi and Kiro use DEEPSEEK_API_KEY,
+KIMI_MODEL_API_KEY and KIRO_API_KEY respectively, or a key in
+config_dir()/rekursiv-ai/secrets/<vendor>. Trials go to
+--out/<suite>/<setup>/<task>/<n>/; see ``trial`` for what each holds.
 
 Examples:
   python -m sagent.scripts.terminalbench build
@@ -61,6 +63,7 @@ import signal
 import sys
 
 from sagent.lib.userdirs import cache_dir
+from sagent.scripts.provider_cli import PROVIDER_CLIS
 from sagent.scripts.swebench.cli import AGENTS, ModelTokens, Usage, usage
 from sagent.scripts.terminalbench import agents
 from sagent.scripts.terminalbench.image import build, image_files
@@ -103,6 +106,7 @@ class Flags(Protocol):
     agent_timeout_sec: float
     jobs: int
     nice: int
+    host_network: bool
     node: str
     per_trial: bool
 
@@ -134,7 +138,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if flags.command == "distribute":
         distribute(chosen, root=flags.images, node=flags.node, run=run)
         return 0
-    host = Host(images=flags.images, run=run, nice=flags.nice)
+    host = Host(
+        images=flags.images,
+        run=run,
+        nice=flags.nice,
+        host_network=flags.host_network,
+    )
     picked = [t for t in chosen for _ in range(flags.trials)]
     trials = [out / t.name / str(i) for t in chosen for i in range(flags.trials)]
     if flags.command != "report":
@@ -492,7 +501,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--agent",
-        choices=["oracle", "sagent", "dsh", "kiro"],
+        choices=["oracle", "sagent", *PROVIDER_CLIS],
         default="sagent",
         help="Who solves (default: %(default)s).",
     )
@@ -504,7 +513,7 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default="",
-        help="sagent's or kiro's --model, without --config.",
+        help="The agent's model, without --config; dsh uses its headless profile.",
     )
     parser.add_argument(
         "--effort",
@@ -545,6 +554,11 @@ def _add_arguments(parser: argparse.ArgumentParser) -> None:
         type=int,
         default=0,
         help="Niceness of every sandbox (default: %(default)s).",
+    )
+    parser.add_argument(
+        "--host-network",
+        action="store_true",
+        help="Use the host's network for networked pods (Kiro streams can reset through pasta); service ports are shared.",
     )
     parser.add_argument(
         "--node",

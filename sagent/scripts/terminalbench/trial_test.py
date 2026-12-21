@@ -294,13 +294,21 @@ def test_solve_runs_the_agent_in_main_and_lays_out_the_trial(
     task = _task(tmp_path)
     trial = fakes.trial
     started = time.monotonic()
-    done = solve(
-        task,
-        _agent,
-        trial=trial,
-        host=_host(tmp_path, fakes, task),
-        cap_sec=600.0,
-    )
+    before = os.umask(0o077)
+    try:
+        done = solve(
+            task,
+            _agent,
+            trial=trial,
+            host=_host(tmp_path, fakes, task),
+            cap_sec=600.0,
+        )
+    finally:
+        _ = os.umask(before)
+    assert [
+        (trial / "logs" / name).stat().st_mode & 0o777
+        for name in ("agent", "artifacts")
+    ] == [0o755, 0o755]
     assert done == solved(trial)
     assert 0 <= done.wall_sec <= time.monotonic() - started
     # The setup's own exit is kept apart from the agent's.

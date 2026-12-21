@@ -215,6 +215,28 @@ def test_running_starts_services_after_what_they_need_and_kills_them_all(
     assert (tmp_path / "pod" / "hosts").read_text().endswith("\tmain seed db\n")
 
 
+@pytest.mark.parametrize("network", [True, False])
+def test_host_network_only_applies_to_networked_pods(
+    tmp_path: Path,
+    network: bool,
+) -> None:
+    fake = _Host()
+    seen: list[Command] = []
+
+    def run(command: Command) -> Exit:
+        seen.append(command)
+        return fake.run(command)
+
+    host = replace(fake.host(tmp_path), run=run, host_network=True)
+    scratch = tmp_path / "pod"
+    services = _services(tmp_path, Service(name="main", image=Image()))
+    with running(services, host=host, scratch=scratch, network=network) as pod:
+        _ = pod.exec("main", ["true"])
+    assert ("--net" in (scratch / "pod.sh").read_text()) is not network
+    assert ("--net" in (scratch / "main" / "service.sh").read_text()) is not network
+    assert ("--net" in seen[0].argv) is not network
+
+
 def test_running_runs_commands_in_the_named_service(tmp_path: Path) -> None:
     fake = _Host()
     services = _services(tmp_path, Service(name="main", image=Image()))
