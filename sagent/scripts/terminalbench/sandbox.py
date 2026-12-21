@@ -486,9 +486,12 @@ def place_command(
             f't={q(landed)}; if [ -L "$t" ] || {{ [ -e "$t" ] && [ ! -d "$t" ]; }};'
             ' then rm -rf "$t"; fi; mkdir -p "$t"'
             ' && find "$t" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +'
-            f' && chmod 777 "$t" && {tar} -C {q(str(source))} -cf - .'
-            f' | {tar} -C "$t" --no-same-owner --no-overwrite-dir -xf -'
+            f" && {tar} -C {q(str(source))} -cf - ."
+            f' | {tar} -C "$t" --no-same-owner -xf -'
             f' && find "$t" -mindepth 1 ! -type l {tame}'
+            # Last: extracting ``.`` gives ``$t`` the source's mode, even
+            # under GNU tar's ``--no-overwrite-dir``.
+            ' && chmod 777 "$t"'
         )
     else:
         script = (
