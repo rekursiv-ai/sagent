@@ -2,7 +2,9 @@
 
 A trial's services share a pod: one user namespace, mapping the caller to root
 and its subordinate range to uids 1..N, and one network namespace, holding
-loopback and, with network, pasta's route to the internet. Each service is a
+loopback and, with network, pasta's route to the internet. A pod with network
+may share the host's network namespace instead, without pasta; then its
+services' ports are the host's. Each service is a
 sandbox in the pod -- its own mount, pid, IPC and UTS namespaces, its overlay
 as root -- whose process lives for the whole trial, as a container's does.
 Commands run in a service by joining its namespaces, as ``docker exec`` does.
@@ -23,7 +25,8 @@ for it to empty, then ``unmount_command`` lets each squashfuse exit.
 
 A service sees its image layers, the binds named, ``/dev``, ``/proc``, an
 ``/etc/hosts`` naming every service at ``127.0.0.1``, and, with network, an
-``/etc/resolv.conf`` naming pasta's DNS forwarder. Files it makes as another
+``/etc/resolv.conf`` naming pasta's DNS forwarder, or the host's resolver on the
+host's network. Files it makes as another
 user belong on the host to a subordinate uid, so only ``remove`` deletes a
 trial.
 """
@@ -162,7 +165,13 @@ def subordinate_ids(path: Path) -> tuple[int, int] | None:
     return None
 
 
-def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Command:
+def pod_command(
+    *,
+    network: bool,
+    names: Sequence[str],
+    scratch: Path,
+    host_network: bool = False,
+) -> Command:
     """Return the host command that makes a pod and holds it until killed.
 
     Making the pod is the only step that depends on how the host makes user
@@ -175,6 +184,8 @@ def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Comman
       network: Give the pod the internet, through pasta.
       names: The services, each named in ``/etc/hosts``.
       scratch: A private directory for the pod's files.
+      host_network: With ``network``, share the host's network namespace instead
+        of pasta's; a pod without ``network`` keeps one of its own.
 
     Returns:
       command: For a ``Spawner``.
@@ -184,10 +195,15 @@ def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Comman
     _ = (scratch / "hosts").write_bytes(
         f"{hosts}127.0.0.1\t{' '.join(names)}\n".encode(),
     )
+    shared = network and host_network
     # Pasta answers DNS sent here, forwarding it to the host's resolver.
     dns = "169.254.1.1"
     if network:
-        _ = (scratch / "resolv.conf").write_bytes(f"nameserver {dns}\n".encode())
+        _ = (scratch / "resolv.conf").write_bytes(
+            Path("/etc/resolv.conf").read_bytes()
+            if shared
+            else f"nameserver {dns}\n".encode(),
+        )
     pasta = [
         *(_host("pasta"), "--config-net", "--quiet", "--foreground", "--no-map-gw"),
         # No port is forwarded either way: a service's ports stay in its pod.
@@ -195,20 +211,18 @@ def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Comman
         *("--dns-forward", dns),
     ]
     join = f"{_host('nsenter')} --target $pid --user --net"
+    own = [f"{join} {_host('ip')} link set lo up || exit 125"]
+    if network:
+        own += [
+            f"{shlex.join(pasta)} $pid &",
+            f'route="{join} {_host("ip")} route show default"',
+            'for _ in $(seq 200); do [ -n "$($route)" ] && break; sleep 0.05; done',
+            '[ -n "$($route)" ] || exit 125',
+        ]
     lines = [
-        *_held(_host("unshare"), "--user", "--net"),
+        *_held(_host("unshare"), "--user", *_net(own_network=not shared)),
         *_mapped(),
-        f"{join} {_host('ip')} link set lo up || exit 125",
-        *(
-            [
-                f"{shlex.join(pasta)} $pid &",
-                f'route="{join} {_host("ip")} route show default"',
-                'for _ in $(seq 200); do [ -n "$($route)" ] && break; sleep 0.05; done',
-                '[ -n "$($route)" ] || exit 125',
-            ]
-            if network
-            else []
-        ),
+        *([] if shared else own),
         *_published("$pid", scratch / "pid"),
         "wait $holder",
     ]
@@ -217,7 +231,14 @@ def pod_command(*, network: bool, names: Sequence[str], scratch: Path) -> Comman
     return Command(argv=[_host("sh"), str(script)], cwd=scratch)
 
 
-def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> Command:
+def service_command(
+    spec: Spec,
+    *,
+    pod: Path,
+    scratch: Path,
+    nice: int = 0,
+    host_network: bool = False,
+) -> Command:
     """Return the host command that runs ``spec``'s process in a sandbox in ``pod``.
 
     ``scratch/pid`` gets the pid ``exec_command`` joins, and the pid namespace's
@@ -231,6 +252,8 @@ def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> C
       pod: The pod's scratch directory, as ``pod_command`` filled it.
       scratch: A private directory for the service's files.
       nice: The niceness the whole sandbox runs at.
+      host_network: The pod shares the host's network namespace, which its user
+        namespace may not join.
 
     Returns:
       command: For a ``Spawner``; its environment is ``spec.env``, which the
@@ -242,17 +265,17 @@ def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> C
     binds = [*spec.binds]
     for name in ("hosts", "resolv.conf"):
         if (pod / name).exists():
-            # A copy: the service may rewrite it, as a container may.
-            _ = shutil.copyfile(pod / name, scratch / name)
-            binds.append(
-                Bind(source=scratch / name, target=f"/etc/{name}", writable=True),
-            )
+            # Programs that drop root, such as apt's downloader, still need DNS.
+            copied = shutil.copyfile(pod / name, scratch / name)
+            copied.chmod(0o644)
+            binds.append(Bind(source=copied, target=f"/etc/{name}", writable=True))
     setup = scratch / "setup.sh"
     _ = setup.write_bytes(
         _setup_script(spec, binds=binds, ready=scratch / "ready").encode(),
     )
     # The service's own namespaces; the pod gives it the user and network ones.
     own = ("--mount", "--pid", "--ipc", "--uts")
+    net = _net(own_network=not host_network)
     q = shlex.quote
     mount = f"{_host('nsenter')} --target $pid --user --mount"
     points = [point for _, point in _mounts(spec)]
@@ -261,7 +284,7 @@ def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> C
         f"podpid=$(cat {q(str(pod / 'pid'))})",
         *_held(
             _host("nsenter"),
-            *("--target", "$podpid", "--user", "--net"),
+            *("--target", "$podpid", "--user", *net),
             _host("unshare"),
             *own,
             *("--propagation", "unchanged"),
@@ -286,7 +309,7 @@ def service_command(spec: Spec, *, pod: Path, scratch: Path, nice: int = 0) -> C
         "for _ in $(seq 200); do mounted && break; sleep 0.05; done",
         "mounted || exit 125",
         *_published("$fuse", scratch / "fuse"),
-        f"{_host('nsenter')} --target $pid --user {' '.join(own)} --net /bin/sh {setup}",
+        f"{_host('nsenter')} --target $pid --user {' '.join((*own, *net))} /bin/sh {setup}",
         *_published("$?", scratch / "exit"),
         "wait $holder",
     ]
@@ -311,6 +334,7 @@ def exec_command(
     output: Path | None = None,
     timeout_sec: float = float("inf"),
     nice: int = 0,
+    host_network: bool = False,
 ) -> Command:
     """Return the host command that runs ``argv`` as root in a running service.
 
@@ -324,6 +348,7 @@ def exec_command(
       output: Where its output goes.
       timeout_sec: When it is killed.
       nice: Its niceness.
+      host_network: The service's pod shares the host's network namespace.
 
     Returns:
       command: For a ``Runner``.
@@ -331,7 +356,7 @@ def exec_command(
     """
     enter = [
         *(_host("nsenter"), "--target", str(pid), "--user", "--mount", "--pid"),
-        *("--ipc", "--uts", "--net"),
+        *("--ipc", "--uts", *_net(own_network=not host_network)),
     ]
     inside = [
         "/bin/sh",
@@ -573,6 +598,12 @@ def _pinned(spec: Spec) -> list[str]:
     start = zlib.crc32(str(spec.upper).encode()) % (len(allowed) - spec.cpus + 1)
     chosen = ",".join(str(c) for c in allowed[start : start + spec.cpus])
     return [_host("taskset"), "-c", chosen]
+
+
+# A user namespace may enter only a network namespace it owns: the host's is not.
+def _net(*, own_network: bool) -> list[str]:
+    """Return the flag that makes or joins the pod's own network namespace, if any."""
+    return ["--net"] if own_network else []
 
 
 def _niced(nice: int) -> list[str]:

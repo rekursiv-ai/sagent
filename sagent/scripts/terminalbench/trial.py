@@ -105,9 +105,9 @@ def solve(
         return done
     remove(trial, run=host.run)
     _ = owned_dir(trial)
-    logs = trial / "logs" / "agent"
-    for directory in (logs, trial / "logs" / "artifacts", trial / "artifacts"):
-        directory.mkdir(parents=True)
+    logs = owned_dir(trial / "logs" / "agent")
+    _ = owned_dir(trial / "logs" / "artifacts")
+    (trial / "artifacts").mkdir()
     made = agent(_scratch(trial))
     services = [
         (s, _solving(task, s, made=made, trial=trial, host=host)) for s in task.services

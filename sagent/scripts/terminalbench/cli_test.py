@@ -111,7 +111,10 @@ def test_main_distributes_to_the_named_node(
     assert sent == [f"a {tmp_path} sf-a"]
 
 
-@pytest.mark.parametrize("named", ["sagent", "dsh"])
+@pytest.mark.parametrize(
+    "named",
+    ["sagent", "dsh", "kiro", "claude", "codex", "agy", "kimi"],
+)
 def test_main_gives_every_trial_the_same_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -155,14 +158,37 @@ def test_main_gives_every_trial_the_same_agent(
     argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", named]
     argv += ["--out", str(tmp_path / "out"), "--model", "m", "--effort", "high"]
     assert cli.main([*argv, "--wheel", "/w/s.whl", "--trials", "2"]) == 0
-    expected = {
-        "sagent": [
-            "venv s.whl /opt/scratch/caches/tb-sandbox/sagent",
-            "sagent m high venv",
-        ],
-        "dsh": ["cli dsh m high"],
-    }
-    assert asked == expected[named]
+    assert asked == (
+        ["venv s.whl /opt/scratch/caches/tb-sandbox/sagent", "sagent m high venv"]
+        if named == "sagent"
+        else [f"cli {named} m high"]
+    )
+
+
+def test_main_opts_in_to_host_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = _package(tmp_path, "a")
+    seen: list[bool] = []
+
+    def solving(
+        task: Task,
+        agent: Callable[[Path], Agent],
+        *,
+        trial: Path,
+        host: Host,
+        cap_sec: float,
+    ) -> Solve:
+        del task, agent, trial, cap_sec
+        seen.append(host.host_network)
+        return Solve(exit_code=0, timed_out=False, wall_sec=1.0)
+
+    monkeypatch.setattr(cli, "solve", solving)
+    monkeypatch.setattr(cli, "check_host", lambda: None)
+    argv = ["solve", "--suite", "tbs", "--images", str(tmp_path), "--agent", "oracle"]
+    assert cli.main([*argv, "--out", str(tmp_path / "out"), "--host-network"]) == 0
+    assert seen == [True]
 
 
 @pytest.mark.parametrize(
@@ -538,6 +564,7 @@ def test_main_reads_every_flag_by_its_type_or_its_default() -> None:
         "agent_timeout_sec": 6000.0,
         "jobs": 1,
         "nice": 0,
+        "host_network": False,
         "node": "",
         "per_trial": False,
     }
@@ -546,7 +573,7 @@ def test_main_reads_every_flag_by_its_type_or_its_default() -> None:
         *("--images", "/i", "--out", "/o", "--agent", "kiro", "--config", "c.toml"),
         *("--model", "m", "--effort", "e", "--wheel", "/w.whl", "--trials", "2"),
         *("--agent-timeout-sec", "300", "--jobs", "3", "--nice", "19"),
-        *("--node", "sf-a", "--per-trial"),
+        *("--node", "sf-a", "--per-trial", "--host-network"),
     ]
     assert vars(_flags(*given)) == {
         "command": "grade",
@@ -564,6 +591,7 @@ def test_main_reads_every_flag_by_its_type_or_its_default() -> None:
         "agent_timeout_sec": 300.0,
         "jobs": 3,
         "nice": 19,
+        "host_network": True,
         "node": "sf-a",
         "per_trial": True,
     }
@@ -571,7 +599,7 @@ def test_main_reads_every_flag_by_its_type_or_its_default() -> None:
         assert _flags(command).command == command
     for agent in ("oracle", "sagent", "dsh"):
         assert _flags("--agent", agent).agent == agent
-    for unknown in (["bogus"], ["--agent", "codex"]):
+    for unknown in (["bogus"], ["--agent", "bogus"]):
         with pytest.raises(SystemExit) as refused:
             _ = cli.main(unknown)
         assert refused.value.code == 2

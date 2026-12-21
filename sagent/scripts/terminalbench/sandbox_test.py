@@ -157,6 +157,19 @@ def test_pod_command_without_network_keeps_only_loopback(tmp_path: Path) -> None
     assert not (tmp_path / "resolv.conf").exists()
 
 
+def test_host_network_uses_the_host_resolver_without_pasta(tmp_path: Path) -> None:
+    _ = pod_command(network=True, host_network=True, names=["main"], scratch=tmp_path)
+    script = tmp_path / "pod.sh"
+    assert _parses(script)
+    text = script.read_text()
+    assert "--net" not in text
+    assert "pasta" not in text
+    assert "ip link" not in text
+    assert (tmp_path / "resolv.conf").read_bytes() == Path(
+        "/etc/resolv.conf",
+    ).read_bytes()
+
+
 def test_pod_command_needs_both_ranges(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -181,7 +194,14 @@ def test_service_command_joins_the_pod_then_builds_the_sandbox(tmp_path: Path) -
     scratch = tmp_path / "db"
     scratch.mkdir()
     spec = _spec(tmp_path)
-    built = service_command(spec, pod=pod, scratch=scratch, nice=19)
+    before = os.umask(0o077)
+    try:
+        built = service_command(spec, pod=pod, scratch=scratch, nice=19)
+    finally:
+        _ = os.umask(before)
+    assert [
+        (scratch / name).stat().st_mode & 0o777 for name in ("hosts", "resolv.conf")
+    ] == [0o644, 0o644]
     script = scratch / "service.sh"
     assert list(built.argv) == ["/host/nice", "-n", "19", "/host/sh", str(script)]
     assert (built.env, built.output, built.cwd) == (

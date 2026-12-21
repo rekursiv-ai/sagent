@@ -89,7 +89,7 @@ from treekle import PlainTree, ReadError, from_plain, json_dumps, json_loads
 from sagent.agent.agent import calls_by_model
 from sagent.journal.jsonl import read_record
 from sagent.lib.userdirs import cache_dir, relocated_base_dir_variables
-from sagent.providers.moonshot.sub import KimiCode
+from sagent.scripts.provider_cli import PROVIDER_CLIS, ProviderCLI, provider_command
 
 
 _CWD: Final[Path] = Path(__file__).resolve().parent
@@ -162,27 +162,9 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-type Agent = Literal[
-    "sagent",
-    "claude",
-    "codex",
-    "agy",
-    "dsh",
-    "kimi",
-    "kiro",
-    "sagent-noskills",
-]
+type Agent = Literal["sagent", "sagent-noskills"] | ProviderCLI
 
-AGENTS: Final[tuple[Agent, ...]] = (
-    "sagent",
-    "claude",
-    "codex",
-    "agy",
-    "dsh",
-    "kimi",
-    "kiro",
-    "sagent-noskills",
-)
+AGENTS: Final[tuple[Agent, ...]] = ("sagent", *PROVIDER_CLIS, "sagent-noskills")
 DEFAULT_AGENTS: Final[tuple[Agent, ...]] = ("sagent", "claude", "codex")
 
 # Each provider's CLI takes the model as that provider names it; sagent takes its
@@ -754,101 +736,21 @@ def command(
             *chosen,
             *tools,
         ]
-    if agent == "claude":
-        return [
-            "claude",
-            "-p",
-            prompt(task),
-            "--dangerously-skip-permissions",
-            "--output-format",
-            "json",
-            "--effort",
-            effort,
-            *chosen,
-        ]
-    if agent == "agy":
-        return [
-            "agy",
-            "-p",
-            prompt(task),
-            # A project of its own: no conversation shared with another solve.
-            "--new-project",
-            "--dangerously-skip-permissions",
-            "--disable-slash-commands",
-            "--output-format",
-            "stream-json",
-            "--effort",
-            effort,
-            *chosen,
-        ]
-    if agent == "dsh":
-        # dsh's headless profile takes neither --model nor an effort (dsh --profile
-        # headless --help): its profile names both. --json prints run events.
-        return [
-            "dsh",
-            "--profile",
-            "headless",
-            "--json",
-            "--permission-mode",
-            "workspace-write",
-            "--approval-policy",
-            "never",
-            prompt(task),
-        ]
-    if agent == "kimi":
-        # Key mode, on the KIMI_MODEL_API_KEY inherited; never sagent's
-        # KIMI_CODE_API_KEY, which bills sagent's account. A home of its own shares
-        # no login with sagent's, and holds the journal ``usage`` reads.
-        return [
-            "env",
-            "-u",
-            "KIMI_CODE_API_KEY",
-            f"KIMI_CODE_HOME={log / '.kimi-code'}",
-            "KIMI_MODEL_PROVIDER_TYPE=kimi",
-            f"KIMI_MODEL_BASE_URL={KimiCode.url}",
-            *([f"KIMI_MODEL_NAME={model}"] if model is not None else []),
-            f"KIMI_MODEL_THINKING_EFFORT={effort}",
-            "KIMI_DISABLE_TELEMETRY=true",
-            "KIMI_CODE_NO_AUTO_UPDATE=true",
-            "kimi",
-            "--prompt",
-            prompt(task),
-            "--output-format",
-            "stream-json",
-        ]
-    if agent == "kiro":
-        # A stored login outranks KIRO_API_KEY, so it runs in a HOME holding none:
-        # account B's key bills, never account A's login.
-        return [
-            "env",
-            "-u",
-            "KIRO_HOME",
-            f"HOME={log}",
-            # The runtime run() warmed, shared: the fresh HOME would extract anew.
-            f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}",
-            "kiro-cli",
-            "chat",
-            "--v3",
-            "--no-interactive",
-            "--trust-all-tools",
-            *chosen,
-            # Ergo offers no effort level, and Kiro warns on any it is given.
-            *(["--effort", effort] if effort != "none" else []),
-            "--output-format",
-            "stream-json",
-            prompt(task),
-        ]
-    return [
-        "codex",
-        "exec",
-        "--dangerously-bypass-approvals-and-sandbox",
-        "--skip-git-repo-check",
-        "--json",
-        "-c",
-        f"model_reasoning_effort={effort}",
-        *chosen,
-        prompt(task),
-    ]
+    # The fresh HOME keeps a stored login from outranking KIRO_API_KEY; the
+    # shared runtime is the one run() warmed before timing any task.
+    kiro_env = (
+        (f"HOME={log}", f"KIRO_RUNTIME_DIR={cache_dir() / 'kiro-cli'}")
+        if agent == "kiro"
+        else ()
+    )
+    return provider_command(
+        agent,
+        prompt=prompt(task),
+        log=log,
+        model=model,
+        effort=effort,
+        kiro_env=kiro_env,
+    )
 
 
 def prompt(task: Task) -> str:

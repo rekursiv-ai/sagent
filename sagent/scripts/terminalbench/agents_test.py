@@ -12,6 +12,7 @@ import shlex
 import pytest
 
 from sagent.lib.userdirs import config_dir
+from sagent.providers.anthropic.cli import AnthropicCLI
 from sagent.scripts.terminalbench.agents import (
     SagentConfig,
     api_key,
@@ -21,7 +22,7 @@ from sagent.scripts.terminalbench.agents import (
     sagent_config,
     sagent_venv,
 )
-from sagent.scripts.terminalbench.process import Command, Exit
+from sagent.scripts.terminalbench.process import Command, Exit, run
 from sagent.scripts.terminalbench.sandbox import Bind
 from sagent.scripts.terminalbench.task import Image, Task
 
@@ -38,11 +39,12 @@ class _Uv:
     commands: list[Command] = field(default_factory=list[Command])
 
     def __call__(self, command: Command) -> Exit:
-        self.calls.append(list(command.argv))
+        argv = list(command.argv[4:])
+        self.calls.append(argv)
         self.commands.append(command)
-        if self.fail and self.fail in command.argv[1]:
+        if self.fail and self.fail in argv[1]:
             return Exit(code=1)
-        if command.argv[1] == "-c" and command.output is not None:
+        if argv[1] == "-c" and command.output is not None:
             _ = command.output.write_text(f"{self.tools}\n")
         return Exit(code=0)
 
@@ -63,6 +65,16 @@ def _task(root: Path) -> Task:
         verifier_env={},
         artifacts=(),
         unsupported="",
+    )
+
+
+def _setup(packages: str, install: str) -> str:
+    other = packages.replace("xz-utils", "xz")
+    return (
+        "set -e; if command -v apt-get >/dev/null; then apt-get update -q &&"
+        f" DEBIAN_FRONTEND=noninteractive apt-get install -y -q {packages};"
+        f" elif command -v dnf >/dev/null; then dnf install -y {other};"
+        f" elif command -v apk >/dev/null; then apk add --no-cache {other}; fi; {install}"
     )
 
 
@@ -179,44 +191,66 @@ def test_sagent_gets_the_keys_of_the_vendors_it_lists(
     secrets = config_dir() / "rekursiv-ai" / "secrets"
     secrets.mkdir(parents=True)
     _ = (secrets / "kimi-code").write_text("KIMI_CODE_API_KEY=kc\n")
-    venv = tmp_path / "venv"
-    venv.mkdir()
+    # An executable path can contain the same letters as the fake key.
+    venv = tmp_path / "kc" / "venv"
+    venv.mkdir(parents=True)
     _ = (venv / "pyvenv.cfg").write_text("home = /py/bin\n")
     config = SagentConfig(model="deepseek/x", tools=("Bash",), keys=("kimi-code",))
     agent = sagent(config, venv=venv)
     assert dict(agent.env) == {"DEEPSEEK_API_KEY": "ds", "KIMI_CODE_API_KEY": "kc"}
-    assert "kc" not in agent.run
+    assert shlex.split(agent.run) == [
+        "exec",
+        f"{venv}/bin/sagent",
+        "--session",
+        "/logs/agent/session.jsonl",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "deepseek/x",
+        "--tools",
+        "Bash",
+    ]
     with pytest.raises(ValueError, match="Set ANTHROPIC_API_KEY"):
         _ = sagent(replace(config, keys=("anthropic",)), venv=venv)
 
 
 @pytest.mark.parametrize(
-    ("name", "vendor", "installs", "runs"),
+    ("name", "variable", "vendor", "runs"),
     [
         (
             "dsh",
             "DEEPSEEK_API_KEY",
-            "@deepseek-ai/dsh@0.2.2-rc.5",
-            "dsh --profile headless",
+            "deepseek",
+            "PATH=/opt/dsh/bin:$PATH exec dsh --profile headless",
         ),
-        ("kiro", "KIRO_API_KEY", "https://cli.kiro.dev/install", "kiro-cli chat --v3"),
+        (
+            "kiro",
+            "KIRO_API_KEY",
+            "kiro",
+            'PATH="$HOME/.local/bin:$PATH" HOME="$(mktemp -d)" exec env -u KIRO_HOME kiro-cli chat --v3',
+        ),
     ],
 )
 def test_cli_installs_in_setup_and_runs_headless(
     monkeypatch: pytest.MonkeyPatch,
     name: str,
+    variable: str,
     vendor: str,
-    installs: str,
     runs: str,
 ) -> None:
-    monkeypatch.setenv(vendor, "k")
+    monkeypatch.delenv(variable, raising=False)
+    secrets = config_dir() / "rekursiv-ai" / "secrets"
+    secrets.mkdir(parents=True)
+    _ = (secrets / vendor).write_text(f"{variable}=k\n")
     agent = cli(name, model="m1", effort="low")
     assert (agent.name, agent.reads_task) == (name, True)
-    assert installs in agent.setup
     assert agent.setup.startswith("set -e; if command -v apt-get")
-    assert runs in agent.run
+    assert agent.run.startswith(runs)
     assert agent.run.endswith('"$(cat)"')
-    assert dict(agent.env) == {vendor: "k"}
+    expected = {variable: "k"}
+    if name == "kiro":
+        expected["KIRO_NO_AUTO_UPDATE"] = "1"
+    assert dict(agent.env) == expected
 
 
 def test_cli_passes_kiro_its_model_and_effort(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -225,7 +259,271 @@ def test_cli_passes_kiro_its_model_and_effort(monkeypatch: pytest.MonkeyPatch) -
         "--model m1 --effort low --output-format"
         in cli("kiro", model="m1", effort="low").run
     )
-    assert "--trust-all-tools  --output-format" in cli("kiro").run
+    default = cli("kiro")
+    assert "--trust-all-tools --output-format" in default.run
+    assert "--effort" not in cli("kiro", effort="none").run
+    assert default.setup == _setup(
+        "curl unzip bash",
+        "curl -fsSL https://cli.kiro.dev/install | bash -s -- --version 3.10.2;"
+        ' "$HOME/.local/bin/kiro-cli" --version',
+    )
+    assert default.env["KIRO_NO_AUTO_UPDATE"] == "1"
+    assert default.run == (
+        'PATH="$HOME/.local/bin:$PATH" HOME="$(mktemp -d)" exec env -u KIRO_HOME'
+        " kiro-cli chat --v3 --no-interactive --trust-all-tools --output-format"
+        ' stream-json "$(cat)"'
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        (
+            "claude",
+            (
+                _setup(
+                    "curl ca-certificates bash",
+                    'export HOME=/opt/claude-home; mkdir -p "$HOME";'
+                    " curl -fsSL https://claude.ai/install.sh | CLAUDE_INSTALL_ALLOW_SUDO=1 bash;"
+                    ' "$HOME/.local/bin/claude" --version',
+                ),
+                "",
+                (
+                    'PATH=/opt/claude-home/.local/bin:$PATH exec claude -p "$(cat)"'
+                    " --dangerously-skip-permissions --output-format json"
+                ),
+                {
+                    "IS_SANDBOX": "1",
+                    "DISABLE_AUTOUPDATER": "1",
+                    "CLAUDE_CONFIG_DIR": "{home}/.claude",
+                },
+            ),
+        ),
+        (
+            "codex",
+            (
+                _setup(
+                    "curl git xz-utils ca-certificates",
+                    "mkdir -p /opt/codex; case $(uname -m) in x86_64) a=x64;; aarch64) a=arm64;; esac;"
+                    " curl -fsSL https://nodejs.org/dist/v24.23.0/node-v24.23.0-linux-$a.tar.xz"
+                    " | tar -xJ -C /opt/codex --strip-components=1;"
+                    " export PATH=/opt/codex/bin:$PATH; npm install --global --prefix /opt/codex"
+                    " @openai/codex; codex --version",
+                ),
+                ".codex/auth.json",
+                (
+                    "PATH=/opt/codex/bin:$PATH exec codex exec --dangerously-bypass-approvals-and-sandbox"
+                    " --skip-git-repo-check --json"
+                ),
+                {"CODEX_HOME": "{home}"},
+            ),
+        ),
+        (
+            "agy",
+            (
+                _setup(
+                    "curl ca-certificates bash tar",
+                    "mkdir -p /opt/agy/bin; curl -fsSL https://antigravity.google/cli/install.sh"
+                    " | bash -s -- --dir /opt/agy/bin; /opt/agy/bin/agy --version",
+                ),
+                ".gemini/antigravity-cli/antigravity-oauth-token",
+                (
+                    'PATH=/opt/agy/bin:$PATH exec agy -p "$(cat)" --new-project'
+                    " --dangerously-skip-permissions --disable-slash-commands --output-format stream-json"
+                ),
+                dict[str, str](),
+            ),
+        ),
+    ],
+)
+def test_cli_uses_the_local_login_without_inheriting_keys(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    expected: tuple[str, str, str, dict[str, str]],
+) -> None:
+    installed, login, headless, env = expected
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
+    source = tmp_path / login if login else AnthropicCLI.default_login_path()
+    with pytest.raises(ValueError, match=f"Sign in with {name}.*login file.*{source}"):
+        _ = cli(name)
+    relative = source.name if name == "codex" else str(source.relative_to(tmp_path))
+    target = "/opt/tb-cli-login"
+    source.parent.mkdir(parents=True)
+    _ = source.write_text("fake-login")
+    source.chmod(0o400)
+
+    agent = cli(name, model="model with spaces", effort="high")
+    home = Path("/dev") / "shm" / "tb-cli-home"
+    assert agent.env == {
+        "HOME": str(home),
+        **{k: v.format(home=home) for k, v in env.items()},
+    }
+    assert agent.binds == (Bind(source=source, target=target),)
+    _assert_cli_can_replace_login(
+        agent.run,
+        local=tmp_path / "volatile-home",
+        expected=relative,
+        source=source,
+    )
+
+    assert (agent.name, agent.reads_task) == (name, True)
+    assert agent.setup == installed
+    assert headless in agent.run
+    assert "--model 'model with spaces'" in agent.run
+    assert (
+        "model_reasoning_effort=high" if name == "codex" else "--effort high"
+    ) in agent.run
+    assert "$(cat)" in agent.run
+    assert not any(
+        x in cli(name).run for x in ("--model", "--effort", "model_reasoning_effort")
+    )
+    if name != "agy":
+        variable = "CLAUDE_CONFIG_DIR" if name == "claude" else "CODEX_HOME"
+        monkeypatch.setenv(variable, "")
+        assert cli(name).binds == (Bind(source=source, target=target),)
+        selected = tmp_path / "selected" / source.name
+        selected.parent.mkdir()
+        _ = selected.write_text("another-fake-login")
+        monkeypatch.setenv(variable, "~/selected")
+        assert cli(name).binds == (Bind(source=selected, target=target),)
+
+
+def _assert_cli_can_replace_login(
+    script: str,
+    *,
+    local: Path,
+    expected: str,
+    source: Path,
+) -> None:
+    # Exercise just the prelude and replace the provider with an atomic rewrite.
+    prelude, marker, _ = script.partition(" && PATH=")
+    assert marker
+    fake = prelude.replace("/opt/tb-cli-login", shlex.quote(str(source)))
+    copied = local / expected
+    quoted = shlex.quote(str(copied))
+    fake += (
+        f" && test -w {quoted} && test -s {quoted}"
+        f" && printf renewed > {quoted}.new && mv {quoted}.new {quoted}"
+    )
+    assert (
+        run(
+            Command(
+                argv=["/bin/sh", "-c", fake],
+                cwd=local.parent,
+                env={"HOME": str(local), "PATH": "/usr/bin:/bin"},
+            ),
+        ).code
+        == 0
+    )
+    assert copied.read_text() == "renewed"
+    assert source.read_text() == "fake-login"
+
+
+def test_cli_kimi_uses_only_the_console_key_and_keeps_its_journal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KIMI_MODEL_API_KEY", "fake-console-key")
+    monkeypatch.setenv("KIMI_CODE_API_KEY", "unrelated-key")
+    agent = cli("kimi", model="k3.1-pro", effort="high")
+    assert (agent.name, agent.reads_task) == ("kimi", True)
+    assert agent.binds == ()
+    assert agent.env == {"KIMI_MODEL_API_KEY": "fake-console-key"}
+    assert agent.setup == _setup(
+        "curl ca-certificates bash",
+        "curl -fsSL https://code.kimi.com/kimi-code/install.sh |"
+        " KIMI_VERSION=2.9.0 KIMI_INSTALL_DIR=/opt/kimi KIMI_NO_MODIFY_PATH=1 bash;"
+        " /opt/kimi/bin/kimi --version > /logs/agent/cli-version.txt",
+    )
+    assert shlex.split(agent.run) == [
+        "PATH=/opt/kimi/bin:$PATH",
+        "exec",
+        "env",
+        "-u",
+        "KIMI_CODE_API_KEY",
+        "KIMI_CODE_HOME=/logs/agent/.kimi-code",
+        "KIMI_MODEL_PROVIDER_TYPE=kimi",
+        "KIMI_MODEL_BASE_URL=https://api.kimi.ai/coding/v1",
+        "KIMI_MODEL_NAME=k3.1-pro",
+        "KIMI_MODEL_THINKING_EFFORT=high",
+        "KIMI_DISABLE_TELEMETRY=true",
+        "KIMI_CODE_NO_AUTO_UPDATE=true",
+        "kimi",
+        "--prompt",
+        "$(cat)",
+        "--output-format",
+        "stream-json",
+    ]
+    assert '"$(cat)"' in agent.run
+    monkeypatch.delenv("KIMI_MODEL_API_KEY")
+    secrets = config_dir() / "rekursiv-ai" / "secrets"
+    secrets.mkdir(parents=True)
+    _ = (secrets / "kimi-model").write_text("fake-console-key-from-file\n")
+    default = cli("kimi")
+    assert default.env == {"KIMI_MODEL_API_KEY": "fake-console-key-from-file"}
+    assert "KIMI_MODEL_NAME=" not in default.run
+    assert "KIMI_MODEL_THINKING_EFFORT=" not in default.run
+
+
+def test_sagent_passes_only_named_runner_variables(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deepseek_key: str,
+) -> None:
+    path = tmp_path / "agent.toml"
+    _ = path.write_text(
+        'model = "deepseek/x"\ntools = ["Bash"]\nenv = ["SEARXNG_URL"]\n',
+    )
+    _ = (tmp_path / "pyvenv.cfg").write_text("home = /py/bin\n")
+    monkeypatch.setenv("OPENAI_API_KEY", "unrelated-key")
+    monkeypatch.delenv("SEARXNG_URL", raising=False)
+    config = sagent_config(path)
+    with pytest.raises(ValueError, match="SEARXNG_URL"):
+        _ = sagent(config, venv=tmp_path)
+    monkeypatch.setenv("SEARXNG_URL", "https://search.invalid")
+    agent = sagent(config, venv=tmp_path)
+    assert agent.env == {
+        "DEEPSEEK_API_KEY": deepseek_key,
+        "SEARXNG_URL": "https://search.invalid",
+    }
+
+
+def test_sagent_links_kiro_login_only_after_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "agent.toml"
+    login = tmp_path / "account"
+    login.mkdir()
+    _ = path.write_text(
+        f'model = "kiro-cli/ergo-1.0"\ntools = ["Bash"]\nkiro_login = "{login}"\n',
+    )
+    _ = (tmp_path / "pyvenv.cfg").write_text("home = /py/bin\n")
+    monkeypatch.setenv("KIRO_CLI_API_KEY", "not-used")
+    monkeypatch.setenv("KIRO_API_KEY", "also-not-used")
+    agent = sagent(sagent_config(path), venv=tmp_path)
+    assert agent.env == {"KIRO_NO_AUTO_UPDATE": "1"}
+    assert agent.binds[-1] == Bind(
+        source=login,
+        target="/opt/kiro-cli-login",
+        writable=True,
+    )
+    assert "--version 3.10.2" in agent.setup
+    assert "/opt/kiro-cli-login" not in agent.setup
+    assert "rm -rf /opt/kiro-cli-home/.local/share/kiro-cli" in agent.run
+    assert (
+        "ln -s /opt/kiro-cli-login /opt/kiro-cli-home/.local/share/kiro-cli"
+        in agent.run
+    )
+    assert "export XDG_DATA_HOME=/opt/kiro-cli-home/.local/share" in agent.run
+    config = sagent_config(path)
+    with pytest.raises(ValueError, match="signs in with kiro_login"):
+        _ = sagent(replace(config, kiro_login=""), venv=tmp_path)
+    with pytest.raises(ValueError, match="kiro_login must be a Kiro data directory"):
+        _ = sagent(replace(config, kiro_login=str(tmp_path / "absent")), venv=tmp_path)
 
 
 def test_cli_installs_xz_by_each_manager_name(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,7 +536,7 @@ def test_cli_installs_xz_by_each_manager_name(monkeypatch: pytest.MonkeyPatch) -
 
 def test_cli_refuses_an_unknown_name() -> None:
     with pytest.raises(KeyError):
-        _ = cli("codex")
+        _ = cli("bogus")
 
 
 def test_api_key_reads_the_environment_first(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -308,6 +606,9 @@ def test_sagent_venv_installs_once_and_lists_offline_tools(tmp_path: Path) -> No
     uv = _Uv()
     venv = sagent_venv(tmp_path / "sagent-1.whl", root=tmp_path / "root", run=uv)
     assert venv.parent.parent == tmp_path / "root" / "sagent-1"
+    assert [tuple(c.argv[:4]) for c in uv.commands] == [
+        ("/bin/sh", "-c", 'umask 022; exec "$@"', "sh"),
+    ] * 3
     assert [c[:2] for c in uv.calls] == [
         ["uv", "venv"],
         ["uv", "pip"],

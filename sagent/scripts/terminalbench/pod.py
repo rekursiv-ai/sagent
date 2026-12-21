@@ -109,6 +109,9 @@ class Host:
     stop_sec: float = 30.0
     """How long a service's processes, then its squashfuse servers, may take to end."""
 
+    host_network: bool = False
+    """Networked pods share the host's network; their service ports may collide."""
+
     live: Live = field(default_factory=Live)
 
 
@@ -139,6 +142,7 @@ class Pod:
     holder: Process
     """The pod's own namespaces."""
 
+    host_network: bool = False
     started: dict[str, _Started] = field(default_factory=dict[str, "_Started"])
 
     def down(self) -> None:
@@ -194,6 +198,7 @@ class Pod:
                 output=output,
                 timeout_sec=timeout_sec,
                 nice=self.host.nice,
+                host_network=self.host_network,
             ),
         )
 
@@ -346,8 +351,16 @@ def running(
     """
     scratch.mkdir(parents=True, exist_ok=True)
     names = [s.name for s, _ in services]
-    holder = host.spawn(pod_command(network=network, names=names, scratch=scratch))
-    pod = Pod(host=host, scratch=scratch, holder=holder)
+    holder = host.spawn(
+        pod_command(
+            network=network,
+            names=names,
+            scratch=scratch,
+            host_network=host.host_network,
+        ),
+    )
+    shared = network and host.host_network
+    pod = Pod(host=host, scratch=scratch, holder=holder, host_network=shared)
     host.live.add(pod)
     try:
         pod.recorded()
@@ -361,7 +374,7 @@ def running(
         for service, spec in _ordered(services):
             for after, condition in service.after.items():
                 _reached(pod, after, condition, services=services)
-            pod.started[service.name] = _start(spec, pod=scratch, host=host)
+            pod.started[service.name] = _start(spec, pod=pod)
             pod.recorded()
         for service, _ in services:
             if service.healthcheck is not None:
@@ -432,13 +445,20 @@ class _Record(TypedDict):
     sessions: list[int]
 
 
-def _start(spec: Spec, *, pod: Path, host: Host) -> _Started:
+def _start(spec: Spec, *, pod: Pod) -> _Started:
     """Start one service's sandbox and wait until commands can run in it."""
-    scratch = pod / spec.name
+    scratch = pod.scratch / spec.name
     scratch.mkdir()
+    host = pod.host
     since = host.clock()
     process = host.spawn(
-        service_command(spec, pod=pod, scratch=scratch, nice=host.nice),
+        service_command(
+            spec,
+            pod=pod.scratch,
+            scratch=scratch,
+            nice=host.nice,
+            host_network=pod.host_network,
+        ),
     )
     try:
         for made in ("pid", "ready"):
