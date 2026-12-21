@@ -209,7 +209,8 @@ async def test_requests_go_to_the_base_url_given_else_anthropic_base_url(
 async def test_the_betas_a_request_needs_ride_one_header() -> None:
     server = _Server(replies=[_ok()])
     async with _Served(server) as shared:
-        opus = Anthropic(resources=shared)["opus"]
+        # Opus 5.6 has no fast mode; 5.5 does.
+        opus = Anthropic(resources=shared)["opus-5.5"]
         opus.settings = replace(
             opus.settings,
             thinking_budget="auto",
@@ -500,7 +501,7 @@ async def test_count_asks_the_server_without_generation_knobs(
         ],
     )
     async with _Served(server) as shared:
-        opus = Anthropic(resources=shared)["opus"]
+        opus = Anthropic(resources=shared)["opus-5.5"]
         opus.settings = replace(
             opus.settings,
             thinking_budget="auto",
@@ -558,15 +559,17 @@ async def test_the_cache_lapses_only_after_an_answer_left_idle(
 @pytest.mark.parametrize(
     ("name", "model_id"),
     [
-        ("opus", "opus-5.5"),
+        ("opus", "opus-5.6"),
         ("opus-4", "opus-4.8"),
         ("opus-5.0", "opus-5.0"),
         ("claude-opus-4-8", "opus-4.8"),
-        ("default", "opus-5.5"),
+        ("claude-opus-5-6", "opus-5.6"),
+        ("default", "opus-5.6"),
         ("best", "fable-5.2"),
         ("fable", "fable-5.2"),
         ("claude-fable-5-2", "fable-5.2"),
-        ("everyday", "sonnet-5.5"),
+        ("everyday", "sonnet-5.6"),
+        ("claude-sonnet-5-6", "sonnet-5.6"),
         ("utility", "haiku-5.5"),
     ],
 )
@@ -590,7 +593,7 @@ def test_a_context_tag_selects_its_size() -> None:
 def test_iterating_lists_the_sections_models() -> None:
     names = list(Anthropic())
     assert names[:3] == ["fable-5.2", "fable-5.1", "fable-5.0"]
-    assert len(names) == 17
+    assert len(names) == 19
     assert "default" not in names
 
 
@@ -619,6 +622,8 @@ async def test_a_provider_closes_only_resources_it_made() -> None:
     [
         ("fable-5.2", "2026-06-01"),
         ("fable-5.1", "2026-06-01"),
+        ("opus-5.6", "2026-10-01"),
+        ("sonnet-5.6", "2026-10-01"),
         ("opus-5.0", "2026-05-01"),
         ("opus-4.6", "2025-05-01"),
         ("sonnet-4.6", "2025-08-01"),
@@ -634,7 +639,9 @@ def test_every_row_states_its_published_cutoff(model_id: str, cutoff: str) -> No
     [
         ("fable-5.2", (8.0, 40.0, 10.0, 16.0, 0.2)),
         ("fable-5.1", (10.0, 50.0, 12.5, 20.0, 0.25)),
+        ("opus-5.6", (4.0, 20.0, 5.0, 8.0, 0.2)),
         ("opus-5.5", (4.0, 20.0, 5.0, 8.0, 0.2)),
+        ("sonnet-5.6", (2.0, 10.0, 2.5, 4.0, 0.1)),
         ("sonnet-4.6", (3.0, 15.0, 3.75, 6.0, 0.3)),
         ("haiku-5.5", (0.1, 0.5, 0.125, 0.2, 0.01)),
     ],
@@ -713,7 +720,9 @@ def test_small_is_haikus_cheaper_band_and_opus_has_none() -> None:
         # the 5.5 models also reject ``disabled``: thinking cannot be turned off.
         ("fable-5.2", {"auto"}),
         ("fable-5.1", {"auto"}),
+        ("opus-5.6", {"auto"}),
         ("opus-5.5", {"auto"}),
+        ("sonnet-5.6", {"auto"}),
         ("sonnet-5.5", {"auto"}),
         ("haiku-5.5", {"none", "auto"}),
         ("opus-5.0", {"none", "auto"}),
@@ -779,7 +788,7 @@ def test_the_api_offers_both_cache_lifetimes_and_retries_itself() -> None:
     row = Anthropic.models()["opus"]
     assert row.cache_ttl_sec == {300.0, 3600.0}
     assert row.manage_context_server_side == {False, True}
-    assert row.service_tier == {"auto", "default", "priority"}
+    assert row.service_tier == {"auto", "default"}
     assert row.thinking_output == {"none", "text", "redacted"}
     assert row.retries_internally
     assert not row.account_auth
@@ -899,6 +908,17 @@ def test_a_model_starts_at_the_effort_claude_code_gives_it(
     for provider in _claude_code_providers():
         capability, settings = provider.models().resolve(model)
         assert (capability.model_id, settings.thinking_effort) == (model, effort)
+
+
+# The model pages' default (Anthropic, 2026-12-21).
+@pytest.mark.parametrize(
+    ("name", "model_id"),
+    [("default", "opus-5.6"), ("everyday", "sonnet-5.6")],
+)
+def test_the_5_6_roles_start_at_medium_effort(name: str, model_id: str) -> None:
+    for provider in _claude_code_providers():
+        capability, settings = provider.models().resolve(name)
+        assert (capability.model_id, settings.thinking_effort) == (model_id, "medium")
 
 
 # The thinking Claude Code 2.1.309 sent each model, captured likewise: adaptive,
