@@ -486,8 +486,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.19.dev7+g281b52da7"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#281b52da78093fcd3e8b4b277e549fe2a25e1ee2" }
+version = "0.1.20.dev1+g83936bdbc"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#83936bdbc5ce5ed7466d7679cfe0d0c6ea8e39d3" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -3126,8 +3126,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.32.dev6+g6221aab4f"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#6221aab4f8359e4c3e844bb10e3a97f924be789a" }
+version = "0.1.33.dev1+g0b083ee03"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#0b083ee03c41418dbca2b17b9053e8fa9cf986b8" }
 
 [[package]]
 name = "requests"
@@ -4160,26 +4160,26 @@ wheels = [
 
 [[package]]
 name = "treekle"
-version = "0.4.15"
+version = "0.4.16"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/07/c0/06d18d21491146b2ef50e413ea3053ec21c79295f0395f849bd8bee6acb7/treekle-0.4.15.tar.gz", hash = "sha256:34ef24cbf2e9f838ff11a47c0c13363d6cec4d7a46f9156af03cbcb250ff3b61", size = 389598, upload-time = "2026-12-20T23:31:17.241Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0b/e4/774c862785848e5b7e87738af7802c8d63adcf561439f25e1129ba49458d/treekle-0.4.16.tar.gz", hash = "sha256:5d814df5787d9a159b26b6afd113b209f920d74d91b12ad2029744c2a0d35d5f", size = 389889, upload-time = "2026-12-22T05:22:24.882Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/12/a7ee93afcee69fde9b65728f36199f7b779b1bf7585df513f82b062d8a6e/treekle-0.4.15-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:d73e60c5d7d6c4c8d101770b518f6377c6c6824d17f849aca6fdc059c876e1c1", size = 1112235, upload-time = "2026-12-20T23:30:52.692Z" },
-    { url = "https://files.pythonhosted.org/packages/69/f8/a30a3c17751a170c162740a91df053ea48b6aed3976893562295475c92a0/treekle-0.4.15-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:702f73c4bc457b19041aa6b280ac4ef0af62e0591a1094960cad8aa3e93f2e05", size = 1043245, upload-time = "2026-12-20T23:30:54.454Z" },
-    { url = "https://files.pythonhosted.org/packages/60/a9/fa32fbf79d40f82b91db3037b424dc4070d6a0a23305e96f26ad0e2d0499/treekle-0.4.15-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:d9c2c27ccd3be06e292afda16c6fb18ff731b889f223870be7c6998576e673ed", size = 1048977, upload-time = "2026-12-20T23:30:56.335Z" },
-    { url = "https://files.pythonhosted.org/packages/a1/00/a9c266434f5eb0516c1ae128683268f8b9f3d73509c127b7bfacd03e9400/treekle-0.4.15-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ea1c0460ee326a722740570fe99ee5247bb488467f0f3b6a041f064c2ad7fcb1", size = 1103086, upload-time = "2026-12-20T23:30:57.774Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/91/cfe51bd810c92e8d3dccc0d82be4a9da6409c6171b5124a41b7b91f744b3/treekle-0.4.15-cp312-cp312-win_amd64.whl", hash = "sha256:76b13da55a4b2b5b85193fae407e59fd05e2194a42c5f2c209318883ce3de47c", size = 1071465, upload-time = "2026-12-20T23:30:59.199Z" },
-    { url = "https://files.pythonhosted.org/packages/d7/ac/8f80850999918982fc90b4c4fa75b007705f171c5796b378e24b0b1369a8/treekle-0.4.15-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:da27b570133dafe56395cc9363b73869008a5d274685b75e1ca7830c431cce4b", size = 1110756, upload-time = "2026-12-20T23:31:00.658Z" },
-    { url = "https://files.pythonhosted.org/packages/f9/f2/dbbb4fe8d4de60d6e526b17e9c03a7a184559c4cac239e9ade1aea35686c/treekle-0.4.15-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:5f901bf7646cffdd968001eabba370d787f18e0cf44934494ad12e9fb9409e91", size = 1040938, upload-time = "2026-12-20T23:31:02.036Z" },
-    { url = "https://files.pythonhosted.org/packages/d9/20/d0094df78df5565e2e5d0d481ea0154c4951d2db1d77513c79c854b16102/treekle-0.4.15-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:620bb9e658229b1e98a18a12638c1ea971c9d6313fc0161d0da87d9a96cd813b", size = 1047608, upload-time = "2026-12-20T23:31:03.557Z" },
-    { url = "https://files.pythonhosted.org/packages/8e/fa/17be839181fead10864311712ea99c248fc3b497a3d0b12c7d434c8f6c60/treekle-0.4.15-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:4aeab1a97391b38e1d6da6b9d8a69006e25d7047c44d4384d2983190b7f96a95", size = 1101795, upload-time = "2026-12-20T23:31:05.267Z" },
-    { url = "https://files.pythonhosted.org/packages/b0/f4/7e1a4e064ff161f1fb91ee4964ce58e485a4505fd294b5562dd6536d704f/treekle-0.4.15-cp313-cp313-win_amd64.whl", hash = "sha256:be60f251950e61ecb9eb99d9b241988c69707720b303597144e254d17cdf91db", size = 1075163, upload-time = "2026-12-20T23:31:06.81Z" },
-    { url = "https://files.pythonhosted.org/packages/4e/f5/c782bd73c1814b22b3e5d9a92c4fe6ffe2d39ebfe556146b79da9abe7a77/treekle-0.4.15-cp314-cp314-macosx_10_12_x86_64.whl", hash = "sha256:3d7db5f0662bc7a55937fa3076a4b828cdf70285156dddd81eaa5b805bdeed77", size = 858859, upload-time = "2026-12-20T23:31:08.969Z" },
-    { url = "https://files.pythonhosted.org/packages/23/cb/0b954db4fc9253746614fe50e62581e0d05163a22242afa7043a4d5cf0ce/treekle-0.4.15-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:4b766377c31434a3b410104d3d2051e996cbcd209c9055c3c6c5b83141cbfa33", size = 815457, upload-time = "2026-12-20T23:31:10.375Z" },
-    { url = "https://files.pythonhosted.org/packages/c4/bf/6430d546628047e5fbfd9db2d057742f89bd31f65091b80d821fd9d27462/treekle-0.4.15-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:cb0d638cc2596a42b0af1cd7812e95731653f329e08dd46f6f3a0e5df34f6410", size = 830747, upload-time = "2026-12-20T23:31:11.756Z" },
-    { url = "https://files.pythonhosted.org/packages/91/a3/4928d8a5ff7732d3e40a418aba3eb821ce78206b045c7e53490fbcebe556/treekle-0.4.15-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:236c638b2ee50f5049f224afd20b7f2d351d79dec9c1006ef87a57b71294a2be", size = 865204, upload-time = "2026-12-20T23:31:13.114Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/09/d30a3f96588e97f6ccc82967db428577aab0d51cdedaf4bb70423d6dd047/treekle-0.4.15-cp314-cp314-win_amd64.whl", hash = "sha256:46db4bd71ee340745d5ee13f914836b5287bd2652e5c7339cbe6695c93c61e42", size = 818198, upload-time = "2026-12-20T23:31:14.552Z" },
-    { url = "https://files.pythonhosted.org/packages/52/95/1d718ea36e253f14ca86a31df317bb6de65675c93b8eb5524d59f5f56a24/treekle-0.4.15-py3-none-any.whl", hash = "sha256:88f4eee447e63fac8727de42726ac7219f729c7aa294f966f6dc2844b825f145", size = 77766, upload-time = "2026-12-20T23:31:15.759Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/c7/c0cd262a0d15641237ed1afd64b73c8542da9d5a6db7d5c6aded42958caa/treekle-0.4.16-cp312-cp312-macosx_10_12_x86_64.whl", hash = "sha256:643c43d992052b32bf269585499b2608e5cda72d6f58e2745a17bda4e55d61d7", size = 1114175, upload-time = "2026-12-22T05:22:03.189Z" },
+    { url = "https://files.pythonhosted.org/packages/df/bd/e53c468207940a1811004c2daa463da9dd08198b575fb7a5e41ae40d48a3/treekle-0.4.16-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:102e336b011b38f4612554c0fd78eeedffb60ac538aaf6e561b14d6e7c50affa", size = 1043079, upload-time = "2026-12-22T05:22:04.803Z" },
+    { url = "https://files.pythonhosted.org/packages/45/0c/fb2405e1863fc3666c41991d7a030937e515f92dd497fe24f6c46bb8ef3a/treekle-0.4.16-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8ad87cbe3b822dd0be6c5a595de5cec7344e418c959e7d56dc87fdbf7fa2d2bc", size = 1049451, upload-time = "2026-12-22T05:22:06.033Z" },
+    { url = "https://files.pythonhosted.org/packages/29/17/36105757e940217257d849492d2182fc4d4140a14fe0878a6515904dfde4/treekle-0.4.16-cp312-cp312-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:f98da286d59b03fe3f5baa680ed8f3b5c209f01df7e474ec6e32915c51f3de35", size = 1103019, upload-time = "2026-12-22T05:22:07.345Z" },
+    { url = "https://files.pythonhosted.org/packages/02/23/ff46427891c48eaa12cdaeec61342a70f2e2f34cd27e3af374eb613c4370/treekle-0.4.16-cp312-cp312-win_amd64.whl", hash = "sha256:92be51bf912f67aaf5b95a9199015f65ca3e6d02a1fd6c1244d10ac5a2346c87", size = 1070761, upload-time = "2026-12-22T05:22:08.665Z" },
+    { url = "https://files.pythonhosted.org/packages/08/e8/f9b54497142f14e07d01130e6bef737d128f1f5303f649421040da1c4e80/treekle-0.4.16-cp313-cp313-macosx_10_12_x86_64.whl", hash = "sha256:0cbe62b20e0981d7fcbefd4fa61e51ab8ce05d9bfdb1e191a765fb475a24976b", size = 1112240, upload-time = "2026-12-22T05:22:10.144Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/5e/2fc3b40edb266ebcad163df5c47105b4087b1e51d80c5cc3ba45dca83701/treekle-0.4.16-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:47823b3a32389cbdf63deba4c2bc09fe8aa5b4bbf8b098f1a05465354047c701", size = 1040699, upload-time = "2026-12-22T05:22:11.329Z" },
+    { url = "https://files.pythonhosted.org/packages/8b/c9/a596b6fd9cd8368e158ac60776b06298203c49d219b50ea2be58c90a4bbb/treekle-0.4.16-cp313-cp313-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:8ba6bd2527472da5801f73322e9b958cb74e6bf15843cd5447180d78f50c9460", size = 1047371, upload-time = "2026-12-22T05:22:12.6Z" },
+    { url = "https://files.pythonhosted.org/packages/d4/66/6d2bb3c61b10bdfe7e8142c747d74dde6eb6d8e9fdda4939dc0b0c908855/treekle-0.4.16-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:6390ed5dcc574a9a7fdbd25ed48eda16017194f99b5668fb93a862043cfbfe8c", size = 1101533, upload-time = "2026-12-22T05:22:13.84Z" },
+    { url = "https://files.pythonhosted.org/packages/71/38/bea55f410d7650db4cce5c20dfab383b8488c9b611d67bbc099f60e8a6b7/treekle-0.4.16-cp313-cp313-win_amd64.whl", hash = "sha256:ff316bfe37dd4e57d934ef03e9729f833b67b0fd44e7001c5faf7908e3cc28c7", size = 1074731, upload-time = "2026-12-22T05:22:15.373Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/02/e88bda54b4bb222001c56e3ac0736be543bccdb47032214b8498199bf59a/treekle-0.4.16-cp314-cp314-macosx_10_12_x86_64.whl", hash = "sha256:38813e90b60f029324ec0c4c28f0eff5975970b82f400cf52caab79d74f3943a", size = 858810, upload-time = "2026-12-22T05:22:16.964Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/9c/9ee67defa175053786d578c03a0a4806cfda6f8f9abaf21ba93fae912d4d/treekle-0.4.16-cp314-cp314-macosx_11_0_arm64.whl", hash = "sha256:bda999c3124de00815ec4e617f62c3d150e6b17cd35670c3028748c49ef73e7d", size = 815481, upload-time = "2026-12-22T05:22:18.292Z" },
+    { url = "https://files.pythonhosted.org/packages/47/6f/09dfbf398099065db7e3ac6d3c539cd047b292926438077ae89ba5499ace/treekle-0.4.16-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:c4b65537b0aaecb794d7c4afb97b3c0827ef53aa6d86e3ca1385c0422e706647", size = 831086, upload-time = "2026-12-22T05:22:19.731Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/a0/f67a531221504a3d9bc906fc785e2eef8b8d27e77eb3774843d4a9a4413a/treekle-0.4.16-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:dfdb1e25125d8516e2b028111be63cb4b8aef68133fcf181ceac330d74c26706", size = 865219, upload-time = "2026-12-22T05:22:21.015Z" },
+    { url = "https://files.pythonhosted.org/packages/18/a2/aa04a5d76316d159713249a929e19b9e16dbbd237f9f35f1bddfa525a347/treekle-0.4.16-cp314-cp314-win_amd64.whl", hash = "sha256:676cd86f2c2d92fcf95075fd1393f44d3f2412de2d13d727b7f01c35dbdbbff3", size = 818506, upload-time = "2026-12-22T05:22:22.449Z" },
+    { url = "https://files.pythonhosted.org/packages/34/11/0767c7757fd2cbc5a023e8bc192849b76a36cebb85b7f97e48b54c819e92/treekle-0.4.16-py3-none-any.whl", hash = "sha256:7ca96b6bb26fd377ea1d45a9d7e38e25e6ec45c2e08877677264c5ab608d2fc6", size = 77764, upload-time = "2026-12-22T05:22:23.617Z" },
 ]
 
 [[package]]
@@ -4513,8 +4513,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev40+g7f87dde67"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#7f87dde67c098144252f1f802c52e21f03731dd1" }
+version = "0.1.23.dev42+g0ca56b912"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#0ca56b9120cff93d29667dd4e93056e5094b3fd0" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
