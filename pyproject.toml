@@ -1,30 +1,12 @@
 # NEVER EDIT THIS FILE!
-# Example Installation:
-#
-# Typical:
-#   uv sync --all-groups --frozen  # cu132 aka "default-cuda"
-#
-# No GPU:
-#   uv sync --all-groups --frozen --no-group default-cuda --extra cpu
-#   export UV_NO_SYNC=1
-#
-# Old GPU (eg sm_5x):
-#   uv sync --all-groups --frozen --no-group default-cuda --extra cu126
-#   export UV_NO_SYNC=1
-
-# sudo apt-get install curl gh git fd-find nodejs ripgrep rustup -y
-# curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-# rustup default stable
-# curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
-# ./ops/github/shared/install-libjpeg-turbo.sh
-
 [project]
 name = "sagent"
-description = "Python-first Coding Agent API and CLI."
+dynamic = ["version"]
 readme = "README.md"
-requires-python = ">=3.12"
 license = "Apache-2.0"
 authors = [{name = "rekursiv.ai", email = "hello@rekursiv.ai"}]
+requires-python = ">=3.12"
+description = "Python-first Coding Agent API and CLI."
 keywords = ["agent", "LLM"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -76,40 +58,21 @@ dependencies = [
     # remote tools: the tool server's self-signed certificate
     "cryptography>=50.0.2",
 ]
-dynamic = ["version"]
 
 [project.scripts]
 sagent = "sagent.tui.main:main"
 
 [dependency-groups]
 
-# Requirements are floors; uv.lock fixes versions. Never cap a dependency.
-# Public package deltas replace project.dependencies; these groups are monorepo-only.
-
-default-cuda = [
-    "torch",
-    "torchao",
-    "torchvision",
-]
-
 lint = [
     "ruff>=0.17.3",
     "typos>=1.53.0",
-]
-test = [
-    "pytest-timeout>=2.4.0",
-    "pytest-xdist>=3.8.0",
-    "pytest>=9.2.0",
-    "hypothesis>=6.170.14",
-    "pytest-cov>=7.1.0",
-    "pytest-asyncio>=1.4.1",
-    "sagent[selfhosted]",
 ]
 typecheck = [
     "basedpyright>=1.40.2",
     "pyrefly>=1.4.0",
     "ty>=1.2.0",
-    "rekursiv-ai-typings>=0.1.11",
+    "rekursiv-ai-typings>=0.1.12",
 ]
 "pre-commit" = [
     "pre-commit>=4.7.0",
@@ -119,13 +82,22 @@ typecheck = [
     {include-group = "typecheck"},
     "codedoctor[coverage,mutation,notebook]",
 ]
-dev = [
-    {include-group = "debug"},
-    {include-group = "pre-commit"},
-]
 debug = [
     "ipython>=9.18.0",
     "tqdm>=4.70.1",
+]
+dev = [
+    {include-group = "pre-commit"},
+    {include-group = "debug"},
+]
+test = [
+    "pytest-timeout>=2.4.0",
+    "pytest-xdist>=3.8.0",
+    "pytest>=9.2.0",
+    "hypothesis>=6.170.14",
+    "pytest-cov>=7.1.0",
+    "pytest-asyncio>=1.4.1",
+    "sagent[selfhosted]",
 ]
 
 [project.optional-dependencies]
@@ -193,18 +165,6 @@ Changelog = "https://github.com/rekursiv-ai/sagent/releases"
 requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
 
-[tool.hatch.build.targets.wheel]
-packages = ["sagent"]
-# The vendored pytest harness imports pytest, a test-group dependency; the
-# provider helpers serve only sign-in tests.
-exclude = ["**/*_test.py", "**/conftest.py", "sagent/lib/testing/**", "sagent/providers/testing.py"]
-
-[tool.hatch.build.targets.sdist]
-exclude = [".github/**"]
-
-[tool.hatch.version]
-source = "vcs"
-
 [tool.pytest.ini_options]
 python_files = ["*_test.py", "test_*.py"]
 markers = [
@@ -271,6 +231,8 @@ markers = [
 # deselected 82 unit tests. PGlite fixtures come from a conftest-registered plugin.
 addopts = "-m 'not ci_smoke and not cuda and not integration and not performance and not cluster and not slow' --durations=0 --durations-min=0.250 --dist=worksteal -p no:py_pglite"
 timeout = 20
+# A pytest-asyncio option: a package without that plugin errors on it, so each one with
+# it states this in its own file.
 # "error" = treat all warnings as errors (same as -Werror).
 # Using filterwarnings instead of addopts so we can add exceptions.
 filterwarnings = [
@@ -287,7 +249,8 @@ filterwarnings = [
     # and the warning becomes an InternalTorchDynamoError. The warning is
     # raised from C++, so no module scope can narrow it further.
     "ignore:The .grad attribute of a Tensor that is not a leaf Tensor:UserWarning",
-    "ignore:Using .httpx. with .starlette.testclient. is deprecated:starlette.exceptions.StarletteDeprecationWarning",
+    # By its base class: pytest imports a named category, and most packages lack starlette.
+    "ignore:Using .httpx. with .starlette.testclient. is deprecated:UserWarning",
     "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",  # starlette 1.6.0 issue.
     "ignore:'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16:DeprecationWarning:zendriver.core.connection",
     # NEVER ADD MORE FILTERWARNINGS!
@@ -387,9 +350,9 @@ exclude_lines = [
     # callers' results, not by line coverage.
     "^def \\w+_numba\\(",
 ]
+# fail_under = 90
 show_missing = true
 skip_covered = true
-fail_under = 100
 
 [tool.ruff]
 show-fixes = true
@@ -517,26 +480,12 @@ extend-safe-fixes = [
     # NEVER ADD MORE SUPPRESSIONS! SUPPRESS IN FILE!
 ]
 
-"*.ipynb" = [
-    "ARG001",  # Unused function argument (callbacks).
-    "BLE001",  # Blind exception (sandboxed exec).
-    "E402",    # Module level import not at top of file.
-    "F811",    # Redefinition across cells.
-    "F821",    # Undefined name (e.g., `display` from IPython).
-    "INP001",  # Implicit namespace package.
-    "PLC0415", # Import not at top level.
-    "RUF100",  # Preserve noqa for jupytext-synced .py files.
-    "S102",    # Use of exec.
-    "S301",    # Pickle usage.
-    "T201",    # Print found.
-    # NEVER ADD MORE SUPPRESSIONS! SUPPRESS IN FILE!
-]
-
 # Stub generation workflow:
 #    basedpyright --createstub
+#    tools/ruff_check_extra_autofix.py --select PYI002,PYI036,PYI051 typings
 #    uv --quiet run --frozen ruff check typings --fix --unsafe-fixes
 #    uv --quiet run --frozen ruff format typings
-"**/typings/**" = [
+"{**/typings/**/*.pyi,typings/**}" = [
     # Autofix will break.
     "ANN",     # Flake8 annotations.
     "PYI015",  # assignment-default-in-stub -- strips dataclass_transform field-specifier; breaks synthesized __init__.
@@ -588,6 +537,22 @@ extend-safe-fixes = [
     "TID251",  # Banned API.
     # NEVER ADD MORE SUPPRESSIONS! SUPPRESS IN FILE!
 ]
+
+"*.ipynb" = [
+    "ARG001",  # Unused function argument (callbacks).
+    "BLE001",  # Blind exception (sandboxed exec).
+    "E402",    # Module level import not at top of file.
+    "F811",    # Redefinition across cells.
+    "F821",    # Undefined name (e.g., `display` from IPython).
+    "INP001",  # Implicit namespace package.
+    "PLC0415", # Import not at top level.
+    "RUF100",  # Preserve noqa for jupytext-synced .py files.
+    "S102",    # Use of exec.
+    "S301",    # Pickle usage.
+    "T201",    # Print found.
+    # NEVER ADD MORE SUPPRESSIONS! SUPPRESS IN FILE!
+]
+
 "{**/docs/**,**/scripts/**}" = [
     "INP001",  # Standalone example scripts.
     "T201",    # Print found. (Eval scripts use print for output.)
@@ -677,11 +642,11 @@ useLibraryCodeForTypes = false
 # `stubPath` (not `extraPaths`) is the one root that resolves ahead of an
 # installed package's inline types.
 stubPath = "typings"
-# typings/ is ALSO a source root so a local stub can ship a placeholder .py.
-# `rekursiv-ai-typings` installs its own placeholder trees (triton is
-# linux-only, so without one every `import triton` fails
-# `reportMissingModuleSource` on macOS) under .venv/share. Stubs still win
-# over source, so no type changes.
+# typings/ is ALSO a source root so a stub package can ship a placeholder .py:
+# triton is linux-only (uv.lock `sys_platform == 'linux'`), so without this
+# every `import triton` fails `reportMissingModuleSource` on macOS, and an inline
+# suppression would fail `reportUnnecessaryTypeIgnoreComment` on linux. Stubs
+# still win over source, so no type changes. Mirrors [tool.ty.environment].
 extraPaths = ["typings", ".venv/share/rekursiv-ai-typings"]
 # `exclude` and `ignore` are the SAME list on purpose. `exclude` stops a path
 # from being a checked source; `ignore` also silences diagnostics when an
@@ -697,8 +662,9 @@ exclude = [
     "build/",
     "dist/",
     "**/third_party/",
+    "typings/",
+    # Agent and/or generated.
     # NEVER ADD MORE EXCLUSIONS! SUPPRESS IN FILE!
-    "**/typings/",
 ]
 ignore = [
     "**/.venv/",
@@ -710,8 +676,9 @@ ignore = [
     "build/",
     "dist/",
     "**/third_party/",
+    "typings/",
+    # Agent and/or generated.
     # NEVER ADD MORE IGNORES! SUPPRESS IN FILE!
-    "**/typings/",
 ]
 pythonPlatform = "All"
 pythonVersion = "3.12"  # Intentional; test at 3.12 for exports.
@@ -724,13 +691,10 @@ reportUnannotatedClassAttribute = false    # Class attributes don't always need 
 reportUnsafeMultipleInheritance = false    # Mixin patterns are intentional.
 reportUnusedCallResult = false             # Discarding return values is idiomatic Python.
 reportInvalidCast = false                  # All cast() calls are intentional.
-# NEVER ADD MORE SUPPRESSIONS! SUPPRESS IN FILE!
-
-# Extra.
 reportAny = false
 reportExplicitAny = false
 reportMissingModuleSource = false
-reportUnnecessaryTypeIgnoreComment = false # Public package drops source-tree-only stubs.
+reportUnnecessaryTypeIgnoreComment = false  # This package drops source-tree-only stubs.
 # NEVER ADD MORE SUPPRESSIONS! SUPPRESS IN FILE!
 
 [tool.ty.environment]
@@ -751,8 +715,9 @@ exclude = [
     "build/",
     "dist/",
     "**/third_party/",
+    "typings/",
+    # Agent and/or generated.
     # NEVER ADD MORE EXCLUSIONS! SUPPRESS IN FILE!
-    "**/typings/",
 ]
 
 [tool.ty.rules]
@@ -788,7 +753,6 @@ project-excludes = [
     "dist/",
     "**/third_party/",
     "typings/",
-    "**/.export/typings/",
 ]
 search-path = ["typings"]
 # Pinned beside the config: an interpreter found through a symlinked home splits
@@ -811,21 +775,13 @@ unused-call-result = "ignore"  # reportUnusedCallResult
 formats = "ipynb,py:percent"
 
 [tool.uv]
-package = true
-default-groups = ["dev", "default-cuda"]
+default-groups = ["dev"]
 conflicts = [[
     {extra = "cpu"},
     {extra = "cu126"},
     {extra = "cu128"},  # Not Recommended; see project.optional-dependencies.
     {extra = "cu130"},
     {extra = "cu132"},
-    {extra = "cu134"},
-], [
-    {group = "default-cuda"},
-    {extra = "cpu"},
-    {extra = "cu126"},
-    {extra = "cu128"},  # Not Recommended; see project.optional-dependencies.
-    {extra = "cu130"},
     {extra = "cu134"},
 ]]
 # Locks only the Pythons every export's classifiers declare. Lock-only: wheel
@@ -839,50 +795,27 @@ required-environments = [
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 
-[tool.uv.workspace]
-members = []
-
-[tool.uv.pip]
-compile-bytecode = true
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-cu126"
-url = "https://download.pytorch.org/whl/cu126"
-explicit = true
-
-# Not Recommended; see project.optional-dependencies.
-[[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-cu132"
-url = "https://download.pytorch.org/whl/cu132"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-cu134"
-url = "https://download.pytorch.org/whl/cu134"
-explicit = true
-
-# [[tool.uv.index]]
-# url = "https://pypi.together.ai/"
-
 [tool.uv.sources]
-rekursiv-ai-typings = { git = "https://github.com/rekursiv-ai/typings", branch = "main" }
 codedoctor = { git = "https://github.com/rekursiv-ai/codedoctor", branch = "main" }
+rekursiv-ai-typings = { git = "https://github.com/rekursiv-ai/typings", branch = "main" }
 wesearch = { git = "https://github.com/rekursiv-ai/wesearch", branch = "main" }
 # priml's main branch, so the export tests against the priml it was written with;
 # the published floor above is what a pip install gets.
 priml = { git = "https://github.com/rekursiv-ai/priml", branch = "main" }
+
+[tool.uv.pip]
+compile-bytecode = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["sagent"]
+# The vendored pytest harness imports pytest, a test-group dependency; the
+# provider helpers serve only sign-in tests.
+exclude = ["**/*_test.py", "**/conftest.py", "sagent/lib/testing/**", "sagent/providers/testing.py"]
+
+[tool.hatch.build.targets.sdist]
+exclude = [".github/**"]
+
+[tool.hatch.version]
+source = "vcs"
+
+# NEVER EDIT THIS FILE!

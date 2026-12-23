@@ -27,13 +27,6 @@ conflicts = [[
     { package = "sagent", extra = "cu130" },
     { package = "sagent", extra = "cu132" },
     { package = "sagent", extra = "cu134" },
-], [
-    { package = "sagent", extra = "cpu" },
-    { package = "sagent", extra = "cu126" },
-    { package = "sagent", extra = "cu128" },
-    { package = "sagent", extra = "cu130" },
-    { package = "sagent", extra = "cu134" },
-    { package = "sagent", group = "default-cuda" },
 ]]
 
 [[package]]
@@ -509,8 +502,8 @@ wheels = [
 
 [[package]]
 name = "codedoctor"
-version = "0.1.20.dev2+gaa5c2fd5f"
-source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#aa5c2fd5fe29c56d970975e7a7f04deaa2f6c9b3" }
+version = "0.1.20.dev3+g30de3dea9"
+source = { git = "https://github.com/rekursiv-ai/codedoctor?branch=main#30de3dea96a95571352ad7f7525c8569e6ae786d" }
 dependencies = [
     { name = "pyyaml" },
     { name = "rignore" },
@@ -527,6 +520,7 @@ coverage = [
 mutation = [
     { name = "libcst" },
     { name = "mutmut" },
+    { name = "numpy" },
     { name = "pytest" },
     { name = "tomlkit" },
     { name = "wrapt" },
@@ -2576,8 +2570,8 @@ wheels = [
 
 [[package]]
 name = "priml"
-version = "0.1.11.dev71+gc90d8a64e"
-source = { git = "https://github.com/rekursiv-ai/priml?branch=main#c90d8a64e4a4e34bd199faa204aa7ae3fa06af30" }
+version = "0.1.11.dev77+gbd5264858"
+source = { git = "https://github.com/rekursiv-ai/priml?branch=main#bd526485871bd62aeb507ee9d9f05c8fcc7ec63f" }
 dependencies = [
     { name = "configgle" },
     { name = "jaxtyping" },
@@ -3304,8 +3298,8 @@ wheels = [
 
 [[package]]
 name = "rekursiv-ai-typings"
-version = "0.1.33.dev3+g1034833cf"
-source = { git = "https://github.com/rekursiv-ai/typings?branch=main#1034833cfa74db8efb45ca732e7bcf37bc4de541" }
+version = "0.1.33.dev5+g07237ad26"
+source = { git = "https://github.com/rekursiv-ai/typings?branch=main#07237ad269c25b977ed23ff29c5c6e25a6c0fda9" }
 
 [[package]]
 name = "requests"
@@ -3608,7 +3602,6 @@ wheels = [
 [[package]]
 name = "sagent"
 source = { editable = "." }
-default-groups = ["default-cuda", "dev"]
 dependencies = [
     { name = "bashlex" },
     { name = "cachetools" },
@@ -3684,11 +3677,6 @@ selfhosted = [
 debug = [
     { name = "ipython" },
     { name = "tqdm" },
-]
-default-cuda = [
-    { name = "torch" },
-    { name = "torchao" },
-    { name = "torchvision" },
 ]
 dev = [
     { name = "basedpyright" },
@@ -3807,11 +3795,6 @@ provides-extras = ["cpu", "cu126", "cu128", "cu130", "cu132", "cu134", "keyring"
 debug = [
     { name = "ipython", specifier = ">=9.18.0" },
     { name = "tqdm", specifier = ">=4.70.1" },
-]
-default-cuda = [
-    { name = "torch" },
-    { name = "torchao" },
-    { name = "torchvision" },
 ]
 dev = [
     { name = "basedpyright", specifier = ">=1.40.2" },
@@ -4730,8 +4713,8 @@ wheels = [
 
 [[package]]
 name = "wesearch"
-version = "0.1.23.dev43+g8c5971fbd"
-source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#8c5971fbd1342d302705a7f4e48e1a56093da4cd" }
+version = "0.1.23.dev44+g8fc603ee6"
+source = { git = "https://github.com/rekursiv-ai/wesearch?branch=main#8fc603ee655e6c418bed2e27770f227afb1704e9" }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "brotli" },
