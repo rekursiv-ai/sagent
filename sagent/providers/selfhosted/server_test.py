@@ -23,7 +23,6 @@ import time
 
 from priml.model.generate import generate
 from priml.model.transformer.qwen3 import Qwen3
-from priml.testing.devices import CudaMemory, cpu_cuda_memory
 from torch import Tensor, nn
 from treekle import json_dumps
 
@@ -1395,10 +1394,7 @@ def test_a_priml_model_generates_as_transformers_does(
 ) -> None:
     """Greedy tokens equal priml's own ``generate``; the prompt leads the result."""
     # The pool fills a device's free memory; this host stands in with 64 MiB.
-    cpu_cuda_memory(
-        monkeypatch,
-        {torch.device("cpu"): CudaMemory(free=1 << 26, total=1 << 26)},
-    )
+    _fill_cuda_memory(monkeypatch, free=1 << 26)
     configured = Mock(wraps=server._sampler_config)
     monkeypatch.setattr(server, "_sampler_config", configured)
     model = _tiny_qwen3()
@@ -1450,10 +1446,7 @@ def test_a_priml_reply_stops_when_its_caller_cancels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The stopping criterion ``generate`` is handed stops the sampler too."""
-    cpu_cuda_memory(
-        monkeypatch,
-        {torch.device("cpu"): CudaMemory(free=1 << 26, total=1 << 26)},
-    )
+    _fill_cuda_memory(monkeypatch, free=1 << 26)
     sampled = server._Sampled(model=_tiny_qwen3(), max_model_len=64)
     event = threading.Event()
     event.set()
@@ -1544,11 +1537,20 @@ def _pooled(monkeypatch: pytest.MonkeyPatch, *, pages: int) -> server._Sampled:
     # Each page: 2 layers x keys and values x 256 tokens x 2 heads x 4 channels x 4 B.
     page = 2 * 2 * 256 * 2 * 4 * 4
     free = -(-(pages + 1) * page * 10 // 9)
-    cpu_cuda_memory(
-        monkeypatch,
-        {torch.device("cpu"): CudaMemory(free=free, total=free)},
-    )
+    _fill_cuda_memory(monkeypatch, free=free)
     return server._Sampled(model=_tiny_qwen3(), max_model_len=4_096)
+
+
+# Priml's own stand-in is test support its wheel leaves out, so the export lacks it.
+def _fill_cuda_memory(monkeypatch: pytest.MonkeyPatch, *, free: int) -> None:
+    """Answer ``torch.cuda``'s memory calls as a device with ``free`` unused bytes."""
+    stats = {"allocated_bytes.all.peak": 0, "allocated_bytes.all.current": 0}
+    for name, answer in (
+        ("mem_get_info", (free, free)),
+        ("reset_peak_memory_stats", None),
+        ("memory_stats", stats),
+    ):
+        monkeypatch.setattr(torch.cuda, name, Mock(return_value=answer))
 
 
 def _tiny_qwen3() -> Qwen3:
