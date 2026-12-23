@@ -51,7 +51,7 @@ export SAGENT_PROVIDER=anthropic-cli
 export SAGENT_ALLOW_PROVIDERS=anthropic-cli,openai-sub
 ```
 
-The allow-list keeps a session, and every agent it starts, off the API-key providers. A second login of one subscription is a named account: `sagent login --provider anthropic-cli --account work`, chosen with `--account work`. When a call spends a login's quota, Sagent moves it to the next login with quota left, in the order `/login.precedence` sets.
+The allow-list keeps a session, and every agent it starts, off the API-key providers. A second login of one subscription is a named account: `sagent login --provider anthropic-cli --account work`, chosen with `--account work`. When a call spends a login's quota, Sagent moves it to the next login with quota left, in the order `/login.precedence` sets. A login found signed out is passed over the same way, unless it is the account you chose with `--account` or `/account`: that one stops the turn until you sign in again.
 
 ### API keys only
 

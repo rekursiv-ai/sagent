@@ -1303,7 +1303,7 @@ class _Precedence:
             )
 
     async def after_failure(self, exc: BaseException) -> Mapping[str, datetime]:
-        """Move off a login that spent a window, or that a move found signed out.
+        """Move off a login that spent a window, or one signed out the user did not choose.
 
         Args:
           exc: Why the model in use failed its call.
@@ -1313,13 +1313,14 @@ class _Precedence:
             the first. Empty otherwise.
 
         """
-        none: dict[str, datetime] = {}
         taken = self._logins()
         if taken is None:
-            return none
+            return dict[str, datetime]()
         logins, seat = taken
         now = time.time()
-        if isinstance(exc, AuthError) and seat.serving != self._chosen_login():
+        # An account the user named is theirs to sign in again; with none named,
+        # the default is only where the order starts.
+        if isinstance(exc, AuthError) and seat.serving != self._agent.account:
             await logins.sign_out(seat.serving)
             window, until = "signed out", 0.0
         elif isinstance(exc, RateLimitedError) and (
@@ -1333,9 +1334,9 @@ class _Precedence:
                 Spent(window=window, model=model, until=until),
             )
         else:
-            return none
+            return dict[str, datetime]()
         if await self._move(logins, seat, window=window, until=until):
-            return none
+            return dict[str, datetime]()
         return await asyncio.to_thread(self._resets, logins, seat, now=now)
 
     # A model the user picks is theirs: one from the catalog signs in as their

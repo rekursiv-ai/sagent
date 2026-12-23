@@ -2413,15 +2413,55 @@ async def test_a_login_moved_onto_and_found_signed_out_is_passed_over(
 
 @pytest.mark.asyncio
 async def test_the_chosen_login_signed_out_is_the_user_s_to_fix(tmp_path: Path) -> None:
-    _saved("personal")
+    logins = _saved("personal")
     accounts = _Accounts()
-    accounts.script("default", AuthError("expired"))
-    _, agent, seen = await _session(accounts, tmp_path)
+    accounts.script("personal", AuthError("expired"))
+    _, agent, seen = await _session(accounts, tmp_path, account="personal")
     try:
         with pytest.raises(AuthError):
             await agent.send("hi")
     finally:
         await agent.aclose()
+    assert accounts.served == ["personal"]
+    assert _switches(seen) == []
+    assert "personal" in logins.order()
+
+
+@pytest.mark.asyncio
+async def test_a_default_login_no_one_chose_is_left_once_signed_out(
+    tmp_path: Path,
+) -> None:
+    """With no account chosen, a dead default stopped every session, others live."""
+    logins = _saved("personal")
+    accounts = _Accounts()
+    accounts.script("default", AuthError("expired"))
+    accounts.script("personal", reply("one"), reply("two"))
+    _, agent, seen = await _session(accounts, tmp_path)
+    try:
+        assert await agent.send("first") == "one"
+        assert await agent.send("second") == "two"
+    finally:
+        await agent.aclose()
+    assert accounts.served == ["default", "personal", "personal"]
+    assert _switches(seen) == [("default", "personal")]
+    assert logins.order() == ("personal",)
+
+
+@pytest.mark.asyncio
+async def test_the_only_login_signed_out_stops_the_turn_until_it_works_again(
+    tmp_path: Path,
+) -> None:
+    _saved()
+    accounts = _Accounts()
+    accounts.script("default", AuthError("expired"), reply("signed in"))
+    _, agent, seen = await _session(accounts, tmp_path)
+    try:
+        with pytest.raises(AuthError):
+            await agent.send("hi")
+        assert await agent.send("again") == "signed in"
+    finally:
+        await agent.aclose()
+    assert accounts.served == ["default", "default"]
     assert _switches(seen) == []
 
 
