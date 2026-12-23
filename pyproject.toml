@@ -173,6 +173,10 @@ selfhosted = [
     "torch>=2.11.0",
     "torchvision>=0.26.0",
     "transformers>=5.22.1",
+    # Qwen3 and Qwen3.5 run in priml's paged sampler. Unreleased as written: 0.1.10,
+    # the newest on PyPI, has neither the sampler's state slots nor the
+    # ``huggingface`` and ``cuda`` extras. Publish priml first.
+    "priml[huggingface,cuda]>=0.1.11",
 ]
 # SAGENT_KEY_STORE=keyring saves API keys in the system keyring.
 keyring = ["keyring>=25.7.0"]
@@ -879,3 +883,6 @@ explicit = true
 rekursiv-ai-typings = { git = "https://github.com/rekursiv-ai/typings", branch = "main" }
 codedoctor = { git = "https://github.com/rekursiv-ai/codedoctor", branch = "main" }
 wesearch = { git = "https://github.com/rekursiv-ai/wesearch", branch = "main" }
+# priml's main branch, so the export tests against the priml it was written with;
+# the published floor above is what a pip install gets.
+priml = { git = "https://github.com/rekursiv-ai/priml", branch = "main" }

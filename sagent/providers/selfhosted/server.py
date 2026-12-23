@@ -1,4 +1,4 @@
-"""Hugging Face causal LMs, loaded into this process and run with transformers.
+"""Hugging Face causal LMs, loaded into this process and run with priml or transformers.
 
 A model is named by its Hugging Face repo id or local snapshot, with options
 after ``+`` in any order: a device (``cuda``, ``mps``, ``cpu``, or ``shard`` to
@@ -8,6 +8,10 @@ nothing: the config, which states the window, is read when the model's
 settings are first asked for, and the weights load on the first request. Both
 are shared by every model the provider hands out for that repo.
 
+On CUDA, an architecture priml ports (Qwen3, Qwen3.5) runs in priml's paged
+sampler; ``shard`` splits its layers across every visible GPU. Any other
+architecture runs in transformers.
+
 The model is told about tools by its chat template, and its calls are read
 back out of the text: Qwen's ``<tool_call>`` JSON, and DeepSeek's and Kimi's
 ``<｜tool▁calls▁begin｜>`` blocks.
@@ -15,12 +19,12 @@ back out of the text: Qwen's ``<tool_call>`` JSON, and DeepSeek's and Kimi's
 Download a model into the shared cache (``HF_HOME``, provisioned by ops/env),
 not a directory of its own, so every checkout and user reuses one copy:
 
-  hf download Qwen/Qwen3.6-27B
+  hf download Qwen/Qwen3.8-27B
 
 Typical usage example:
 
-  async with SelfHosted() as local:                   # Qwen/Qwen3.6-27B
-      qwen = local["Qwen/Qwen3.6-27B+bfloat16+cuda"]
+  async with SelfHosted() as local:                   # Qwen/Qwen3.8-27B
+      qwen = local["Qwen/Qwen3.8-27B+bfloat16+cuda"]
       async for event in qwen.stream(request):        # Loads the weights.
           ...
 """
@@ -48,18 +52,20 @@ from sagent.model.capability import (
 )
 from sagent.model.context import ContextSizeName
 from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
-from sagent.model.exceptions import UnknownModelError
+from sagent.model.exceptions import ContextOverflowError, UnknownModelError
 from sagent.model.types import Response, TextChunk
 from sagent.providers.openai import wire
 from sagent.providers.resources import SharedResources
-from sagent.providers.selfhosted.calls import read_calls
+from sagent.providers.selfhosted.calls import read_calls, settled_text
 from sagent.providers.table import ModelTags
 from sagent.types import AsyncResource
 
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+    from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 
+    from priml import hub
+    from priml.inference import paged_transformer_sampler, pretrained
     from torch import Tensor, nn
 
     import torch
@@ -75,6 +81,9 @@ else:
     # Seconds to import; a caller that never runs a local model never pays.
     torch = lazy_import("torch")
     transformers = lazy_import("transformers")
+    hub = lazy_import("priml.hub")
+    paged_transformer_sampler = lazy_import("priml.inference.paged_transformer_sampler")
+    pretrained = lazy_import("priml.inference.pretrained")
 
 
 __all__ = ["SelfHosted", "SelfHostedModel", "template_options"]
@@ -104,7 +113,7 @@ class SelfHosted(AsyncResource):
         *,
         name: str = "",
         resources: ProviderResources | None = None,
-        model: str = "Qwen/Qwen3.6-27B",
+        model: str = "Qwen/Qwen3.8-27B",
         trust_remote_code: bool = False,
     ) -> None:
         self._name = name or self.section
@@ -290,20 +299,59 @@ class SelfHostedModel(AsyncResource):
         ids = _render(loaded.tokenizer, request, settings=self.settings)
         prompt = ids.size(1)
         limits = self.capability.limits
-        budget = min(
-            request.response_tokens(limits),
-            max(1, limits.max_request_tokens - prompt),
+        window = limits.max_request_tokens
+        if isinstance(loaded.model, _Sampled):
+            async with loaded.lock:
+                held = await asyncio.to_thread(
+                    loaded.model.capacity,
+                    temperature=self.temperature,
+                    eos=loaded.tokenizer.eos_token_id,
+                )
+            # The pool, not the config, bounds the window; it may hold far fewer.
+            if prompt >= held:
+                raise ContextOverflowError(
+                    f"A {prompt}-token prompt leaves no room in the {held} tokens "
+                    "the model's pool holds.",
+                    tokens=prompt,
+                    limit=held,
+                )
+            window = min(window, held)
+        budget = min(request.response_tokens(limits), max(1, window - prompt))
+        streamer = _Streamed(asyncio.get_running_loop())
+        generating = asyncio.ensure_future(
+            _generated(
+                loaded,
+                ids,
+                max_new_tokens=budget,
+                temperature=self.temperature,
+                streamer=streamer,
+            ),
         )
-        new = await _generated(
-            loaded,
-            ids,
-            max_new_tokens=budget,
-            temperature=self.temperature,
-        )
+        written: list[int] = []
+        shown = ""
+        try:
+            async for tokens in streamer:
+                written.extend(tokens)
+                settled = settled_text(
+                    loaded.tokenizer.decode(
+                        torch.tensor(written),
+                        skip_special_tokens=True,
+                    ),
+                ).strip()
+                if settled.startswith(shown) and settled != shown:
+                    yield TextChunk(text=settled[len(shown) :])
+                    shown = settled
+            new = await generating
+        finally:
+            generating.cancel()
+            await asyncio.wait({generating})
         text = loaded.tokenizer.decode(new, skip_special_tokens=True)
-        calls, said = read_calls(text, offered=[tool.name for tool in request.tools])
-        if said:
-            yield TextChunk(text=said)
+        calls, said = read_calls(
+            text,
+            offered={tool.name: tool.schema for tool in request.tools},
+        )
+        if said.startswith(shown) and said != shown:
+            yield TextChunk(text=said[len(shown) :])
         records = (*((AssistantMessage(content=said),) if said else ()), *calls)
         tokens = TokenCount(request=prompt, response=new.size(0))
         # ``generate`` says no finish reason; a reply that spent its budget ran out.
@@ -451,6 +499,7 @@ async def _generated(
     *,
     max_new_tokens: int,
     temperature: float,
+    streamer: _Streamed,
 ) -> Tensor:
     """Generate the reply's tokens, one reply at a time; return only the new ones."""
     stop = threading.Event()
@@ -463,6 +512,7 @@ async def _generated(
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 stop=stop,
+                streamer=streamer,
             ),
         )
         try:
@@ -480,6 +530,7 @@ def _generate(
     max_new_tokens: int,
     temperature: float,
     stop: threading.Event,
+    streamer: _Streamed,
 ) -> Tensor:
     """Generate the reply's tokens, blocking; return only the new ones."""
     device = next(iter(loaded.model.parameters())).device
@@ -492,8 +543,12 @@ def _generate(
         temperature=temperature,
         stop=stop,
     )
-    with torch.inference_mode():
-        out = loaded.model.generate(ids, **options)
+    # ``generate`` ends a streamer only when it returns, not when it raises.
+    try:
+        with torch.inference_mode():
+            out = loaded.model.generate(ids, streamer=streamer, **options)
+    finally:
+        streamer.end()
     return out[0, ids.size(1) :]
 
 
@@ -523,11 +578,51 @@ def _options(
     return options
 
 
+# Transformers' ``BaseStreamer`` protocol, which ``generate`` calls by name.
+class _Streamed:
+    """Tokens a generating thread draws, handed to the event loop as they come."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+        self._queue: asyncio.Queue[Sequence[int] | None] = asyncio.Queue()
+        self._prompted = False
+
+    def put(self, value: Tensor) -> None:
+        """Hand on ``value``'s tokens; the first value, the prompt, is dropped.
+
+        Args:
+          value: Token ids, ``[1, P]`` for the prompt, then ``[1]`` per token.
+
+        """
+        if self._prompted:
+            self._loop.call_soon_threadsafe(
+                self._queue.put_nowait,
+                cast("Sequence[int]", value.reshape(-1).tolist()),
+            )
+        self._prompted = True
+
+    def end(self) -> None:
+        """Tell the reader no more tokens come."""
+        self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
+
+    def __aiter__(self) -> AsyncIterator[Sequence[int]]:
+        return self._tokens()
+
+    async def _tokens(self) -> AsyncIterator[Sequence[int]]:
+        while (tokens := await self._queue.get()) is not None:
+            yield tokens
+
+
 class _Stopped:
     """A stopping criterion: done, every row, once ``event`` is set."""
 
     def __init__(self, event: threading.Event) -> None:
         self._event = event
+
+    @property
+    def stopped(self) -> bool:
+        """Return whether the reply's caller gave up."""
+        return self._event.is_set()
 
     def __call__(self, input_ids: Tensor, scores: object, **kwargs: object) -> Tensor:
         del scores, kwargs
@@ -573,14 +668,13 @@ def _messages(request: Request) -> list[dict[str, object]]:
     return messages
 
 
+# Arguments go as a mapping: Qwen3.5's template iterates them, one parameter each,
+# and fails on a JSON string; Qwen3's writes either.
 def _call(call: ToolCall, *, ids: dict[str, str]) -> dict[str, object]:
     return {
         "id": ids.setdefault(call.call_id, f"call_{len(ids)}"),
         "type": "function",
-        "function": {
-            "name": call.name,
-            "arguments": json_dumps(mutable(call.arguments)),
-        },
+        "function": {"name": call.name, "arguments": mutable(call.arguments)},
     }
 
 
@@ -674,12 +768,21 @@ def _spec(name: str) -> tuple[_Spec, ContextSizeName | int]:
 
 def _window(path: str, *, trust_remote_code: bool) -> int:
     """Return the tokens ``path``'s model takes in, as its config states."""
-    config = dict[str, object](
+    return _stated_window(_config(path, trust_remote_code=trust_remote_code), path=path)
+
+
+def _config(path: str, *, trust_remote_code: bool) -> dict[str, object]:
+    """Return ``path``'s model config."""
+    return dict[str, object](
         transformers.AutoConfig.from_pretrained(
             path,
             trust_remote_code=trust_remote_code,
         ).to_dict(),
     )
+
+
+def _stated_window(config: Mapping[str, object], *, path: str) -> int:
+    """Return the tokens a model takes in, as ``config`` states."""
     text = from_plain(
         config.get("text_config"),
         dict[str, object],
@@ -700,13 +803,47 @@ def _load(spec: _Spec, *, trust_remote_code: bool) -> _Loaded:
         if torch.cuda.is_available()
         else ""
     )
-    options: dict[str, object] = {"trust_remote_code": trust_remote_code}
-    if spec.dtype:
-        options["dtype"] = {
+    if not spec.device and device == "cuda" and _outgrows_one_gpu(spec.path):
+        device = "auto"
+    tokenizer = cast(
+        _Tokenizer,
+        transformers.AutoTokenizer.from_pretrained(
+            spec.path,
+            trust_remote_code=trust_remote_code,
+        ),
+    )
+    dtype = (
+        {
             "bfloat16": torch.bfloat16,
             "float16": torch.float16,
             "float32": torch.float32,
         }[spec.dtype]
+        if spec.dtype
+        else None
+    )
+    if device in ("cuda", "auto") and not spec.compile:
+        sampled = pretrained.load_sampled_transformer(
+            spec.path,
+            devices=[
+                torch.device("cuda", index)
+                for index in range(torch.cuda.device_count() if device == "auto" else 1)
+            ],
+            dtype=dtype,
+        )
+        if sampled is not None:
+            return _Loaded(
+                model=_Sampled(
+                    model=sampled,
+                    max_model_len=_window(
+                        spec.path,
+                        trust_remote_code=trust_remote_code,
+                    ),
+                ),
+                tokenizer=tokenizer,
+            )
+    options: dict[str, object] = {"trust_remote_code": trust_remote_code}
+    if dtype is not None:
+        options["dtype"] = dtype
     # ``auto`` lets accelerate shard the weights across every visible GPU, for
     # a model larger than one GPU holds.
     if device == "auto":
@@ -720,16 +857,142 @@ def _load(spec: _Spec, *, trust_remote_code: bool) -> _Loaded:
         if spec.compile
         else model
     )
-    return _Loaded(
-        model=cast(_Generator, compiled),
-        tokenizer=cast(
-            _Tokenizer,
-            transformers.AutoTokenizer.from_pretrained(
-                spec.path,
-                trust_remote_code=trust_remote_code,
-            ),
-        ),
+    return _Loaded(model=cast(_Generator, compiled), tokenizer=tokenizer)
+
+
+# The weights must leave a GPU room for the page pool and a prefill step's
+# activations.
+def _outgrows_one_gpu(path: str) -> bool:
+    """Return whether ``path``'s weights take more than 3/4 of one GPU, with another."""
+    if torch.cuda.device_count() < 2:
+        return False
+    weights = sum(
+        shard.stat().st_size
+        for shard in hub.hf_checkpoint_dir(path).glob("*.safetensors")
     )
+    return 4 * weights > 3 * torch.cuda.get_device_properties(0).total_memory
+
+
+class _Sampled:
+    """A priml transformer behind the ``generate`` this module asks of a model."""
+
+    def __init__(
+        self,
+        *,
+        model: paged_transformer_sampler.SampledTransformer,
+        max_model_len: int,
+    ) -> None:
+        self._model = model
+        self._max_model_len = max_model_len
+        self._samplers: dict[
+            tuple[float, int],
+            paged_transformer_sampler.PagedTransformerSampler,
+        ] = {}
+
+    def parameters(self) -> Iterator[nn.Parameter]:
+        """Yield the weights, the first of which says the device."""
+        return cast("nn.Module", self._model).parameters()
+
+    def capacity(self, *, temperature: float, eos: int) -> int:
+        """Return the tokens one reply may hold, prompt and continuation.
+
+        Args:
+          temperature: The reply's temperature, which picks its sampler.
+          eos: The token that ends it.
+
+        Returns:
+          tokens: What the sampler's page pool holds beside its padding page,
+            at most the model's window.
+
+        """
+        sampler = self._sampler(temperature=temperature, eos=eos)
+        # An empty call sizes the pool for the model without sampling anything.
+        sampler(self._model, [], max_new_tokens=[])
+        return min(
+            self._max_model_len,
+            (sampler.num_pages - 1) * sampler.config.page_size,
+        )
+
+    def generate(self, inputs: Tensor, **kwargs: object) -> Tensor:
+        """Return ``inputs`` and the tokens sampled after them, as ``generate`` does.
+
+        Args:
+          inputs: ``[1, P]`` prompt ids.
+          **kwargs: ``generate``'s options: ``max_new_tokens``, ``eos_token_id``,
+            and ``temperature`` when ``do_sample``; the rest are transformers'.
+
+        Returns:
+          ids: ``[1, P + T]`` the prompt and its continuation, on the host.
+
+        """
+        temperature = (
+            cast(float, kwargs["temperature"]) if kwargs.get("do_sample") else 0.0
+        )
+        sampler = self._sampler(
+            temperature=temperature,
+            eos=cast(int, kwargs["eos_token_id"]),
+        )
+        stops = cast("list[_Stopped]", kwargs.get("stopping_criteria", []))
+        streamer = cast("_Streamed", kwargs["streamer"])
+        streamer.put(inputs)
+
+        def landed(index: int, token: int) -> None:
+            del index
+            streamer.put(torch.tensor([token]))
+
+        [new] = sampler(
+            self._model,
+            [inputs[0]],
+            max_new_tokens=cast(int, kwargs["max_new_tokens"]),
+            stop=lambda: any(stop.stopped for stop in stops),
+            on_token=landed,
+        )
+        return torch.cat([inputs[0].cpu(), new])[None]
+
+    def _sampler(
+        self,
+        *,
+        temperature: float,
+        eos: int,
+    ) -> paged_transformer_sampler.PagedTransformerSampler:
+        """Return the sampler for ``temperature`` and ``eos``, made on first use."""
+        sampler = self._samplers.get((temperature, eos))
+        if sampler is None:
+            # Each sampler's page pool fills the device; the old one goes first.
+            self._samplers.clear()
+            torch.cuda.empty_cache()
+            sampler = self._samplers[temperature, eos] = _sampler_config(
+                temperature=temperature,
+                eos=eos,
+                max_model_len=self._max_model_len,
+                graphs=_on_one_gpu(self.parameters()),
+            ).make()
+        return sampler
+
+
+def _on_one_gpu(parameters: Iterable[nn.Parameter]) -> bool:
+    """Return whether every parameter is on one and the same CUDA device."""
+    devices = {parameter.device for parameter in parameters}
+    return len(devices) == 1 and devices.pop().type == "cuda"
+
+
+def _sampler_config(
+    *,
+    temperature: float,
+    eos: int,
+    max_model_len: int,
+    graphs: bool,
+) -> paged_transformer_sampler.PagedTransformerSampler.Config:
+    """Return the sampler for one reply at a time, as ``_Loaded.lock`` serves them."""
+    config = paged_transformer_sampler.PagedTransformerSampler.Config()
+    config.temperature = temperature
+    config.eos_tokens = [eos]
+    config.max_num_seqs = 1
+    config.graph_batch_sizes = [1] if graphs else []
+    # vLLM's latency-minded step; a larger one's activations crowd out the pages.
+    config.max_num_batched_tokens = 2_048
+    config.max_model_len = max_model_len
+    return config
 
 
 def _render(

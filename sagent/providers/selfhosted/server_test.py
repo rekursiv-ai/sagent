@@ -7,12 +7,13 @@ test runs in milliseconds and touches neither transformers nor a GPU.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast, override
+from unittest.mock import Mock
 
 import asyncio
 import math
@@ -20,6 +21,9 @@ import re
 import threading
 import time
 
+from priml.model.generate import generate
+from priml.model.transformer.qwen3 import Qwen3
+from priml.testing.devices import CudaMemory, cpu_cuda_memory
 from torch import Tensor, nn
 from treekle import json_dumps
 
@@ -39,7 +43,7 @@ from sagent.journal.types import (
 )
 from sagent.model.capability import ModelSettings
 from sagent.model.cost import PriceCatalog, PriceCondition, TokenCount, TokenPrice
-from sagent.model.exceptions import UnknownModelError
+from sagent.model.exceptions import ContextOverflowError, UnknownModelError
 from sagent.model.types import Request, Response, TextChunk
 from sagent.providers.catalog import successor
 from sagent.providers.resources import SharedResources
@@ -71,6 +75,9 @@ class _Tokenizer:
     """Template options that raise, as a template that lacks them does."""
 
     eos_token_id: int = 2
+    pieces: dict[int, str] = field(default_factory=dict[int, str])
+    """Each token's text; empty decodes every reply to ``text``."""
+
     rendered: list[tuple[list[dict[str, object]], dict[str, object]]] = field(
         default_factory=list[tuple[list[dict[str, object]], dict[str, object]]],
     )
@@ -93,6 +100,8 @@ class _Tokenizer:
     def decode(self, token_ids: Tensor, *, skip_special_tokens: bool) -> str:
         assert skip_special_tokens
         assert token_ids.ndim == 1
+        if self.pieces:
+            return "".join(self.pieces[int(token)] for token in token_ids)
         return self.text
 
 
@@ -125,6 +134,13 @@ class _Generator:
                     break
                 time.sleep(0.001)  # house-ignore[sleep] -- Models decode time.
             added = torch.arange(self.new).unsqueeze(0) + 100
+            # As transformers' generate tells a streamer: the prompt, each token, end.
+            streamer = cast("server._Streamed | None", kwargs.get("streamer"))
+            if streamer is not None:
+                streamer.put(inputs)
+                for token in added[0]:
+                    streamer.put(token[None])
+                streamer.end()
             return torch.cat([inputs, added], dim=-1)
         finally:
             with self.guard:
@@ -195,6 +211,47 @@ async def _reply(
     request: Request = _REQUEST,
 ) -> list[TextChunk | Response]:
     return [event async for event in model.stream(request)]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_streams_its_words_and_never_a_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pieces = {
+        100: "Good",
+        101: " day ",
+        102: "<tool",
+        103: '_call>{"name": "Read", "arguments": {}}</tool_call>',
+    }
+    model = _served(
+        monkeypatch,
+        tokenizer=_Tokenizer(pieces=pieces),
+        model=_Generator(new=4),
+    )
+    events = await _reply(model, Request(records=_REQUEST.records, tools=(Read(),)))
+    chunks = [event.text for event in events if isinstance(event, TextChunk)]
+    assert chunks == ["Good", " day"]
+    response = events[-1]
+    assert isinstance(response, Response)
+    assert response.stop_reason == "tool_use"
+    assert [type(record).__name__ for record in response.records] == [
+        "AssistantMessage",
+        "ToolCall",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_what_was_held_back_and_never_became_a_call_ends_the_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _served(
+        monkeypatch,
+        tokenizer=_Tokenizer(pieces={100: "Good", 101: " <to"}),
+        model=_Generator(new=2),
+    )
+    events = await _reply(model)
+    chunks = [event.text for event in events if isinstance(event, TextChunk)]
+    assert chunks == ["Good", " <to"]
 
 
 def test_a_role_names_the_providers_model_and_lookup_loads_nothing(
@@ -361,7 +418,7 @@ async def test_weights_load_once_per_name_and_are_shared(
         other.count(_REQUEST),
     )
     assert loads == [
-        server._Spec(path="Qwen/Qwen3.6-27B"),
+        server._Spec(path="Qwen/Qwen3.8-27B"),
         server._Spec(path="Other/Model"),
     ]
     # Closing drops the weights; the next request loads them again.
@@ -578,12 +635,12 @@ def test_the_conversation_renders_as_chat_template_messages() -> None:
                 {
                     "id": "call_0",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "a"}'},
+                    "function": {"name": "Read", "arguments": {"file_path": "a"}},
                 },
                 {
                     "id": "call_1",
                     "type": "function",
-                    "function": {"name": "Read", "arguments": '{"file_path": "b"}'},
+                    "function": {"name": "Read", "arguments": {"file_path": "b"}},
                 },
             ],
         },
@@ -752,6 +809,18 @@ class _Hub:
     config: Mapping[str, object] = field(default_factory=dict[str, object])
     mps: bool = False
     cuda: bool = False
+    gpus: int = 2
+    """How many GPUs there are, when ``cuda``."""
+
+    gpu_bytes: int = 32 << 30
+    """Each GPU's memory."""
+
+    snapshot: str = "/no/snapshot"
+    """Where a repo's files download to; none there by default."""
+
+    sampled: object = None
+    """What priml loads; ``None`` for an architecture it does not port."""
+
     asked: list[tuple[str, object]] = field(default_factory=list[tuple[str, object]])
 
     def transformers(self) -> SimpleNamespace:
@@ -766,12 +835,45 @@ class _Hub:
             backends=SimpleNamespace(
                 mps=SimpleNamespace(is_available=lambda: self.mps),
             ),
-            cuda=SimpleNamespace(is_available=lambda: self.cuda),
+            cuda=SimpleNamespace(
+                is_available=lambda: self.cuda,
+                device_count=lambda: self.gpus if self.cuda else 0,
+                get_device_properties=self._properties,
+            ),
+            device=self._device,
             compile=self._compile,
             bfloat16=torch.bfloat16,
             float16=torch.float16,
             float32=torch.float32,
         )
+
+    def hub(self) -> SimpleNamespace:
+        return SimpleNamespace(hf_checkpoint_dir=self._checkpoint_dir)
+
+    def pretrained(self) -> SimpleNamespace:
+        return SimpleNamespace(load_sampled_transformer=self._sampled)
+
+    def _properties(self, index: int) -> SimpleNamespace:
+        self.asked.append(("properties", index))
+        return SimpleNamespace(total_memory=self.gpu_bytes)
+
+    def _device(self, *spelled: str | int) -> object:
+        self.asked.append(("device", spelled))
+        return torch.device(*spelled)
+
+    def _sampled(
+        self,
+        path: str,
+        *,
+        devices: Sequence[object],
+        dtype: object,
+    ) -> object:
+        self.asked.append(("sampled", (path, list(devices), dtype)))
+        return self.sampled
+
+    def _checkpoint_dir(self, path: str) -> Path:
+        self.asked.append(("checkpoint", path))
+        return Path(self.snapshot)
 
     def _config(self, path: str, **options: object) -> SimpleNamespace:
         self.asked.append(("config", (path, options)))
@@ -813,6 +915,8 @@ def _load(
 ) -> server._Loaded:
     monkeypatch.setattr(server, "transformers", hub.transformers())
     monkeypatch.setattr(server, "torch", hub.torch())
+    monkeypatch.setattr(server, "hub", hub.hub())
+    monkeypatch.setattr(server, "pretrained", hub.pretrained())
     spec, _ = server._spec(name)
     return server._load(spec, trust_remote_code=trust)
 
@@ -868,6 +972,10 @@ def test_weights_load_onto_the_fastest_device_there_is(
         [moved] if moved is not None else []
     )
     assert ("eval", None) in hub.asked
+    # Only CUDA, on one GPU or shared, asks priml, which lacks this architecture.
+    assert [kind for kind, _ in hub.asked].count("sampled") == (
+        moved == "cuda" or "shard" in name
+    )
     assert "config" not in [kind for kind, _ in hub.asked]
     assert ("tokenizer", ("Org/M", {"trust_remote_code": True})) in hub.asked
     assert loaded.tokenizer == "tokenizer"
@@ -1160,6 +1268,318 @@ async def test_a_reply_is_priced_at_the_card_of_its_utc_date(
 def test_an_attachment_costs_nothing_for_it_is_never_sent() -> None:
     attached = Attachment(mime_descriptor="image/png", data=b"x" * 40)
     assert SelfHosted()["default"].attachment_tokens(attached) == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "cuda", "served"),
+    [
+        ("Org/M", True, 1),
+        ("Org/M+bfloat16", True, 1),
+        ("Org/M+shard", True, 2),
+        ("Org/M+compile", True, 0),
+        ("Org/M+cpu", True, 0),
+        ("Org/M", False, 0),
+    ],
+)
+def test_an_architecture_priml_ports_runs_in_priml_on_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str,
+    cuda: bool,
+    served: int,
+) -> None:
+    """``served`` is how many GPUs priml splits the layers across; 0 is transformers."""
+    ported = object()
+    hub = _Hub(config={"max_position_embeddings": 12}, cuda=cuda, sampled=ported)
+    loaded = _load(monkeypatch, hub, name)
+    assert isinstance(loaded.model, server._Sampled) == bool(served)
+    assert ("model" in [kind for kind, _ in hub.asked]) != bool(served)
+    assert loaded.tokenizer == "tokenizer"
+    asked = [options for kind, options in hub.asked if kind == "sampled"]
+    if served:
+        assert isinstance(loaded.model, server._Sampled)
+        assert loaded.model._model is ported
+        # The window the config states, read as transformers reads it.
+        assert loaded.model._max_model_len == 12
+        dtype = torch.bfloat16 if "bfloat16" in name else None
+        devices = [torch.device("cuda", index) for index in range(served)]
+        assert asked == [("Org/M", devices, dtype)]
+    else:
+        assert asked == []
+
+
+@pytest.mark.parametrize(
+    ("name", "weights_gib", "gpus"),
+    [
+        ("Org/M", 8, 1),
+        # More than three quarters of a 32 GiB GPU.
+        ("Org/M", 54, 2),
+        ("Org/M+cuda", 54, 1),
+        ("Org/M+shard", 8, 2),
+    ],
+)
+def test_an_unnamed_device_spreads_a_model_one_gpu_cannot_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    name: str,
+    weights_gib: int,
+    gpus: int,
+) -> None:
+    """Weights past three quarters of one GPU spread across every GPU."""
+    with (tmp_path / "model.safetensors").open("wb") as weights:
+        weights.truncate(weights_gib << 30)
+    hub = _Hub(
+        config={"max_position_embeddings": 12},
+        cuda=True,
+        sampled=object(),
+        snapshot=str(tmp_path),
+    )
+    _load(monkeypatch, hub, str(tmp_path) + name.removeprefix("Org/M"))
+    assert [options for kind, options in hub.asked if kind == "sampled"] == [
+        (str(tmp_path), [torch.device("cuda", index) for index in range(gpus)], None),
+    ]
+    assert [s for kind, s in hub.asked if kind == "device"] == [
+        ("cuda", index) for index in range(gpus)
+    ]
+    assert ("config", (str(tmp_path), {"trust_remote_code": False})) in hub.asked
+
+
+@pytest.mark.parametrize(
+    ("weights", "gpus", "outgrows"),
+    [
+        # Three quarters of 4 MiB is 3 MiB.
+        (3 << 20, 2, False),
+        ((3 << 20) + 1, 2, True),
+        ((3 << 20) + 1, 1, False),
+    ],
+)
+def test_a_model_outgrows_one_gpu_past_three_quarters_of_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    weights: int,
+    gpus: int,
+    outgrows: bool,
+) -> None:
+    """The rest holds the page pool and a prefill step's activations."""
+    with (tmp_path / "model-00001.safetensors").open("wb") as shard:
+        shard.truncate(weights - 1)
+    (tmp_path / "model-00002.safetensors").write_bytes(b"x")
+    (tmp_path / "README.md").write_bytes(b"x" * (1 << 21))
+    hub = _Hub(cuda=True, gpus=gpus, gpu_bytes=4 << 20, snapshot=str(tmp_path))
+    monkeypatch.setattr(server, "torch", hub.torch())
+    monkeypatch.setattr(server, "hub", hub.hub())
+    assert server._outgrows_one_gpu("Org/M") == outgrows
+    assert hub.asked == (
+        [("checkpoint", "Org/M"), ("properties", 0)] if gpus > 1 else []
+    )
+
+
+def test_graphs_replay_only_a_model_on_one_gpu() -> None:
+    def on(*devices: str) -> list[nn.Parameter]:
+        return [
+            cast(nn.Parameter, SimpleNamespace(device=torch.device(d))) for d in devices
+        ]
+
+    assert server._on_one_gpu(on("cuda:0", "cuda:0"))
+    assert not server._on_one_gpu(on("cuda:0", "cuda:1"))
+    assert not server._on_one_gpu(on("cpu"))
+
+
+@pytest.mark.parametrize("sample", [False, True])
+def test_a_priml_model_generates_as_transformers_does(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sample: bool,
+) -> None:
+    """Greedy tokens equal priml's own ``generate``; the prompt leads the result."""
+    # The pool fills a device's free memory; this host stands in with 64 MiB.
+    cpu_cuda_memory(
+        monkeypatch,
+        {torch.device("cpu"): CudaMemory(free=1 << 26, total=1 << 26)},
+    )
+    configured = Mock(wraps=server._sampler_config)
+    monkeypatch.setattr(server, "_sampler_config", configured)
+    model = _tiny_qwen3()
+    sampled = server._Sampled(model=model, max_model_len=16)
+    prompt = torch.tensor([[3, 1, 4]])
+    puts = _Puts()
+    options: dict[str, object] = {
+        "eos_token_id": 36,
+        "max_new_tokens": 5,
+        "streamer": puts,
+    }
+    if sample:
+        options |= {"do_sample": True, "temperature": 0.5}
+    torch.manual_seed(0)
+    out = sampled.generate(prompt, **options)
+    # Told as transformers' generate tells a streamer: the prompt, then each token.
+    assert [put.tolist() for put in puts.put_values] == [
+        prompt.tolist(),
+        *([token] for token in out[0, 3:].tolist()),
+    ]
+    assert torch.equal(out[0, :3], prompt[0])
+    # A reply ends at its budget, or at the stop token, which it keeps.
+    assert out.shape[1] == 3 + 5 or int(out[0, -1]) == 36
+    if not sample:
+        want = generate(
+            model,
+            prompt,
+            max_new_tokens=5,
+            temperature=0.0,
+            max_seq_len=16,
+        )
+        assert torch.equal(out, want)
+    # The weights are on the host, which replays no CUDA graph.
+    assert configured.call_args.kwargs["graphs"] is False
+    # The sampler is reused by the next reply of the same temperature and stop token.
+    [sampler] = sampled._samplers.values()
+    sampled.generate(prompt, **options)
+    assert list(sampled._samplers.values()) == [sampler]
+    # Another lets the first go: each sampler's page pool fills the device.
+    sampled.generate(prompt, **{**options, "eos_token_id": 35})
+    assert sampler not in sampled._samplers.values()
+    assert len(sampled._samplers) == 1
+    assert sampler.config.temperature == (0.5 if sample else 0.0)
+    assert sampler.config.eos_tokens == [36]
+    assert list(sampled.parameters())
+
+
+def test_a_priml_reply_stops_when_its_caller_cancels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stopping criterion ``generate`` is handed stops the sampler too."""
+    cpu_cuda_memory(
+        monkeypatch,
+        {torch.device("cpu"): CudaMemory(free=1 << 26, total=1 << 26)},
+    )
+    sampled = server._Sampled(model=_tiny_qwen3(), max_model_len=64)
+    event = threading.Event()
+    event.set()
+    out = sampled.generate(
+        torch.tensor([[3, 1, 4]]),
+        eos_token_id=36,
+        max_new_tokens=40,
+        stopping_criteria=[server._Stopped(event)],
+        streamer=_Puts(),
+    )
+    assert out.shape[1] < 3 + 40
+
+
+@pytest.mark.parametrize(("graphs", "sizes"), [(True, [1]), (False, [])])
+def test_the_sampler_serves_one_reply_at_a_time_the_whole_window_long(
+    *,
+    graphs: bool,
+    sizes: list[int],
+) -> None:
+    """The window is the model's, prefilled 2,048 tokens a step."""
+    window = 262_144
+    config = server._sampler_config(
+        temperature=0.5,
+        eos=36,
+        max_model_len=window,
+        graphs=graphs,
+    )
+    assert (config.temperature, config.eos_tokens) == (0.5, [36])
+    assert config.max_num_seqs == 1
+    assert config.graph_batch_sizes == sizes
+    assert config.max_model_len == window
+    assert config.max_num_batched_tokens == 2_048
+
+
+def test_a_priml_model_holds_what_its_pool_fits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two 256-token pages hold 512 tokens, fewer than the config's 4,096."""
+    sampled = _pooled(monkeypatch, pages=2)
+    assert sampled.capacity(temperature=0.0, eos=36) == 2 * 256
+    # The reply then reuses the pool it sized.
+    [sampler] = sampled._samplers.values()
+    sampled.generate(
+        torch.tensor([[3, 1, 4]]),
+        eos_token_id=36,
+        max_new_tokens=2,
+        streamer=_Puts(),
+    )
+    assert list(sampled._samplers.values()) == [sampler]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_is_capped_to_what_the_pool_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sampled = _pooled(monkeypatch, pages=2)
+    generate = Mock(wraps=sampled.generate)
+    monkeypatch.setattr(sampled, "generate", generate)
+    model = _served(
+        monkeypatch,
+        model=cast("_Generator", sampled),
+        tokenizer=_Tokenizer(prompt=(3, 1, 4)),
+        window=4_096,
+    )
+    await _reply(model)
+    assert generate.call_args.kwargs["max_new_tokens"] == 2 * 256 - 3
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_the_pool_cannot_hold_overflows_the_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """So the agent compacts and asks again, as for a vendor's window."""
+    sampled = _pooled(monkeypatch, pages=2)
+    model = _served(
+        monkeypatch,
+        model=cast("_Generator", sampled),
+        tokenizer=_Tokenizer(prompt=tuple(range(2)) * 256),
+        window=4_096,
+    )
+    with pytest.raises(ContextOverflowError) as overflow:
+        await _reply(model)
+    assert (overflow.value.tokens, overflow.value.limit) == (512, 512)
+
+
+def _pooled(monkeypatch: pytest.MonkeyPatch, *, pages: int) -> server._Sampled:
+    """Return a tiny priml model whose pool holds ``pages`` pages beside page 0."""
+    # Each page: 2 layers x keys and values x 256 tokens x 2 heads x 4 channels x 4 B.
+    page = 2 * 2 * 256 * 2 * 4 * 4
+    free = -(-(pages + 1) * page * 10 // 9)
+    cpu_cuda_memory(
+        monkeypatch,
+        {torch.device("cpu"): CudaMemory(free=free, total=free)},
+    )
+    return server._Sampled(model=_tiny_qwen3(), max_model_len=4_096)
+
+
+def _tiny_qwen3() -> Qwen3:
+    """Return a two-layer Qwen3 of 37 tokens, on its default kernel, the paged Sdpa."""
+    config = Qwen3.Config.from_hf(
+        {
+            "model_type": "qwen3",
+            "hidden_size": 16,
+            "num_attention_heads": 6,
+            "num_key_value_heads": 2,
+            "head_dim": 4,
+            "intermediate_size": 24,
+            "vocab_size": 37,
+            "num_hidden_layers": 2,
+        },
+    )
+    torch.manual_seed(0)
+    return config.make().eval()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Puts:
+    """A streamer that keeps what it is told."""
+
+    put_values: list[Tensor] = field(default_factory=list[Tensor])
+
+    def put(self, value: Tensor) -> None:
+        self.put_values.append(value)
+
+    def end(self) -> None:
+        pass
 
 
 if __name__ == "__main__":

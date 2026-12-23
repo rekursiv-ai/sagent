@@ -1,7 +1,9 @@
 # Self-hosted Models
 
 Sagent can run HuggingFace causal LMs through the `SelfHosted` provider. The
-default public model is `Qwen/Qwen3.6-27B`, loaded through `transformers`.
+default public model is `Qwen/Qwen3.8-27B`. On CUDA, Qwen3 and Qwen3.5
+checkpoints run in priml's paged sampler; every other model and device loads
+through `transformers`.
 
 Install the optional local runtime dependencies from a checkout:
 
@@ -15,16 +17,16 @@ Or install them from PyPI:
 pip install "sagent[selfhosted]"
 ```
 
-Use the default Qwen 3.6 model:
+Use the default Qwen 3.8 model:
 
 ```bash
 sagent --provider SelfHosted
 ```
 
-Or download a Qwen 3.6 snapshot and load it from a local cache path:
+Or download a Qwen 3.8 snapshot and load it from a local cache path:
 
 ```bash
-hf download Qwen/Qwen3.6-27B --local-dir /opt/models/qwen3.6-27b
+hf download Qwen/Qwen3.8-27B --local-dir /opt/models/qwen3.8-27b
 ```
 
 Run it from Python:
@@ -34,17 +36,17 @@ from sagent.agent.agent import Agent
 from sagent.providers.selfhosted.server import SelfHosted
 
 async with SelfHosted() as local:
-    model = local["Qwen/Qwen3.6-27B+bfloat16+cuda"]
+    model = local["Qwen/Qwen3.8-27B+bfloat16+cuda"]
     async with Agent(model=model, system_prompt="Answer concisely.") as agent:
         print(await agent.send("Say hi."))
 ```
 
 The weights load on the first request.
 
-Run Qwen 3.6 27B from the CLI:
+Run Qwen 3.8 27B from the CLI:
 
 ```bash
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+bfloat16+cuda
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+bfloat16+cuda
 ```
 
 Test Qwen 3 0.6B on macbook:
@@ -79,14 +81,14 @@ Each option category may appear at most once. These are invalid:
 
 ```bash
 # Invalid
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+bfloat16+float16
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+cuda+mps
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+bfloat16+float16
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+cuda+mps
 ```
 
 To force a local cache path, pass it as the model:
 
 ```bash
-sagent --provider SelfHosted --model /opt/models/qwen3.6-27b+bfloat16+cuda
+sagent --provider SelfHosted --model /opt/models/qwen3.8-27b+bfloat16+cuda
 ```
 
 Cloud Qwen model IDs such as `qwen-plus-3.7` still route to DashScope. Use
@@ -99,7 +101,7 @@ Other frontier open-weight HuggingFace repos to evaluate with the same provider:
 | DeepSeek V4 Flash | `deepseek-ai/DeepSeek-V4-Flash` |
 | DeepSeek V4 Pro | `deepseek-ai/DeepSeek-V4-Pro` |
 | Qwen 3.6 35B-A3B | `Qwen/Qwen3.6-35B-A3B` |
-| Qwen 3.6 27B | `Qwen/Qwen3.6-27B` |
+| Qwen 3.8 27B | `Qwen/Qwen3.8-27B` |
 | Kimi K2 Thinking | `moonshotai/Kimi-K2-Thinking` |
 | GLM 4.6 | `zai-org/GLM-4.6` |
 | Gemma 4 31B IT | `google/gemma-4-31B-it` |

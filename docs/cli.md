@@ -61,7 +61,7 @@ sagent --provider Moonshot --model kimi-2.6
 sagent --provider DashScope --model qwen-plus-3.7
 sagent --provider MiniMax --model minimax-2.7
 sagent --provider SelfHosted
-sagent --provider SelfHosted --model /opt/models/qwen3.6-27b+bfloat16+cuda
+sagent --provider SelfHosted --model /opt/models/qwen3.8-27b+bfloat16+cuda
 ```
 
 | Flag | Meaning |
@@ -78,13 +78,13 @@ sagent --provider SelfHosted --model /opt/models/qwen3.6-27b+bfloat16+cuda
 `--provider`, `--account`, `--model`, and `--effort` are settings: every setting `/help` lists is a flag too, as `--NAME VALUE`. If no provider answers to the name, Sagent reports an error. No flag takes an API key, so none lands in shell history: set the provider's variable, or save the key with `sagent login`.
 
 For self-hosted HuggingFace models, `SelfHosted` defaults to
-`Qwen/Qwen3.6-27B` and treats `--model` as a repo ID or local snapshot path with
+`Qwen/Qwen3.8-27B` and treats `--model` as a repo ID or local snapshot path with
 optional `+` settings:
 
 ```bash
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+bfloat16+cuda
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+cuda+bfloat16
-sagent --provider SelfHosted --model /opt/models/qwen3.6-27b+bfloat16+cuda
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+bfloat16+cuda
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+cuda+bfloat16
+sagent --provider SelfHosted --model /opt/models/qwen3.8-27b+bfloat16+cuda
 ```
 
 For short local Qwen smoke tests, use `--effort none` to disable reasoning
