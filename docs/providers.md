@@ -12,7 +12,7 @@ Sagent separates providers from models. A provider owns authentication and creat
 | `Moonshot` | `MOONSHOT_API_KEY` | `kimi-3.0` | `kimi-2.6` | OpenAI-compatible Kimi provider. |
 | `DashScope` | `DASHSCOPE_API_KEY` | `qwen-plus-3.7` | `qwen-flash-3.8` | Alibaba DashScope provider. |
 | `MiniMax` | `MINIMAX_API_KEY` | `minimax-3.0` | `minimax-3.0` | MiniMax provider. |
-| `SelfHosted` | none | `Qwen/Qwen3.6-27B` | same as default | Local HF transformers provider; `SelfHosted(model=...)` names what every role means. |
+| `SelfHosted` | none | `Qwen/Qwen3.8-27B` | same as default | Local HF models: priml's paged sampler on CUDA for Qwen3 and Qwen3.5, `transformers` otherwise; `SelfHosted(model=...)` names what every role means. |
 | `OpenAICompatible` | subclass-defined | subclass-defined | subclass-defined | Base class for chat-completions-compatible APIs. |
 
 The public package is designed around API-key providers. With no key, `OpenAI` and `Anthropic`
@@ -266,14 +266,16 @@ its `section`. One that names none takes no key.
 
 ## Self-hosted HuggingFace models
 
-Use `SelfHosted` for HuggingFace causal LMs loaded through `transformers`:
+Use `SelfHosted` for HuggingFace causal LMs. On CUDA, Qwen3 and Qwen3.5
+checkpoints run in priml's paged sampler; every other model and device loads
+through `transformers`:
 
 ```bash
 uv sync --extra selfhosted
 # Or: pip install "sagent[selfhosted]"
-hf download Qwen/Qwen3.6-27B --local-dir /opt/models/qwen3.6-27b
+hf download Qwen/Qwen3.8-27B --local-dir /opt/models/qwen3.8-27b
 sagent --provider SelfHosted
-sagent --provider SelfHosted --model /opt/models/qwen3.6-27b+bfloat16+cuda
+sagent --provider SelfHosted --model /opt/models/qwen3.8-27b+bfloat16+cuda
 sagent --provider SelfHosted --model Qwen/Qwen3-0.6B+float16+cuda \
   --effort none --max-tool-call-rounds 1
 ```
@@ -284,7 +286,7 @@ Python API:
 from sagent.providers.selfhosted.server import SelfHosted
 
 async with SelfHosted() as local:
-    model = local["Qwen/Qwen3.6-27B+bfloat16+cuda"]
+    model = local["Qwen/Qwen3.8-27B+bfloat16+cuda"]
 ```
 
 Pass a local snapshot path as the model name or `--model` when you want to use an
@@ -299,7 +301,7 @@ Examples of frontier open-weight HuggingFace repos to evaluate:
 | DeepSeek V4 Flash | `deepseek-ai/DeepSeek-V4-Flash` |
 | DeepSeek V4 Pro | `deepseek-ai/DeepSeek-V4-Pro` |
 | Qwen 3.6 35B-A3B | `Qwen/Qwen3.6-35B-A3B` |
-| Qwen 3.6 27B | `Qwen/Qwen3.6-27B` |
+| Qwen 3.8 27B | `Qwen/Qwen3.8-27B` |
 | Kimi K2 Thinking | `moonshotai/Kimi-K2-Thinking` |
 | GLM 4.6 | `zai-org/GLM-4.6` |
 | Gemma 4 31B IT | `google/gemma-4-31B-it` |

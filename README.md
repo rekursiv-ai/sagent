@@ -218,8 +218,8 @@ uv add "sagent[selfhosted]"
 Then pass a HuggingFace repo ID or local snapshot path:
 
 ```bash
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+bfloat16+cuda
-sagent --provider SelfHosted --model Qwen/Qwen3.6-27B+cuda+bfloat16
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+bfloat16+cuda
+sagent --provider SelfHosted --model Qwen/Qwen3.8-27B+cuda+bfloat16
 ```
 
 For a small smoke test:

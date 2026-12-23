@@ -391,7 +391,7 @@ class ModelCatalog(SharedResources):
         finally:
             await super().aclose()
 
-    # ``Qwen/Qwen3.6-27B`` is a repo id, not the provider ``Qwen``'s model.
+    # ``Qwen/Qwen3.8-27B`` is a repo id, not the provider ``Qwen``'s model.
     def _names_provider(self, prefix: str) -> bool:
         """Return whether exactly one provider answers to ``prefix``."""
         try:
