@@ -209,7 +209,7 @@ async def test_requests_go_to_the_base_url_given_else_anthropic_base_url(
 async def test_the_betas_a_request_needs_ride_one_header() -> None:
     server = _Server(replies=[_ok()])
     async with _Served(server) as shared:
-        # Opus 5.6 has no fast mode; 5.5 does.
+        # The Claude API serves Opus 5.5 in fast mode, not 5.6.
         opus = Anthropic(resources=shared)["opus-5.5"]
         opus.settings = replace(
             opus.settings,

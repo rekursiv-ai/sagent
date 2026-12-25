@@ -576,6 +576,90 @@ def test_fast_mode_pricing_is_compared_by_each_name_a_row_lists() -> None:
     assert _status(findings, "price.priority") == ("priced", "absent", "mismatch")
 
 
+@pytest.mark.parametrize(
+    ("name", "served"),
+    [
+        ("Claude Opus 5.5", True),
+        ("Claude Opus 5", True),
+        ("Claude Opus 4.7", False),
+        ("Claude Opus 4.6", False),
+    ],
+    ids=["available", "a research preview", "on Google Cloud alone", "agents alone"],
+)
+def test_fast_mode_is_offered_only_where_the_claude_api_s_messages_take_it(
+    name: str,
+    served: bool,
+) -> None:
+    """Opus 5.6 was priced on 2026-12-22 for Google Cloud alone; here it is an error."""
+    page = _claude_page().replace("Claude Haiku 5.5", name)
+    fast = f"| {name} | $0.20 USD / MTok | $1 USD / MTok |\n"
+    priced = _haiku(fast=TokenPrice(request=0.2, response=1.0))
+    facts = [
+        {
+            field: value
+            for field, value in _facts(_anthropic(row, page, pricing=fast)).items()
+            if field.startswith("price.priority")
+        }
+        for row in (_haiku(), priced)
+    ]
+    if served:
+        assert facts == [
+            {
+                "price.priority.request": ("absent", "0.2"),
+                "price.priority.response": ("absent", "1"),
+            },
+            {
+                "price.priority.request": ("0.2", "0.2"),
+                "price.priority.response": ("1", "1"),
+            },
+        ]
+    else:
+        assert facts == [
+            {"price.priority": ("absent", "absent")},
+            {"price.priority": ("priced", "absent")},
+        ]
+
+
+def test_a_fast_price_for_a_model_no_availability_table_lists_is_refused() -> None:
+    """Read as unoffered, a table that dropped a name would hide its fast mode."""
+    # The beta header table names Sonnet 4.6, and says nothing of where it is served.
+    fast = "| Claude Sonnet 4.6 | $6 USD / MTok | $30 USD / MTok |\n"
+    with pytest.raises(ValueError, match=r"fast mode for Claude Sonnet 4\.6"):
+        _anthropic(_haiku(), _claude_page(), pricing=fast)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("### API support", "### Where it runs"),
+        ("#### Claude API", "#### First party"),
+        ("| [Messages API](https://x) | Available | [Claude Haiku", "| [Claude Haiku"),
+    ],
+    ids=["no section", "no Claude API", "other columns"],
+)
+def test_a_fast_mode_page_read_without_the_claude_api_s_models_is_refused(
+    old: str,
+    new: str,
+) -> None:
+    """Refused even with nothing priced: no model would be read as offering it."""
+    moved = _CLAUDE_FAST.replace(
+        "| [Messages API](https://x) | Research preview | [Claude Opus 5](https://x) |\n",
+        "",
+    ).replace(old, new)
+    with pytest.raises(ValueError, match="Claude API"):
+        _anthropic(_haiku(), _claude_page(), fast_mode=moved)
+
+
+def test_an_unreachable_fast_mode_page_leaves_the_tier_unstated() -> None:
+    fast = "| Claude Haiku 5.5 | $0.20 USD / MTok | $1 USD / MTok |\n"
+    for row, catalog in (
+        (_haiku(), "absent"),
+        (_haiku(fast=TokenPrice(request=0.2, response=1.0)), "priced"),
+    ):
+        findings = _anthropic(row, _claude_page(), pricing=fast, fast_mode="")
+        assert _status(findings, "price.priority") == (catalog, None, "unstated")
+
+
 def test_a_guide_whose_layout_changed_leaves_facts_unstated() -> None:
     findings = _anthropic(
         _haiku(),
@@ -1016,6 +1100,37 @@ Claude 4.7 and later models support both levels. The only other models that supp
 """
 
 
+_CLAUDE_FAST_PAGE = "build-with-claude/fast-mode.md"
+
+_CLAUDE_FAST = """\
+## Availability
+
+### API support
+
+* **[Messages API](https://x)**: Set `speed: "fast"` on the request.
+
+#### Claude API
+
+| API | Status | Models |
+| ----- | ----- | ----- |
+| [Messages API](https://x) | Available | [Claude Haiku 5.5](https://x), [Claude Opus 5.5](https://x) |
+| [Messages API](https://x) | Research preview | [Claude Opus 5](https://x) |
+| [Managed Agents](https://x) | Available | Claude Opus 4.6 |
+
+#### [Claude Models on Google Cloud (Anthropic managed)](https://x)
+
+| API | Status | Models |
+| ----- | ----- | ----- |
+| [Messages API](https://x) | Available | [Claude Opus 4.7](https://x), Claude Opus 5.5 |
+
+### Required beta headers
+
+| Header | APIs | Models |
+| ----- | ----- | ----- |
+| `fast-mode-2026-02-01` | [Messages API](https://x) | Claude Sonnet 4.6 |
+"""
+
+
 def test_a_claude_model_the_catalog_lacks_comes_with_the_row_its_pages_state() -> None:
     """Opus 4.6 is in the thinking guide and not the table: its pages make its row."""
     docs = "https://platform.claude.com/docs/en"
@@ -1027,6 +1142,7 @@ def test_a_claude_model_the_catalog_lacks_comes_with_the_row_its_pages_state() -
             f"{docs}/{_CLAUDE_THINKING_PAGE}": _CLAUDE_THINKING,
             f"{docs}/build-with-claude/effort.md": _CLAUDE_EFFORT,
             f"{docs}/about-claude/pricing.md": fast,
+            f"{docs}/{_CLAUDE_FAST_PAGE}": _CLAUDE_FAST.replace("5.5", "4.6"),
             f"{docs}/models/haiku-5-5/overview.md": _claude_page(),
             f"{docs}/models/opus-4-6/overview.md": page,
         }.get(url, ""),
@@ -1233,6 +1349,7 @@ def _anthropic(
     thinking: str = _CLAUDE_THINKING,
     effort: str = _CLAUDE_EFFORT,
     pricing: str = "",
+    fast_mode: str = _CLAUDE_FAST,
     vision: str = _CLAUDE_VISION,
     overview: str = _CLAUDE_OVERVIEW,
     extra: Mapping[str, str] = MappingProxyType({}),
@@ -1242,6 +1359,7 @@ def _anthropic(
         f"{docs}/{_CLAUDE_THINKING_PAGE}": thinking,
         f"{docs}/build-with-claude/effort.md": effort,
         f"{docs}/about-claude/pricing.md": pricing,
+        f"{docs}/{_CLAUDE_FAST_PAGE}": fast_mode,
         f"{docs}/build-with-claude/vision.md": vision,
         f"{docs}/api/overview.md": overview,
         f"{docs}/models/{row.wire_model_id.removeprefix('claude-')}/overview.md": page,
