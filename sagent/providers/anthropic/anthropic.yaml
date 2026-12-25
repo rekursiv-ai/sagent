@@ -170,6 +170,8 @@ models:
   wire_model_id: claude-opus-5-6
   thinking_effort_default: medium
   knowledge_cutoff: '2026-10-01'
+  # No ``priority`` card: the pricing page's $8 / $40 is Google Cloud's. The Claude
+  # API answers a fast request with an error (fast-mode.md, 2026-12-24).
   prices:
   - service_tier: auto
     request: 4.0

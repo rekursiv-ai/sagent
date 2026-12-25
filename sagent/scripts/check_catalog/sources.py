@@ -142,7 +142,10 @@ def check_anthropic(table: ModelTable, *, fetch: Fetch, today: date) -> list[Fin
     guide = f"{docs}/build-with-claude/thinking/reference/configuration.md"
     budgets = _claude_budgets(fetch(guide))
     efforts = _claude_efforts(fetch(f"{docs}/build-with-claude/effort.md"))
-    fast = _claude_fast(fetch(f"{docs}/about-claude/pricing.md"))
+    fast = _claude_fast(
+        fetch(f"{docs}/about-claude/pricing.md"),
+        availability=fetch(f"{docs}/build-with-claude/fast-mode.md"),
+    )
     vision = fetch(f"{docs}/build-with-claude/vision.md")
     # "MB" is 2**20 bytes: 134,217,728 bytes were taken and one more refused
     # (413), measured 2026-11-18; the image cap is read the same way.
@@ -213,7 +216,7 @@ def check_anthropic(table: ModelTable, *, fetch: Fetch, today: date) -> list[Fin
             ),
         }
         stated |= _claude_prices(row, cells=cells, today=today)
-        stated |= _claude_fast_prices(row, fast=fast.get(name), today=today)
+        stated |= _claude_fast_prices(row, name=name, fast=fast, today=today)
         stated |= {
             "max_request_bytes": (
                 row.limits.max_request_bytes,
@@ -1142,8 +1145,17 @@ def _first_rate(text: str, *, index: int) -> float | None:
     return float(rates[index]) if len(rates) > index else None
 
 
-def _claude_fast(page: str) -> dict[str, tuple[float, float]]:
-    """Return fast mode's input and output rates, by model name."""
+# The price table also prices models only a cloud platform serves in fast mode (Opus 5.6,
+# 2026-12-22); the Claude API answers a fast request to one of those with an error.
+def _claude_fast(
+    page: str,
+    *,
+    availability: str,
+) -> dict[str, tuple[float, float]] | None:
+    """Return the Claude API's fast input and output rates, by model name; ``None`` unstated."""
+    # An unreachable page reads empty and is named unreachable already.
+    if not availability:
+        return None
     fast: dict[str, tuple[float, float]] = {}
     for found in re.finditer(
         r"^\| (Claude [^|]+?)\s*\| \$(\d+(?:\.\d+)?) USD / MTok\s*"
@@ -1153,13 +1165,47 @@ def _claude_fast(page: str) -> dict[str, tuple[float, float]]:
     ):
         for name in found[1].split(" / "):
             fast[name.strip()] = (float(found[2]), float(found[3]))
-    return fast
+    served = _claude_fast_models(availability)
+    offered = served.get(("Claude API", "Messages API"))
+    if offered is None:
+        raise ValueError(
+            "Anthropic's fast mode page lists no model for the Claude API.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
+    if unlisted := fast.keys() - frozenset().union(*served.values()):
+        raise ValueError(
+            f"Anthropic prices fast mode for {', '.join(sorted(unlisted))}, which its"  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+            " fast mode page lists on no platform.",  # pragma: no mutate[diagnostic-text] -- Only a person reads it.
+        )
+    return {name: rates for name, rates in fast.items() if name in offered}
+
+
+# ``#### Claude API`` over ``| [Messages API](url) | Available | [Claude Opus 5.5](url) |``.
+def _claude_fast_models(page: str) -> dict[tuple[str, str], frozenset[str]]:
+    """Return the models fast mode serves, by platform and API."""
+    unlinked = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", page)
+    section = _match(r"(?s)^### API support$(.*?)(?:^### |\Z)", unlinked)
+    served: dict[tuple[str, str], frozenset[str]] = {}
+    if section is None:
+        return served
+    platform = ""  # pragma: no mutate -- Each table's heading replaces it.
+    for found in re.finditer(
+        r"^#### (.+)$|^\| ([^|\n]+) \| [^|\n]+ \| ([^|\n]+) \|$",
+        section,
+        flags=re.MULTILINE,
+    ):
+        if found[1]:
+            platform = found[1]
+            continue
+        key = (platform, found[2])
+        served[key] = served.get(key, frozenset()) | set(found[3].split(", "))
+    return served
 
 
 def _claude_fast_prices(
     row: ModelCapability,
     *,
-    fast: tuple[float, float] | None,
+    name: str,
+    fast: Mapping[str, tuple[float, float]] | None,
     today: date,
 ) -> _Facts:
     """Return fast mode's rates beside the row's ``priority`` card."""
@@ -1169,9 +1215,10 @@ def _claude_fast_prices(
         tokens=1,  # pragma: no mutate -- Fast mode prices every prompt alike.
         at=today,
     )
-    if fast is None:
-        return {"price.priority": ("absent" if price is None else "priced", "absent")}
-    request, response = fast
+    if fast is None or name not in fast:
+        unoffered = None if fast is None else "absent"
+        return {"price.priority": ("absent" if price is None else "priced", unoffered)}
+    request, response = fast[name]
     return _price_facts(
         "price.priority",
         price,
