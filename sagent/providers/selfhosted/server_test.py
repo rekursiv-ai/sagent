@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast, override
+from typing import TYPE_CHECKING, Final, cast, override
 from unittest.mock import Mock
 
 import asyncio
@@ -21,6 +21,7 @@ import re
 import threading
 import time
 
+from priml.inference.paged_transformer_sampler import PagedTransformerSampler
 from priml.model.generate import generate
 from priml.model.transformer.qwen3 import Qwen3
 from torch import Tensor, nn
@@ -56,6 +57,7 @@ if TYPE_CHECKING:
 
 
 _REQUEST = Request(system=("Be terse.",), records=(UserMessage(content="hi"),))
+PAGE_TOKENS: Final = PagedTransformerSampler.Config().page_size
 
 
 @dataclass(slots=True, kw_only=True)
@@ -1484,9 +1486,9 @@ def test_the_sampler_serves_one_reply_at_a_time_the_whole_window_long(
 def test_a_priml_model_holds_what_its_pool_fits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two 256-token pages hold 512 tokens, fewer than the config's 4,096."""
+    """Two pages hold twice a page's tokens, fewer than the config's 4,096."""
     sampled = _pooled(monkeypatch, pages=2)
-    assert sampled.capacity(temperature=0.0, eos=36) == 2 * 256
+    assert sampled.capacity(temperature=0.0, eos=36) == 2 * PAGE_TOKENS
     # The reply then reuses the pool it sized.
     [sampler] = sampled._samplers.values()
     sampled.generate(
@@ -1512,7 +1514,7 @@ async def test_a_reply_is_capped_to_what_the_pool_holds(
         window=4_096,
     )
     await _reply(model)
-    assert generate.call_args.kwargs["max_new_tokens"] == 2 * 256 - 3
+    assert generate.call_args.kwargs["max_new_tokens"] == 2 * PAGE_TOKENS - 3
 
 
 @pytest.mark.asyncio
@@ -1524,18 +1526,21 @@ async def test_a_prompt_the_pool_cannot_hold_overflows_the_context(
     model = _served(
         monkeypatch,
         model=cast("_Generator", sampled),
-        tokenizer=_Tokenizer(prompt=tuple(range(2)) * 256),
+        tokenizer=_Tokenizer(prompt=tuple(range(2)) * PAGE_TOKENS),
         window=4_096,
     )
     with pytest.raises(ContextOverflowError) as overflow:
         await _reply(model)
-    assert (overflow.value.tokens, overflow.value.limit) == (512, 512)
+    assert (overflow.value.tokens, overflow.value.limit) == (
+        2 * PAGE_TOKENS,
+        2 * PAGE_TOKENS,
+    )
 
 
 def _pooled(monkeypatch: pytest.MonkeyPatch, *, pages: int) -> server._Sampled:
     """Return a tiny priml model whose pool holds ``pages`` pages beside page 0."""
-    # Each page: 2 layers x keys and values x 256 tokens x 2 heads x 4 channels x 4 B.
-    page = 2 * 2 * 256 * 2 * 4 * 4
+    # Each page: 2 layers x keys and values x its tokens x 2 heads x 4 channels x 4 B.
+    page = 2 * 2 * PAGE_TOKENS * 2 * 4 * 4
     free = -(-(pages + 1) * page * 10 // 9)
     _fill_cuda_memory(monkeypatch, free=free)
     return server._Sampled(model=_tiny_qwen3(), max_model_len=4_096)
@@ -1544,7 +1549,7 @@ def _pooled(monkeypatch: pytest.MonkeyPatch, *, pages: int) -> server._Sampled:
 # Priml's own stand-in is test support its wheel leaves out, so the export lacks it.
 def _fill_cuda_memory(monkeypatch: pytest.MonkeyPatch, *, free: int) -> None:
     """Answer ``torch.cuda``'s memory calls as a device with ``free`` unused bytes."""
-    stats = {"allocated_bytes.all.peak": 0, "allocated_bytes.all.current": 0}
+    stats = {"allocated_bytes.all.peak": 0, "reserved_bytes.all.current": 0}
     for name, answer in (
         ("mem_get_info", (free, free)),
         ("reset_peak_memory_stats", None),
