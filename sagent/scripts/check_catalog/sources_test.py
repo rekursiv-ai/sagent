@@ -2209,6 +2209,20 @@ def test_vertex_prices_are_the_standard_tab_s_global_rates() -> None:
     }
 
 
+@pytest.mark.parametrize("word", ["Starting", "starting"])
+def test_a_vertex_price_to_come_is_its_model_s_however_starting_is_spelled(
+    word: str,
+) -> None:
+    page = _vertex_pages()[_VERTEX_PRICES]
+    assert "Gemini 3.8 Flash Starting" in page
+    cards = _vertex_prices(
+        page.replace("Gemini 3.8 Flash Starting", f"Gemini 3.8 Flash {word}"),
+    )
+    assert (0.75, "base") in cards["gemini-3.8-flash"]["request"]
+    assert (1.5, "2027-01-01") in cards["gemini-3.8-flash"]["request"]
+    assert (7.5, "2027-01-01") in cards["gemini-3.8-flash"]["response"]
+
+
 # Retired on the day its page names, and every day after.
 @pytest.mark.parametrize("today", [date(2026, 10, 20), _TODAY])
 def test_a_vertex_role_names_no_model_vertex_retired(today: date) -> None:
