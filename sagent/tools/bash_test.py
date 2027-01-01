@@ -1131,8 +1131,22 @@ async def test_a_wrapped_call_leaves_no_descriptor_open(
 async def test_a_wrapper_that_cannot_start_fails_and_leaks_no_descriptor(
     tmp_path: Path,
 ) -> None:
+    """As a shell reports it, by status 127 and the name; the command never runs."""
     before = _open_descriptors()
     tool = Bash(exec_prefix=(str(tmp_path / "none"),))
+    result = await _run(tmp_path, "touch ran", tool=tool)
+    assert _code(result) == 127
+    assert str(tmp_path / "none") in "".join(result.stderr)
+    assert not (tmp_path / "ran").exists()
+    assert await _open_descriptors_once_closed(before) == before
+
+
+@pytest.mark.asyncio
+async def test_a_wrapper_that_cannot_start_raises_when_it_is_not_lowered(
+    tmp_path: Path,
+) -> None:
+    before = _open_descriptors()
+    tool = Bash(exec_prefix=(str(tmp_path / "none"),), nice=None)
     with pytest.raises(FileNotFoundError):
         _ = await tool.call(ToolContext(cwd=tmp_path), _arguments("true")).result
     assert _open_descriptors() == before
@@ -1935,42 +1949,14 @@ async def test_commands_defer_to_the_desktop_unless_told_not_to(
     added: int,
 ) -> None:
     # The lowest priority is 19 on Linux and 20 (PRIO_MAX) on macOS.
-    want = min(19 if sys.platform == "linux" else 20, os.nice(0) + added)
-    # The priority is set as the shell starts: wait for it, and fail on time.
-    # ``ps``, as BSD's ``nice`` prints no priority.
-    result = await settled(
-        tool.call(
-            ToolContext(cwd=tmp_path),
-            {
-                **_arguments(
-                    f"until [ $(ps -o nice= -p $$) = {want} ]; do sleep 0.01; done;"
-                    " echo ok",
-                ),
-                "timeout": 2_000,
-            },
-        ),
+    want = min(
+        19 if sys.platform == "linux" else 20,
+        os.getpriority(os.PRIO_PROCESS, 0) + added,
     )
-    assert "".join(result.stdout) == "ok\n"
-
-
-@pytest.mark.parametrize(("tool", "asked"), [(Bash(), [10]), (Bash(nice=None), [])])
-@pytest.mark.asyncio
-async def test_a_command_asks_the_kernel_to_run_below_this_program(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool: Bash,
-    asked: list[int],
-) -> None:
-    """Asked as the kernel sees it: a run already at the lowest shows no change."""
-    lowered: list[int] = []
-
-    def setpriority(which: int, who: int, priority: int) -> None:
-        del which, who
-        lowered.append(priority - os.nice(0))
-
-    monkeypatch.setattr(os, "setpriority", setpriority)
-    await _run(tmp_path, "true", tool=tool)
-    assert lowered == asked
+    # The shell is that low from its first instruction, so its first look sees it.
+    # ``ps``, as BSD's ``nice`` prints no priority.
+    result = await _run(tmp_path, "ps -o nice= -p $$", tool=tool)
+    assert "".join(result.stdout).strip() == str(want)
 
 
 @pytest.mark.asyncio

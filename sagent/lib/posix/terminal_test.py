@@ -565,6 +565,42 @@ class TestOutput:
         assert b"bye" in b"".join(asyncio.run(run()))
 
 
+def _fake_pty(
+    term: Terminal,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    popen: mock.Mock,
+) -> list[int]:
+    """Stand in for the pty, 7 and 8, and the spawn; return what is closed of it."""
+    closed: list[int] = []
+    real_close = os.close
+
+    def close(fd: int) -> None:
+        if fd in {7, 8}:
+            closed.append(fd)
+        else:
+            real_close(fd)
+
+    def which(cmd: str, *, path: str | None = None) -> str:
+        del cmd, path
+        return "/bin/true"
+
+    def ttyname(fd: int) -> str:
+        del fd
+        return "/dev/pts/0"
+
+    def set_winsize(rows: int, cols: int) -> None:
+        del rows, cols
+
+    monkeypatch.setattr("sagent.lib.posix.terminal.shutil.which", which)
+    monkeypatch.setattr(os, "openpty", lambda: (7, 8))
+    monkeypatch.setattr(os, "close", close)
+    monkeypatch.setattr(term, "set_winsize", set_winsize)
+    monkeypatch.setattr(os, "ttyname", ttyname)
+    monkeypatch.setattr("sagent.lib.posix.terminal.subprocess.Popen", popen)
+    return closed
+
+
 class TestLifecycle:
     """Spawn, exit status, teardown."""
 
@@ -622,6 +658,30 @@ class TestLifecycle:
 
         with pytest.raises(FileNotFoundError):
             asyncio.run(run())
+
+    def test_a_command_is_looked_up_on_the_child_s_own_path(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A caller's wrapper, ahead of the command on the child's PATH, is what runs."""
+        for name, status in (("host", 3), ("child", 4)):
+            tool = tmp_path / name / "tool"
+            tool.parent.mkdir()
+            _ = tool.write_text(f"#!/bin/sh\nexit {status}\n")
+            tool.chmod(0o755)
+        host = f"{tmp_path / 'host'}{os.pathsep}{os.environ['PATH']}"
+        monkeypatch.setenv("PATH", host)
+
+        async def run(env: dict[str, str]) -> int:
+            async with Terminal(["tool"], env=env) as term:
+                return await term.wait()
+
+        assert asyncio.run(run({})) == 3
+        led = {"PATH": f"{tmp_path / 'child'}{os.pathsep}{host}"}
+        assert asyncio.run(run(led)) == 4
+        with pytest.raises(FileNotFoundError, match=r"^tool$"):
+            _ = asyncio.run(run({"PATH": "/usr/bin:/bin"}))
 
     def test_a_binary_that_cannot_exec_exits_127(self, tmp_path: Path) -> None:
         """An executable file that is not a program fails as a shell would.
@@ -1213,11 +1273,15 @@ class TestTerminalBranchEdges:
         assert child_env == {"PATH": "/bin", "TERM": "xterm-256color", "CUSTOM": "yes"}
 
     def test_start_rejects_missing_bash(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def which(cmd: str) -> str | None:
+        def which(cmd: str, *, path: str | None = None) -> str | None:
+            del path
             return None if cmd == "bash" else "/bin/true"
 
         monkeypatch.setattr("sagent.lib.posix.terminal.shutil.which", which)
-        with pytest.raises(ValueError, match="bash"):
+        with pytest.raises(
+            ValueError,
+            match=r"^No bash on PATH to start the child with\.$",
+        ):
             asyncio.run(Terminal(["true"]).start())
 
     def test_start_cleans_up_when_spawn_fails(
@@ -1225,39 +1289,36 @@ class TestTerminalBranchEdges:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         term = Terminal(["true"])
-        closed: list[int] = []
-        real_close = os.close
-
-        def close(fd: int) -> None:
-            if fd in {7, 8}:
-                closed.append(fd)
-            else:
-                real_close(fd)
-
-        def which(cmd: str) -> str:
-            del cmd
-            return "/bin/true"
-
-        def ttyname(fd: int) -> str:
-            del fd
-            return "/dev/pts/0"
-
-        def set_winsize(rows: int, cols: int) -> None:
-            del rows, cols
-
-        monkeypatch.setattr("sagent.lib.posix.terminal.shutil.which", which)
-        monkeypatch.setattr(os, "openpty", lambda: (7, 8))
-        monkeypatch.setattr(os, "close", close)
-        monkeypatch.setattr(term, "set_winsize", set_winsize)
-        monkeypatch.setattr(os, "ttyname", ttyname)
-        monkeypatch.setattr(
-            "sagent.lib.posix.terminal.subprocess.Popen",
-            mock.Mock(side_effect=OSError("spawn")),
+        closed = _fake_pty(
+            term,
+            monkeypatch,
+            popen=mock.Mock(side_effect=OSError("spawn")),
         )
         with pytest.raises(OSError, match="spawn"):
             asyncio.run(term.start())
         assert term.master_fd == -1
         assert closed == [8, 7]
+
+    def test_start_gives_the_child_the_slave_and_reads_the_master_unblocked(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        term = Terminal(["true"])
+        popen = mock.Mock(return_value=mock.Mock(pid=4242))
+        closed = _fake_pty(term, monkeypatch, popen=popen)
+        blocking: list[tuple[int, object]] = []
+
+        def set_blocking(fd: int, block: object) -> None:
+            blocking.append((fd, block))
+
+        monkeypatch.setattr(os, "set_blocking", set_blocking)
+        asyncio.run(term.start())
+        streams = [
+            popen.call_args.kwargs[name] for name in ("stdin", "stdout", "stderr")
+        ]
+        assert streams == [8, 8, 8]
+        # This side keeps only the master, and never waits on it.
+        assert (term.master_fd, closed, blocking) == (7, [8], [(7, False)])
 
     # Linux's master reads EIO once the child is gone, macOS's an empty read; each
     # host reaches only its own branch through a real child.
