@@ -1653,7 +1653,7 @@ def _vertex_prices(page: str) -> dict[str, _GeminiCards]:
 
 def _vertex_model(cell: str) -> tuple[str, str]:
     """Return a price row's model id and its band: ``base``, or the day it starts."""
-    name = str(re.split(r"[*(,]| through | Starting ", cell)[0]).strip()
+    name = str(re.split(r"[*(,]| through | [Ss]tarting ", cell)[0]).strip()
     starting = _match(r"[Ss]tarting (\w+ \d{1,2}, \d{4})", cell)
     day = None if starting is None else _day(starting)
     return name.lower().replace(" ", "-"), day or "base"
