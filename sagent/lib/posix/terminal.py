@@ -290,10 +290,11 @@ class Terminal:
         mystery exit code instead of naming the missing command.
 
         Raises:
-          FileNotFoundError: ``argv[0]`` is not on PATH.
+          FileNotFoundError: ``argv[0]`` is not on the child's PATH.
 
         """
-        binary = shutil.which(self._argv[0])
+        env = self._child_env()
+        binary = shutil.which(self._argv[0], path=env.get("PATH"))
         if binary is None:
             raise FileNotFoundError(self._argv[0])
         bash = shutil.which("bash")
@@ -332,7 +333,7 @@ class Terminal:
                 stdout=slave_fd,
                 stderr=slave_fd,
                 cwd=self._cwd,
-                env=self._child_env(),
+                env=env,
                 start_new_session=True,
             )
         except OSError:

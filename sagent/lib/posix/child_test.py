@@ -7,9 +7,8 @@ from typing import IO, TYPE_CHECKING, Final
 
 import asyncio
 import os
-import shutil
 import signal
-import stat
+import sys
 
 import pytest
 
@@ -64,9 +63,11 @@ async def test_a_cancel_while_a_child_starts_stops_it_and_its_jobs(
             start_new_session=start_new_session,
         )
         leaders.append(leader)
+        spawned.set()
         await handed.wait()
         return leader
 
+    spawned = asyncio.Event()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", slow)
     starting = asyncio.create_task(
         Child.start(
@@ -79,6 +80,8 @@ async def test_a_cancel_while_a_child_starts_stops_it_and_its_jobs(
         ),
     )
     job = await written_pid(tmp_path / "job.pid")
+    # The shell can write its job's pid before the spawn has returned it.
+    await spawned.wait()
     started.extend([leaders[0].pid, job])
     starting.cancel()
     handed.set()
@@ -120,37 +123,6 @@ async def test_a_second_cancel_while_a_child_starts_still_stops_it(
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(starting, timeout=5)
     assert await gone_within(started)
-
-
-@pytest.mark.parametrize(("nice", "lowered"), [(10, [10]), (None, [])])
-@pytest.mark.asyncio
-async def test_a_nice_child_runs_that_far_below_this_process(
-    monkeypatch: pytest.MonkeyPatch,
-    nice: int | None,
-    lowered: list[int],
-) -> None:
-    asked: list[tuple[int, int, int]] = []
-
-    def setpriority(which: int, who: int, priority: int) -> None:
-        asked.append((which, who, priority - os.nice(0)))
-
-    monkeypatch.setattr(os, "setpriority", setpriority)
-    async with await Child.start("true", nice=nice) as child:
-        pid = child.process.pid
-    assert asked == [(os.PRIO_PROCESS, pid, n) for n in lowered]
-
-
-@pytest.mark.asyncio
-async def test_a_child_that_ended_before_its_priority_was_set_still_starts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def gone(which: int, who: int, priority: int) -> None:
-        del which, who, priority
-        raise ProcessLookupError
-
-    monkeypatch.setattr(os, "setpriority", gone)
-    async with await Child.start("true", nice=10) as child:
-        assert await child.exited() == 0
 
 
 @pytest.mark.asyncio
@@ -538,47 +510,30 @@ async def test_finished_work_is_its_result_and_a_cancel_waits_for_it() -> None:
     assert done == ["done"]
 
 
-@pytest.mark.parametrize(
-    ("group", "which"),
-    [(True, os.PRIO_PGRP), (False, os.PRIO_PROCESS)],
-)
-@pytest.mark.asyncio
-async def test_a_niced_child_asks_the_kernel_to_lower_its_group_or_itself(
-    started: list[int],
-    monkeypatch: pytest.MonkeyPatch,
-    group: bool,
-    which: int,
-) -> None:
-    """Asked as the kernel sees it: a run already at the lowest shows no change."""
-    asked: list[tuple[int, int, int]] = []
-
-    def setpriority(which: int, who: int, priority: int) -> None:
-        asked.append((which, who, priority))
-
-    monkeypatch.setattr(os, "setpriority", setpriority)
-    child = await Child.start("sleep", "30", group=group, nice=5)
-    started.append(child.process.pid)
-    await child.stop()
-    assert asked == [(which, child.process.pid, os.nice(0) + 5)]
-
+_FLOOR: Final = 20 if sys.platform == "darwin" else 19
+"""The lowest priority, as a niceness: macOS's is one past Linux's."""
 
 _CAN_LOWER: Final = pytest.mark.skipif(
-    os.nice(0) + 15 > 19,
-    reason="already near the lowest priority, as under the gates",
+    os.getpriority(os.PRIO_PROCESS, 0) + 1 > _FLOOR,
+    reason="already at the lowest priority",
 )
 
 
 @_CAN_LOWER
-@pytest.mark.parametrize(("group", "lowered"), [(True, True), (False, False)])
+@pytest.mark.parametrize(("group", "nice"), [(True, 1), (False, 1), (True, None)])
 @pytest.mark.asyncio
-async def test_a_niced_group_lowers_the_jobs_it_started_first(
+async def test_a_niced_child_and_the_job_it_starts_first_run_that_far_lower(
     started: list[int],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     group: bool,
-    lowered: bool,
+    nice: int | None,
 ) -> None:
-    """Its job is running before the start returns, so before it is lowered."""
+    """The job leaves the child's process group, and runs before the start returns.
+
+    A priority set on the child, or its group, once it had started missed such a
+    job: the shell had forked it already, or did so as its group was lowered.
+    """
     job = tmp_path / "job.pid"
     spawn = asyncio.create_subprocess_exec
 
@@ -608,96 +563,75 @@ async def test_a_niced_group_lowers_the_jobs_it_started_first(
         return process
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", after_its_job)
-    before = os.nice(0)
+    before = os.getpriority(os.PRIO_PROCESS, 0)
+    # ``set -m`` gives each job a process group of its own.
     child = await Child.start(
-        "/bin/sh",
+        "/bin/bash",
         "-c",
-        f'sleep 30 & echo $! >"{job}"; wait',
+        f'set -m; sleep 30 & echo $! >"{job}"; wait',
         group=group,
-        nice=15,
+        nice=nice,
     )
     started.append(child.process.pid)
     jid = started[-2]
-    assert os.getpriority(os.PRIO_PROCESS, child.process.pid) == min(19, before + 15)
-    assert os.getpriority(os.PRIO_PROCESS, jid) == (
-        min(19, before + 15) if lowered else before
-    )
+    assert os.getpgid(jid) == jid
+    priorities = [os.getpriority(os.PRIO_PROCESS, p) for p in (child.process.pid, jid)]
+    assert priorities == [before + (nice or 0)] * 2
     await child.stop()
 
 
-@pytest.mark.parametrize("group", [True, False])
 @pytest.mark.asyncio
-async def test_a_niced_child_reaped_before_it_is_lowered_still_starts(
-    monkeypatch: pytest.MonkeyPatch,
-    group: bool,
-) -> None:
-    """A command as quick as ``true`` may be gone, and reaped, by then."""
-    spawn = asyncio.create_subprocess_exec
-
-    async def reaped(
-        *argv: str,
-        stdin: int | IO[bytes] | None,
-        stdout: int | IO[bytes] | None,
-        stderr: int | IO[bytes] | None,
-        cwd: str | Path | None,
-        env: Mapping[str, str] | None,
-        pass_fds: Collection[int],
-        limit: int,
-        start_new_session: bool,
-    ) -> Process:
-        process = await spawn(
-            *argv,
-            stdin=stdin,
-            stdout=stdout,
-            stderr=stderr,
-            cwd=cwd,
-            env=env,
-            pass_fds=pass_fds,
-            limit=limit,
-            start_new_session=start_new_session,
-        )
-        _ = await process.wait()
-        return process
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", reaped)
-    child = await Child.start("true", group=group, nice=10)
-    assert await child.stop() == 0
-
-
-@pytest.mark.skipif(
-    (su := shutil.which("su")) is None or not Path(su).stat().st_mode & stat.S_ISUID,
-    reason="no setuid su",
-)
-@pytest.mark.parametrize("group", [True, False])
-@pytest.mark.asyncio
-async def test_a_niced_child_this_program_may_not_lower_still_starts(
+async def test_a_niceness_past_the_lowest_priority_runs_the_child_at_it(
+    tmp_path: Path,
     started: list[int],
-    group: bool,
 ) -> None:
-    """``su`` runs as root, as a ``sudo`` would, so it keeps its priority."""
-    before = os.nice(0)
     child = await Child.start(
-        "su",
+        "/bin/sh",
         "-c",
-        "true",
-        group=group,
-        nice=10,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+        "echo $$ > shell.pid; exec sleep 30",
+        nice=100,
+        cwd=tmp_path,
     )
-    started.append(child.process.pid)
-    try:
-        assert child.process.returncode is None
-        assert os.getpriority(os.PRIO_PROCESS, child.process.pid) == before
-    finally:
-        await child.stop()
+    started.append(await written_pid(tmp_path / "shell.pid"))
+    assert os.getpriority(os.PRIO_PROCESS, child.process.pid) == _FLOOR
+    await child.stop()
+
+
+@pytest.mark.parametrize(
+    ("program", "status"),
+    [("tool", 4), ("./bin/tool", 4), ("missing", 127), ("./bin/plain", 126)],
+)
+@pytest.mark.asyncio
+async def test_a_niced_child_finds_its_program_as_it_would_unniced(
+    tmp_path: Path,
+    program: str,
+    status: int,
+) -> None:
+    """From its own PATH and folder; one it cannot run fails as from a shell."""
+    tool = tmp_path / "bin" / "tool"
+    tool.parent.mkdir()
+    _ = tool.write_text("#!/bin/sh\nexit 4\n")
+    tool.chmod(0o755)
+    _ = tool.with_name("plain").write_text("")
+    # A PATH that holds no ``nice``.
+    async with await Child.start(
+        program,
+        nice=1,
+        cwd=tmp_path,
+        env={"PATH": "bin"},
+        stderr=asyncio.subprocess.DEVNULL,
+    ) as child:
+        assert await child.exited() == status
 
 
 @pytest.mark.asyncio
-async def test_a_niced_program_that_is_missing_still_raises(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError):
-        _ = await Child.start(str(tmp_path / "none"), nice=10)
+async def test_a_niced_child_on_a_host_with_no_nice_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(FileNotFoundError, match=r"'nice'$"):
+        _ = await Child.start("/bin/sh", "-c", "exit 0", nice=1)
 
 
 def _autogroup(pid: int | str) -> str:
@@ -731,18 +665,31 @@ async def test_a_niced_group_lowers_its_session_s_autogroup(started: list[int]) 
 @pytest.mark.parametrize("group", [True, False])
 @pytest.mark.asyncio
 async def test_niced_children_started_together_all_run_lower(
+    tmp_path: Path,
     started: list[int],
     group: bool,
 ) -> None:
     """Faster than the kernel takes autogroup changes; this program's stays its own."""
     mine = _autogroup("self")
-    before = os.nice(0)
-    children = [await Child.start("sleep", "30", group=group, nice=7) for _ in range(4)]
+    before = os.getpriority(os.PRIO_PROCESS, 0)
+    children = [
+        await Child.start(
+            "/bin/sh",
+            "-c",
+            f"echo $$ > {n}.pid; exec sleep 30",
+            group=group,
+            nice=7,
+            cwd=tmp_path,
+        )
+        for n in range(4)
+    ]
     started.extend(c.process.pid for c in children)
-    niced = [os.getpriority(os.PRIO_PROCESS, c.process.pid) for c in children]
+    # Read once each runs its own program: ``nice`` lowers itself, then execs it.
+    pids = [await written_pid(tmp_path / f"{n}.pid") for n in range(4)]
+    niced = [os.getpriority(os.PRIO_PROCESS, pid) for pid in pids]
     for child in children:
         await child.stop()
-    assert niced == [min(19, before + 7)] * 4
+    assert niced == [min(_FLOOR, before + 7)] * 4
     assert _autogroup("self") == mine
 
 
